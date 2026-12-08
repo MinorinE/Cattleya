@@ -95,6 +95,31 @@ fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
     D2D1_ROUNDED_RECT { rect, radiusX: radius, radiusY: radius }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum ControlButton { Previous, PlayPause, Next }
+
+fn physical_size(c: &Config, scale: f32) -> SIZE {
+    SIZE { cx: (c.width as f32*scale).round() as i32, cy: (c.height as f32*scale).round() as i32 }
+}
+
+fn buttons(size: SIZE, s: f32) -> [(ControlButton, D2D_RECT_F); 3] {
+    let (w, h) = (size.cx as f32, size.cy as f32);
+    let pad = (10.0*s).min(w.min(h)*0.12);
+    let cell = (27.0*s).min(w*0.10).min(h*0.7);
+    let left = w-pad-3.0*cell;
+    let top = (h-cell)*0.5;
+    let area = |i: f32| rect(left+i*cell, top, left+(i+1.0)*cell, top+cell);
+    [(ControlButton::Previous, area(0.0)), (ControlButton::PlayPause, area(1.0)), (ControlButton::Next, area(2.0))]
+}
+
+pub(crate) fn hit_test(c: &Config, dpi: u32, x: i32, y: i32) -> Option<ControlButton> {
+    let scale = dpi as f32 / 96.0;
+    let (x, y) = (x as f32, y as f32);
+    buttons(physical_size(c, scale), scale).into_iter().find_map(|(button, r)| {
+        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(button)
+    })
+}
+
 struct Target {
     rt: ID2D1DCRenderTarget,
     ink: ID2D1SolidColorBrush,
@@ -154,7 +179,8 @@ impl Target {
         self.rt.DrawText(&utf16, font, &area, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
-    unsafe fn draw(&self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32) -> Result<()> {
+    unsafe fn draw(&self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
+        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let radius = (c.corner_radius * s).min(w.min(h) * 0.5);
         self.rt.BeginDraw();
@@ -178,21 +204,28 @@ impl Target {
             self.text("\u{E8D6}", &fonts.icon, tile.rect, c.accent_color);
         }
 
-        let cell = (27.0*s).min(w*0.10).min(h*0.7);
-        let controls = w-pad-3.0*cell;
+        let controls = buttons(size, s);
         let left = pad+side+10.0*s;
-        let right = controls-5.0*s;
+        let right = controls[0].1.left-5.0*s;
         let mid = h*0.5;
         let title = media.map_or("Floatune", |m| m.title.as_str());
         let artist = media.map_or("等待媒体播放…", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
         self.text(title, &fonts.title, rect(left, (mid-c.title_size*s*1.55).max(0.0), right, mid), c.title_color);
         self.text(artist, &fonts.artist, rect(left, mid, right, (mid+c.artist_size*s*1.55).min(h)), c.artist_color);
         let playing = media.is_some_and(|m| m.status == "Playing");
-        for (i, glyph) in ["\u{E892}", if playing { "\u{E769}" } else { "\u{E768}" }, "\u{E893}"].iter().enumerate() {
-            let x = controls + i as f32 * cell;
-            let area = rect(x, mid-cell*0.5, x+cell, mid+cell*0.5);
-            if i == 1 { self.fill(&rounded(area, cell*0.5), if playing { c.accent_color } else { c.title_color }, 0.18); }
-            self.text(glyph, &fonts.icon, area, if i == 1 && playing { c.accent_color } else { c.title_color });
+        for (button, area) in controls {
+            let glyph = match button {
+                ControlButton::Previous => "\u{E892}",
+                ControlButton::Next => "\u{E893}",
+                ControlButton::PlayPause if playing => "\u{E769}",
+                ControlButton::PlayPause => "\u{E768}",
+            };
+            let middle = button == ControlButton::PlayPause;
+            let color = if middle && playing { c.accent_color } else { c.title_color };
+            let alpha = if pressed == Some(button) && hovered == Some(button) { 0.40 }
+                else if hovered == Some(button) { 0.28 } else if middle { 0.18 } else { 0.0 };
+            if alpha > 0.0 { self.fill(&rounded(area, (area.right-area.left)*0.5), color, alpha); }
+            self.text(glyph, &fonts.icon, area, color);
         }
         self.rt.EndDraw(None, None)
     }
@@ -200,6 +233,8 @@ impl Target {
 
 struct Fonts {
     dpi: u32,
+    family: String,
+    sizes: (u32, u32),
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
     icon: IDWriteTextFormat,
@@ -247,16 +282,18 @@ impl Renderer {
         Ok(Self { target, dib: None, fonts: None, icon_family, factory, wic, write, _apartment: apartment })
     }
 
-    pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>) -> Result<()> {
+    pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
+        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<()> {
         let scale = dpi as f32 / 96.0;
-        let size = SIZE { cx: (c.width as f32*scale).round() as i32, cy: (c.height as f32*scale).round() as i32 };
+        let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
             self.dib = Some(Dib::new(size)?);
         }
-        if self.fonts.as_ref().map(|f| f.dpi) != Some(dpi) {
+        let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
+        if self.fonts.as_ref().map(|f| (f.dpi, &f.family, f.sizes)) != Some((dpi, &c.font_family, sizes)) {
             let name = HSTRING::from(c.font_family.as_str());
             let family = PCWSTR(name.as_ptr());
-            self.fonts = Some(Fonts { dpi,
+            self.fonts = Some(Fonts { dpi, family: c.font_family.clone(), sizes,
                 title: font(&self.write, family, c.title_size*scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
                 artist: font(&self.write, family, c.artist_size*scale, DWRITE_FONT_WEIGHT_NORMAL, false)?,
                 icon: font(&self.write, self.icon_family, 15.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
@@ -267,7 +304,7 @@ impl Renderer {
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
                 .and_then(|_| self.target.update_cover(&self.wic, media))
-                .and_then(|_| self.target.draw(c, media, fonts, size, scale));
+                .and_then(|_| self.target.draw(c, media, fonts, size, scale, hovered, pressed));
             match result {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.target = Target::new(&self.factory)?;

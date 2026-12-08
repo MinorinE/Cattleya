@@ -54,7 +54,31 @@ pub(crate) fn log_update(generation: u64) {
     }
 }
 
-enum Signal { Select, Refresh, Shutdown }
+#[derive(Clone, Copy, Debug)]
+pub(crate) enum MediaCommand { Previous, PlayPause, Next }
+
+enum Signal {
+    Select, Refresh, Shutdown,
+    Command(MediaCommand),
+    SetFilter(Option<String>, bool),
+}
+
+fn execute(session: &Session, cmd: MediaCommand) -> Result<bool> {
+    match cmd {
+        MediaCommand::Previous => session.TrySkipPreviousAsync()?.get(),
+        MediaCommand::Next => session.TrySkipNextAsync()?.get(),
+        MediaCommand::PlayPause => {
+            let toggled = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+            if matches!(toggled, Ok(true)) { return Ok(true); }
+            log(format_args!("SMTC toggle={toggled:?}; trying explicit play/pause"));
+            if status(session)? == Status::Playing {
+                session.TryPauseAsync()?.get()
+            } else {
+                session.TryPlayAsync()?.get()
+            }
+        }
+    }
+}
 
 pub(crate) struct Handle {
     tx: mpsc::Sender<Signal>,
@@ -62,6 +86,14 @@ pub(crate) struct Handle {
 }
 
 impl Handle {
+    pub(crate) fn command(&self, cmd: MediaCommand) {
+        if self.tx.send(Signal::Command(cmd)).is_err() { log(format_args!("WARN SMTC worker unavailable")); }
+    }
+
+    pub(crate) fn set_filter(&self, preferred_app: Option<String>, fallback: bool) {
+        if self.tx.send(Signal::SetFilter(preferred_app, fallback)).is_err() { log(format_args!("WARN SMTC worker unavailable")); }
+    }
+
     pub(crate) fn shutdown(self) {
         let _ = self.tx.send(Signal::Shutdown);
         if self.worker.join().is_err() {
@@ -143,20 +175,35 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
     }));
     if let Ok(current) = current {
         let mut binding: Option<Binding> = None;
-        let preferred = preferred.as_deref().unwrap_or("").trim().to_lowercase();
+        let mut fallback = fallback;
+        let mut preferred = preferred.as_deref().unwrap_or("").trim().to_lowercase();
         let mut last = None;
         let mut signal = Signal::Select;
+        let mut pending = None;
         'events: loop {
-            let mut select = false;
-            loop {
-                match signal {
-                    Signal::Shutdown => break 'events,
-                    Signal::Select => select = true,
-                    Signal::Refresh => (),
+            // Only coalesce consecutive notifications. Commands and filter changes
+            // are FIFO barriers, each followed by its own snapshot refresh.
+            let mut select = matches!(signal, Signal::Select);
+            match signal {
+                Signal::Shutdown => break,
+                Signal::SetFilter(app, allow_fallback) => {
+                    preferred = app.as_deref().unwrap_or("").trim().to_lowercase();
+                    fallback = allow_fallback;
+                    select = true;
                 }
-                match rx.try_recv() {
-                    Ok(next) => signal = next,
-                    Err(_) => break,
+                Signal::Command(cmd) => {
+                    let result = binding.as_ref().map(|b| execute(&b.session, cmd));
+                    log(format_args!("SMTC command={cmd:?} result={result:?}"));
+                }
+                Signal::Select | Signal::Refresh => {
+                    while let Ok(next) = rx.try_recv() {
+                        match next {
+                            Signal::Shutdown => break 'events,
+                            Signal::Select => select = true,
+                            Signal::Refresh => (),
+                            other => { pending = Some(other); break; }
+                        }
+                    }
                 }
             }
             let result = (|| -> Result<()> {
@@ -189,9 +236,9 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 Ok(())
             })();
             if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
-            match rx.recv() {
-                Ok(next) => signal = next,
-                Err(_) => break,
+            match pending.take().or_else(|| rx.recv().ok()) {
+                Some(next) => signal = next,
+                None => break,
             }
         }
         drop(binding);

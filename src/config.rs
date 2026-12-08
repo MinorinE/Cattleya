@@ -26,6 +26,7 @@ fallback_any_player=true
 click_through=false
 ";
 
+#[derive(Clone)]
 pub(crate) struct Config {
     pub x: i32,
     pub y: i32,
@@ -135,4 +136,39 @@ impl Config {
         }
         config
     }
+}
+
+pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
+    let save = || -> io::Result<()> {
+        let path = std::env::current_exe()?.with_file_name("config.ini");
+        let original = match fs::read_to_string(&path) {
+            Ok(text) => text,
+            Err(err) if err.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
+            Err(err) => return Err(err),
+        };
+        let mut updated = String::new();
+        let mut seen = vec![false; pairs.len()];
+        for line in original.split_inclusive('\n') {
+            let body = line.trim_end_matches(['\r', '\n']);
+            if let Some((key, _)) = body.split_once('=') {
+                if let Some(i) = pairs.iter().position(|(k, _)| *k == key.trim_start_matches('\u{feff}').trim()) {
+                    updated.push_str(key);
+                    updated.push('=');
+                    updated.push_str(pairs[i].1);
+                    updated.push_str(&line[body.len()..]);
+                    seen[i] = true;
+                    continue;
+                }
+            }
+            updated.push_str(line);
+        }
+        let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+        for ((key, value), found) in pairs.iter().zip(seen) {
+            if found { continue; }
+            if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
+            updated.push_str(&format!("{key}={value}{newline}"));
+        }
+        fs::write(path, updated)
+    };
+    if let Err(err) = save() { crate::log(format_args!("WARN saving config.ini: {err}")); }
 }

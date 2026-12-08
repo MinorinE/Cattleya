@@ -7,13 +7,16 @@ mod smtc;
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
+use render::ControlButton;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, Error, Result};
-use windows::Win32::Foundation::{RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::Foundation::{POINT, RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::{HBRUSH, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, CreateDIBSection, CreateBitmap, DeleteObject};
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
+use windows::Win32::UI::Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIF_MESSAGE, NIF_ICON, NIF_TIP};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -23,9 +26,17 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
-static CONFIG: OnceLock<config::Config> = OnceLock::new();
+const WM_APP_TRAY: u32 = WM_APP + 3;
+const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 thread_local! {
+    static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
+    static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
+    static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
+    static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
+    static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
+    static TRAY: Cell<Option<Tray>> = const { Cell::new(None) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
     static RENDERER: RefCell<Option<render::Renderer>> = const { RefCell::new(None) };
 }
 
@@ -76,7 +87,8 @@ unsafe fn run() -> Result<()> {
     let module = GetModuleHandleW(None)?;
     let instance = HINSTANCE::from(module);
     let cursor = LoadCursorW(None, IDC_ARROW)?;
-    let config = CONFIG.get_or_init(config::Config::load);
+    let config = config::Config::load();
+    CONFIG.with(|slot| *slot.borrow_mut() = config.clone());
     let class_name = w!("FloatuneWindowClass");
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
@@ -98,7 +110,7 @@ unsafe fn run() -> Result<()> {
         style, class_name, w!("Floatune"), WS_POPUP,
         config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
-        let result = show_and_dispatch(hwnd, config);
+        let result = show_and_dispatch(hwnd, &config);
         RENDERER.with(|slot| slot.borrow_mut().take());
         if IsWindow(hwnd).as_bool() {
             DestroyWindow(hwnd)?;
@@ -112,11 +124,19 @@ unsafe fn run() -> Result<()> {
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let Some(config) = CONFIG.get() else { return Ok(()) };
+    let config = CONFIG.with(|slot| slot.borrow().clone());
     let (_, media) = smtc::latest_snapshot();
     RENDERER.with(|slot| {
-        if let Some(renderer) = slot.borrow_mut().as_mut() {
-            renderer.paint(hwnd, config, dpi, media.as_ref())?;
+        // WIC/COM and Win32 can dispatch another window message during a frame.
+        let Ok(mut state) = slot.try_borrow_mut() else {
+            PAINT_AGAIN.set(true);
+            return Ok(());
+        };
+        if let Some(renderer) = state.as_mut() {
+            renderer.paint(hwnd, &config, dpi, media.as_ref(), HOVER.get(), PRESS.get())?;
+        }
+        if PAINT_AGAIN.replace(false) {
+            PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0))?;
         }
         Ok(())
     })
@@ -141,8 +161,9 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
-    let result = dispatch_messages();
-    smtc_handle.shutdown();
+    WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
+    let result = install_tray(hwnd).and_then(|_| dispatch_messages());
+    if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     result
 }
 
@@ -164,8 +185,229 @@ unsafe fn dispatch_messages() -> Result<()> {
     }
 }
 
+fn warn(operation: &str, result: Result<()>) {
+    if let Err(err) = result { log(format_args!("WARN {operation}: {err}")); }
+}
+
+#[derive(Clone, Copy)]
+struct Tray { icon: HICON, owned: bool }
+
+unsafe fn badge() -> Result<HICON> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: 32, biHeight: -32,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+        }, ..Default::default()
+    };
+    let mut pixels = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
+    let pixels = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), 32*32);
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let x = (i % 32) as f32 + 0.5;
+        let y = (i / 32) as f32 + 0.5;
+        let dx = ((x-16.0).abs()-8.0).max(0.0);
+        let dy = ((y-16.0).abs()-8.0).max(0.0);
+        let alpha = (7.5-dx.hypot(dy)).clamp(0.0, 1.0);
+        let play = x >= 12.0 && x + 1.6*(y-16.0).abs() <= 23.0;
+        let (r,g,b) = if play { (255.0,255.0,255.0) } else { (244.0,93.0,98.0) };
+        *pixel = ((255.0*alpha) as u32) << 24 | ((r*alpha) as u32) << 16
+            | ((g*alpha) as u32) << 8 | (b*alpha) as u32;
+    }
+    let mask_bits = [0u8; 128];
+    let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr().cast()));
+    let result = if mask.is_invalid() { Err(Error::from_win32()) } else {
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmColor: bitmap, hbmMask: mask, ..Default::default() });
+        let _ = DeleteObject(mask);
+        icon
+    };
+    let _ = DeleteObject(bitmap);
+    result
+}
+
+unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool {
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd, uID: 1, uCallbackMessage: WM_APP_TRAY, hIcon: tray.icon,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, ..Default::default() };
+    if operation != NIM_DELETE {
+        let (_, snapshot) = smtc::latest_snapshot();
+        let title = snapshot.as_ref().map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Floatune");
+        let mut tip = [0u16; 128];
+        let mut used = 0;
+        for ch in title.chars().take_while(|ch| *ch != '\0') {
+            if used + ch.len_utf16() >= tip.len() { break; }
+            used += ch.encode_utf16(&mut tip[used..]).len();
+        }
+        nid.szTip = tip;
+    }
+    Shell_NotifyIconW(operation, &nid).as_bool()
+}
+
+unsafe fn install_tray(hwnd: HWND) -> Result<()> {
+    TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+    let tray = match badge() {
+        Ok(icon) => Tray { icon, owned: true },
+        Err(err) => {
+            log(format_args!("WARN custom tray badge: {err}"));
+            Tray { icon: LoadIconW(None, IDI_APPLICATION)?, owned: false }
+        }
+    };
+    TRAY.set(Some(tray));
+    if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray registration failed")); }
+    Ok(())
+}
+
+unsafe fn save_position(hwnd: HWND) -> Result<()> {
+    let mut bounds = RECT::default();
+    GetWindowRect(hwnd, &mut bounds)?;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
+    let (x, y) = (logical(bounds.left), logical(bounds.top));
+    CONFIG.with(|slot| {
+        let mut c = slot.borrow_mut();
+        c.x = x;
+        c.y = y;
+    });
+    config::update_keys(&[("x", &x.to_string()), ("y", &y.to_string())]);
+    Ok(())
+}
+
+unsafe fn clear_pointer(hwnd: HWND) {
+    HOVER.set(None);
+    PRESS.set(None);
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+}
+
+unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
+    let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+    let bit = WS_EX_TRANSPARENT.0 as isize;
+    if style == 0 { return Err(Error::from_win32()); }
+    let next = if locked { style | bit } else { style & !bit };
+    if next != style && SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) == 0 {
+        return Err(Error::from_win32());
+    }
+    Ok(())
+}
+
+unsafe fn reload(hwnd: HWND) -> Result<()> {
+    let c = config::Config::load();
+    clear_pointer(hwnd);
+    set_click_through(hwnd, c.click_through)?;
+    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    WORKER.with(|slot| {
+        if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
+    });
+    // Recalculate once if the requested position moves the window to another DPI.
+    for _ in 0..2 {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return Err(Error::from_win32()); }
+        let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
+        SetWindowPos(hwnd, None, physical(c.x), physical(c.y), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
+        if GetDpiForWindow(hwnd) == dpi { break; }
+    }
+    redraw(hwnd)
+}
+
+unsafe fn menu(hwnd: HWND) -> Result<()> {
+    let mut point = POINT::default();
+    GetCursorPos(&mut point)?;
+    let _ = SetForegroundWindow(hwnd);
+    let popup = CreatePopupMenu()?;
+    let locked = CONFIG.with(|slot| slot.borrow().click_through);
+    let choice = (|| -> Result<i32> {
+        AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
+        let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(popup, MF_STRING, 3, w!("退出 Floatune"))?;
+        Ok(TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, hwnd, None).0)
+    })();
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    DestroyMenu(popup)?;
+    match choice? {
+        1 => reload(hwnd)?,
+        2 => {
+            let locked = !locked;
+            clear_pointer(hwnd);
+            set_click_through(hwnd, locked)?;
+            CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
+            config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
+            redraw(hwnd)?;
+        }
+        3 => DestroyWindow(hwnd)?,
+        _ => (),
+    }
+    Ok(())
+}
+
+unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
+    let x = (lparam.0 & 0xFFFF) as i16 as i32;
+    let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| render::hit_test(&slot.borrow(), dpi, x, y))
+}
+
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    if message != 0 && message == TASKBAR_CREATED.get() {
+        if let Some(tray) = TRAY.get() {
+            if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray re-registration failed")); }
+        }
+        return LRESULT(0);
+    }
     let reason = match message {
+        WM_MOUSEMOVE => {
+            let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
+            let _ = TrackMouseEvent(&mut track);
+            let button = button_at(hwnd, lparam);
+            if HOVER.replace(button) != button { warn("hover", redraw(hwnd)); }
+            return LRESULT(0);
+        }
+        WM_MOUSELEAVE_MSG => {
+            if HOVER.take().is_some() { warn("mouse leave", redraw(hwnd)); }
+            return LRESULT(0);
+        }
+        WM_LBUTTONDOWN => {
+            if let Some(button) = button_at(hwnd, lparam) {
+                SetCapture(hwnd);
+                HOVER.set(Some(button));
+                PRESS.set(Some(button));
+                warn("button down", redraw(hwnd));
+            } else {
+                let _ = ReleaseCapture();
+                SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+                if IsWindow(hwnd).as_bool() { warn("save position", save_position(hwnd)); }
+            }
+            return LRESULT(0);
+        }
+        WM_LBUTTONUP => {
+            if let Some(pressed) = PRESS.take() {
+                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                let hit = button_at(hwnd, lparam);
+                HOVER.set(hit);
+                if hit == Some(pressed) {
+                    let command = match pressed {
+                        ControlButton::Previous => smtc::MediaCommand::Previous,
+                        ControlButton::PlayPause => smtc::MediaCommand::PlayPause,
+                        ControlButton::Next => smtc::MediaCommand::Next,
+                    };
+                    WORKER.with(|slot| {
+                        if let Some(worker) = slot.borrow().as_ref() { worker.command(command); }
+                    });
+                }
+                warn("button up", redraw(hwnd));
+            }
+            return LRESULT(0);
+        }
+        WM_CAPTURECHANGED => {
+            if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
+            return LRESULT(0);
+        }
+        WM_APP_TRAY => {
+            if wparam.0 == 1 && lparam.0 as u32 == WM_RBUTTONUP { warn("tray menu", menu(hwnd)); }
+            return LRESULT(0);
+        }
         WM_DPICHANGED => {
             if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
                 if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
@@ -185,13 +427,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_APP_MEDIA_UPDATE => {
             smtc::log_update(wparam.0 as u64);
+            if let Some(tray) = TRAY.get() { notify(hwnd, tray, NIM_MODIFY); }
             if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
             return LRESULT(0);
         }
-        WM_RBUTTONUP => "right click",
+        WM_RBUTTONUP => { warn("card menu", menu(hwnd)); return LRESULT(0); }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            if let Some(tray) = TRAY.take() {
+                notify(hwnd, tray, NIM_DELETE);
+                if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }
+            }
             PostQuitMessage(0);
             return LRESULT(0);
         }
