@@ -1,0 +1,28 @@
+[package]
+name = "ncm-widget"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+# 唯一允许的第三方依赖，严格锁死 0.58.0，按 SPEC.md 2.1 白名单固定以最大化 CI 缓存命中率
+windows = { version = "=0.58.0", features = [
+    "Foundation",
+    "Foundation_Collections",
+    "Media_Control",
+    "Storage_Streams",
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_LibraryLoader",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_HiDpi",
+    "Win32_UI_Shell",
+    "Win32_Graphics_Gdi",
+    "Win32_Graphics_Direct2D",
+    "Win32_Graphics_Direct2D_Common",
+    "Win32_Graphics_DirectWrite",
+    "Win32_Graphics_Imaging",
+] }
+
+[profile.release]
+# M1-M4 CI 调试阶段显式关闭 LTO 加快编译速度；M5 终版再开启 opt-level = "s"、lto = true、strip = true
+lto = false

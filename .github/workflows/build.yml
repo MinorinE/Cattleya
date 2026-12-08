@@ -1,0 +1,49 @@
+name: Build Windows Widget
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build x86_64 Windows MSVC Release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      # 静态链接 MSVC 运行时，确保产出的单文件 .exe 无外部 vcruntime140.dll 依赖
+      CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain (MSVC)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
+
+      - name: Build Release executable
+        run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Print executable size
+        shell: pwsh
+        run: |
+          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/ncm-widget.exe"
+          $mb = [math]::Round($exe.Length / 1MB, 2)
+          Write-Host "Built $($exe.Name): $($exe.Length) bytes ($mb MB)"
+
+      - name: Upload ncm-widget.exe Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ncm-widget-exe
+          path: target/x86_64-pc-windows-msvc/release/ncm-widget.exe
+          if-no-files-found: error
