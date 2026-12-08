@@ -1,17 +1,19 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod config;
+mod render;
 mod smtc;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::cell::RefCell;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use windows::core::{w, Error, Result};
-use windows::Win32::Foundation::{COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
-use windows::Win32::Graphics::Gdi::{CreateSolidBrush, DeleteObject};
+use windows::Win32::Foundation::{RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Graphics::Gdi::HBRUSH;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -21,7 +23,11 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
-static BRUSH_DETACHED: AtomicBool = AtomicBool::new(false);
+static CONFIG: OnceLock<config::Config> = OnceLock::new();
+const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
+thread_local! {
+    static RENDERER: RefCell<Option<render::Renderer>> = const { RefCell::new(None) };
+}
 
 pub(crate) fn log(message: std::fmt::Arguments<'_>) {
     if let Some(lock) = LOG.get() {
@@ -70,56 +76,69 @@ unsafe fn run() -> Result<()> {
     let module = GetModuleHandleW(None)?;
     let instance = HINSTANCE::from(module);
     let cursor = LoadCursorW(None, IDC_ARROW)?;
-    let brush = CreateSolidBrush(COLORREF(0x00241E1E));
-    if brush.is_invalid() {
-        return Err(Error::from_win32());
-    }
+    let config = CONFIG.get_or_init(config::Config::load);
     let class_name = w!("FloatuneWindowClass");
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
         hCursor: cursor,
-        hbrBackground: brush,
+        hbrBackground: HBRUSH::default(),
         lpszClassName: class_name,
         ..Default::default()
     };
     if RegisterClassW(&class) == 0 {
         let error = Error::from_win32();
-        let _ = DeleteObject(brush);
+
         return Err(error);
     }
 
+    let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    if config.click_through { style |= WS_EX_TRANSPARENT; }
     let result = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class_name, w!("Floatune"), WS_POPUP,
-        100, 100, 320, 84, None, None, instance, None,
+        style, class_name, w!("Floatune"), WS_POPUP,
+        config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
-        let result = show_and_dispatch(hwnd);
+        let result = show_and_dispatch(hwnd, config);
+        RENDERER.with(|slot| slot.borrow_mut().take());
         if IsWindow(hwnd).as_bool() {
             DestroyWindow(hwnd)?;
         }
         result
     });
     UnregisterClassW(class_name, instance)?;
-    // If creation failed before detachment, unregistering releases the class brush.
-    if BRUSH_DETACHED.load(Ordering::Relaxed) && !DeleteObject(brush).as_bool() {
-        log(format_args!("WARN DeleteObject failed for the detached window class brush"));
-    }
     result
 }
 
-unsafe fn show_and_dispatch(hwnd: HWND) -> Result<()> {
+unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 {
-        return Err(Error::from_win32());
-    }
-    let width = ((320 * dpi + 48) / 96) as i32;
-    let height = ((84 * dpi + 48) / 96) as i32;
-    if dpi != 96 {
-        SetWindowPos(hwnd, None, 0, 0, width, height, SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-    }
-    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px", hwnd.0, dpi as f64 / 96.0, width, height));
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let Some(config) = CONFIG.get() else { return Ok(()) };
+    let (_, media) = smtc::latest_snapshot();
+    RENDERER.with(|slot| {
+        if let Some(renderer) = slot.borrow_mut().as_mut() {
+            renderer.paint(hwnd, config, dpi, media.as_ref())?;
+        }
+        Ok(())
+    })
+}
+
+unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let scale = dpi as f64 / 96.0;
+    SetWindowPos(hwnd, None, (config.x as f64 * scale).round() as i32,
+        (config.y as f64 * scale).round() as i32, 0, 0,
+        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+    let renderer = render::Renderer::new()?;
+    RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
+    redraw(hwnd)?;
+    let dpi = GetDpiForWindow(hwnd);
+    let mut bounds = RECT::default();
+    GetWindowRect(hwnd, &mut bounds)?;
+    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px",
+        hwnd.0, dpi as f64/96.0, bounds.right-bounds.left, bounds.bottom-bounds.top));
     let _ = ShowWindow(hwnd, SW_SHOW);
-    let smtc_handle = smtc::start(hwnd, None, true).map_err(|err| {
+    let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
     let result = dispatch_messages();
@@ -147,8 +166,26 @@ unsafe fn dispatch_messages() -> Result<()> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let reason = match message {
+        WM_DPICHANGED => {
+            if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
+                if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
+                    SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
+                    log(format_args!("WARN DPI reposition: {err}"));
+                }
+            }
+            // Defer painting until the DPI transition and any synchronous messages finish.
+            if let Err(err) = PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0)) {
+                log(format_args!("WARN DPI redraw notification: {err}"));
+            }
+            return LRESULT(0);
+        }
+        WM_APP_DPI_REDRAW => {
+            if let Err(err) = redraw(hwnd) { log(format_args!("WARN DPI redraw: {err}")); }
+            return LRESULT(0);
+        }
         WM_APP_MEDIA_UPDATE => {
             smtc::log_update(wparam.0 as u64);
+            if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
             return LRESULT(0);
         }
         WM_RBUTTONUP => "right click",
@@ -157,13 +194,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_DESTROY => {
             PostQuitMessage(0);
             return LRESULT(0);
-        }
-        WM_NCDESTROY => {
-            // Take ownership back while the last class window still has a valid HWND.
-            if SetClassLongPtrW(hwnd, GCLP_HBRBACKGROUND, 0) != 0 {
-                BRUSH_DETACHED.store(true, Ordering::Relaxed);
-            }
-            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };

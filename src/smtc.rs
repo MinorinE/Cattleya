@@ -17,19 +17,27 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{log, WM_APP_MEDIA_UPDATE};
 
-struct MediaSnapshot {
-    app: String,
-    status: &'static str,
-    title: String,
-    artist: String,
-    album: String,
-    cover_bytes: Vec<u8>,
+#[derive(Clone)]
+pub(crate) struct MediaSnapshot {
+    pub(crate) app: String,
+    pub(crate) status: &'static str,
+    pub(crate) title: String,
+    pub(crate) artist: String,
+    pub(crate) album: String,
+    pub(crate) cover_bytes: Arc<[u8]>,
+    pub(crate) cover_hash: u64,
 }
 
 type Shared = Arc<Mutex<Option<MediaSnapshot>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
 // Guarded by the snapshot mutex, including updates that clear the snapshot.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn latest_snapshot() -> (u64, Option<MediaSnapshot>) {
+    let Some(shared) = SNAPSHOT.get() else { return (0, None) };
+    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
+    (GENERATION.load(Ordering::Relaxed), slot.clone())
+}
 
 pub(crate) fn log_update(generation: u64) {
     let Some(shared) = SNAPSHOT.get() else { return };
@@ -165,7 +173,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 let snapshot = binding.as_ref().map(|b| read_snapshot(&b.session)).transpose()?;
                 let fingerprint = snapshot.as_ref().map(|s| (
                     s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
-                    s.cover_bytes.len(), fnv1a64(&s.cover_bytes),
+                    s.cover_bytes.len(), s.cover_hash,
                 ));
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
                 let generation = {
@@ -255,7 +263,8 @@ fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
         title: props.Title()?.to_string_lossy(),
         artist: props.Artist()?.to_string_lossy(),
         album: props.AlbumTitle()?.to_string_lossy(),
-        cover_bytes,
+        cover_hash: fnv1a64(&cover_bytes),
+        cover_bytes: cover_bytes.into(),
     })
 }
 
