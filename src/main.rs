@@ -51,12 +51,20 @@ pub(crate) fn log(message: std::fmt::Arguments<'_>) {
 
 fn init_log() -> io::Result<()> {
     let exe = std::env::current_exe()?;
-    let file = OpenOptions::new().create(true).append(true).open(exe.with_file_name("debug.log"))?;
+    let path = exe.with_file_name("debug.log");
+    let old_size = path.metadata().map(|m| m.len()).unwrap_or(0);
+    let rotate = old_size > 512 * 1024;
+    let file = if rotate {
+        OpenOptions::new().write(true).create(true).truncate(true).open(&path)?
+    } else {
+        OpenOptions::new().create(true).append(true).open(&path)?
+    };
     let _ = LOG.set(Mutex::new(file));
     std::panic::set_hook(Box::new(|info| {
         // PanicHookInfo's Display includes file:line:column and the panic message.
         log(format_args!("PANIC {info}"));
     }));
+    if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
     log(format_args!("Starting Floatune {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
     Ok(())
 }

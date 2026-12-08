@@ -143,9 +143,21 @@ impl Target {
         let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
         let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
+        let (mut fw, mut fh) = (0u32, 0u32);
+        frame.GetSize(&mut fw, &mut fh)?;
+        if fw == 0 || fh == 0 { return Err(Error::new(E_INVALIDARG, "Empty cover dimensions")); }
         let converter = wic.CreateFormatConverter()?;
-        converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
-            None, 0.0, WICBitmapPaletteTypeCustom)?;
+        if fw > 256 || fh > 256 {
+            let longest = u64::from(fw.max(fh));
+            let scaled = |n: u32| ((u64::from(n) * 256 + longest / 2) / longest).max(1) as u32;
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(&frame, scaled(fw), scaled(fh), WICBitmapInterpolationModeHighQualityCubic)?;
+            converter.Initialize(&scaler, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                None, 0.0, WICBitmapPaletteTypeCustom)?;
+        } else {
+            converter.Initialize(&frame, &GUID_WICPixelFormat32bppPBGRA, WICBitmapDitherTypeNone,
+                None, 0.0, WICBitmapPaletteTypeCustom)?;
+        }
         let bitmap = self.rt.CreateBitmapFromWicBitmap(&converter, None)?;
         let brush = self.rt.CreateBitmapBrush(&bitmap, None, None)?;
         Ok((bitmap, brush))

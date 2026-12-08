@@ -2,7 +2,7 @@ use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread::{self, JoinHandle};
 
-use windows::core::{Interface, Result};
+use windows::core::Result;
 use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
@@ -58,7 +58,7 @@ pub(crate) fn log_update(generation: u64) {
 pub(crate) enum MediaCommand { Previous, PlayPause, Next }
 
 enum Signal {
-    Select, Refresh, Shutdown,
+    Select, Refresh, Playback, Shutdown,
     Command(MediaCommand),
     SetFilter(Option<String>, bool),
 }
@@ -127,22 +127,24 @@ fn removed(name: &str, result: Result<()>) {
 }
 
 struct Binding {
+    app: String,
+    cached: Option<MediaSnapshot>,
     session: Session,
     media: EventRegistrationToken,
     playback: Option<EventRegistrationToken>,
 }
 
 impl Binding {
-    fn new(session: Session, tx: &mpsc::Sender<Signal>) -> Result<Self> {
+    fn new(session: Session, app: String, tx: &mpsc::Sender<Signal>) -> Result<Self> {
         let sender = tx.clone();
         let media = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
             let _ = sender.send(Signal::Refresh);
             Ok(())
         }))?;
-        let mut binding = Self { session, media, playback: None };
+        let mut binding = Self { app, cached: None, session, media, playback: None };
         let sender = tx.clone();
         binding.playback = Some(binding.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Signal::Select);
+            let _ = sender.send(Signal::Playback);
             Ok(())
         }))?);
         Ok(binding)
@@ -184,6 +186,8 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
             // Only coalesce consecutive notifications. Commands and filter changes
             // are FIFO barriers, each followed by its own snapshot refresh.
             let mut select = matches!(signal, Signal::Select);
+            let mut refresh = matches!(signal, Signal::Refresh);
+            let mut playback = matches!(signal, Signal::Playback);
             match signal {
                 Signal::Shutdown => break,
                 Signal::SetFilter(app, allow_fallback) => {
@@ -193,31 +197,55 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 }
                 Signal::Command(cmd) => {
                     let result = binding.as_ref().map(|b| execute(&b.session, cmd));
+                    refresh = !matches!(cmd, MediaCommand::PlayPause);
+                    playback = !refresh;
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
-                Signal::Select | Signal::Refresh => {
+                Signal::Select | Signal::Refresh | Signal::Playback => {
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             Signal::Shutdown => break 'events,
                             Signal::Select => select = true,
-                            Signal::Refresh => (),
+                            Signal::Refresh => refresh = true,
+                            Signal::Playback => playback = true,
                             other => { pending = Some(other); break; }
                         }
                     }
                 }
             }
             let result = (|| -> Result<()> {
-                if select {
+                if refresh {
+                    if let Some(b) = binding.as_mut() { b.cached = None; }
+                }
+                let mut state = binding.as_ref().and_then(|b| status(&b.session).ok());
+                if select || (playback && state != Some(Status::Playing)) {
                     let next = choose(&manager, &preferred, fallback)?;
-                    let old = binding.as_ref().map(|b| b.session.as_raw());
-                    if old != next.as_ref().map(|s| s.as_raw()) {
+                    let app = next.as_ref().map(|s| s.SourceAppUserModelId()
+                        .map(|id| id.to_string_lossy())).transpose()?;
+                    let live = state.is_some_and(|s| s != Status::Closed);
+                    let same_app = binding.as_ref().map(|b| &b.app) == app.as_ref();
+                    // A pause alone should not switch between two idle players.
+                    let keep_idle = !select && live && !next.as_ref()
+                        .is_some_and(|s| status(s).ok() == Some(Status::Playing));
+                    if !(live && same_app || keep_idle) {
                         drop(binding.take());
-                        if let Some(session) = next {
-                            binding = Some(Binding::new(session, &tx)?);
+                        state = None;
+                        if let (Some(session), Some(app)) = (next, app) {
+                            binding = Some(Binding::new(session, app, &tx)?);
                         }
                     }
                 }
-                let snapshot = binding.as_ref().map(|b| read_snapshot(&b.session)).transpose()?;
+                let snapshot = if let Some(b) = binding.as_mut() {
+                    if let Some(cached) = b.cached.as_mut() {
+                        cached.status = status_name(match state {
+                            Some(value) => value,
+                            None => status(&b.session)?,
+                        });
+                    } else {
+                        b.cached = Some(read_snapshot(&b.session)?);
+                    }
+                    b.cached.clone()
+                } else { None };
                 let fingerprint = snapshot.as_ref().map(|s| (
                     s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
                     s.cover_bytes.len(), s.cover_hash,
@@ -315,13 +343,25 @@ fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
     })
 }
 
+// Run each close action before its borrowed stream is released, including on ?.
+struct CloseOnDrop<F: FnOnce()>(Option<F>);
+
+impl<F: FnOnce()> Drop for CloseOnDrop<F> {
+    fn drop(&mut self) {
+        if let Some(close) = self.0.take() { close(); }
+    }
+}
+
 fn read_cover(props: &Properties) -> Result<Vec<u8>> {
     let Ok(reference) = props.Thumbnail() else { return Ok(Vec::new()) };
     let stream = reference.OpenReadAsync()?.get()?;
+    let _close_stream = CloseOnDrop(Some(|| { let _ = stream.Close(); }));
     let size = stream.Size()?;
     if size == 0 || size > 16 * 1024 * 1024 { return Ok(Vec::new()); }
     let input = stream.GetInputStreamAt(0)?;
+    let _close_input = CloseOnDrop(Some(|| { let _ = input.Close(); }));
     let reader = DataReader::CreateDataReader(&input)?;
+    let _close_reader = CloseOnDrop(Some(|| { let _ = reader.Close(); }));
     let loaded = reader.LoadAsync(size as u32)?.get()?;
     let mut bytes = vec![0; loaded as usize];
     reader.ReadBytes(&mut bytes)?;
