@@ -1,4 +1,4 @@
-name: Build Windows Widget
+name: Build Floatune
 
 on:
   push:
@@ -37,13 +37,13 @@ jobs:
       - name: Print executable size
         shell: pwsh
         run: |
-          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/ncm-widget.exe"
+          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/floatune.exe"
           $mb = [math]::Round($exe.Length / 1MB, 2)
           Write-Host "Built $($exe.Name): $($exe.Length) bytes ($mb MB)"
 
-      - name: Upload ncm-widget.exe Artifact
+      - name: Upload floatune.exe Artifact
         uses: actions/upload-artifact@v4
         with:
-          name: ncm-widget-exe
-          path: target/x86_64-pc-windows-msvc/release/ncm-widget.exe
+          name: floatune-exe
+          path: target/x86_64-pc-windows-msvc/release/floatune.exe
           if-no-files-found: error

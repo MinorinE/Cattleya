@@ -1,0 +1,291 @@
+use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::thread::{self, JoinHandle};
+
+use windows::core::{Interface, Result};
+use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::Media::Control::{
+    GlobalSystemMediaTransportControlsSession as Session,
+    GlobalSystemMediaTransportControlsSessionManager as Manager,
+    GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
+    GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
+};
+use windows::Storage::Streams::DataReader;
+use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
+
+use crate::{log, WM_APP_MEDIA_UPDATE};
+
+struct MediaSnapshot {
+    app: String,
+    status: &'static str,
+    title: String,
+    artist: String,
+    album: String,
+    cover_bytes: Vec<u8>,
+}
+
+type Shared = Arc<Mutex<Option<MediaSnapshot>>>;
+static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
+// Guarded by the snapshot mutex, including updates that clear the snapshot.
+static GENERATION: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn log_update(generation: u64) {
+    let Some(shared) = SNAPSHOT.get() else { return };
+    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
+    if generation != GENERATION.load(Ordering::Relaxed) {
+        return;
+    }
+    match slot.as_ref() {
+        Some(s) => log(format_args!(
+            "generation={generation} app={:?} status={} title={:?} artist={:?} album={:?} cover bytes={} format={}",
+            s.app, s.status, s.title, s.artist, s.album, s.cover_bytes.len(), format_of(&s.cover_bytes)
+        )),
+        None => log(format_args!("generation={generation} no active session")),
+    }
+}
+
+enum Signal { Select, Refresh, Shutdown }
+
+pub(crate) struct Handle {
+    tx: mpsc::Sender<Signal>,
+    worker: JoinHandle<()>,
+}
+
+impl Handle {
+    pub(crate) fn shutdown(self) {
+        let _ = self.tx.send(Signal::Shutdown);
+        if self.worker.join().is_err() {
+            log(format_args!("WARN SMTC worker panicked"));
+        }
+    }
+}
+
+pub(crate) fn start(hwnd: HWND, preferred_app: Option<String>, fallback: bool) -> std::io::Result<Handle> {
+    let raw = hwnd.0 as isize;
+    let shared = SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(None))).clone();
+    let (tx, rx) = mpsc::channel();
+    let sender = tx.clone();
+    let worker = thread::Builder::new().name("floatune-smtc".into()).spawn(move || {
+        if let Err(err) = monitor(raw, shared, sender, rx, preferred_app, fallback) {
+            log(format_args!("ERROR SMTC worker: {err}"));
+        }
+    })?;
+    Ok(Handle { tx, worker })
+}
+
+struct ComGuard;
+impl Drop for ComGuard {
+    fn drop(&mut self) {
+        unsafe { CoUninitialize() };
+    }
+}
+
+fn removed(name: &str, result: Result<()>) {
+    log(format_args!("SMTC remove {name}: {result:?}"));
+}
+
+struct Binding {
+    session: Session,
+    media: EventRegistrationToken,
+    playback: Option<EventRegistrationToken>,
+}
+
+impl Binding {
+    fn new(session: Session, tx: &mpsc::Sender<Signal>) -> Result<Self> {
+        let sender = tx.clone();
+        let media = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = sender.send(Signal::Refresh);
+            Ok(())
+        }))?;
+        let mut binding = Self { session, media, playback: None };
+        let sender = tx.clone();
+        binding.playback = Some(binding.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = sender.send(Signal::Select);
+            Ok(())
+        }))?);
+        Ok(binding)
+    }
+}
+
+impl Drop for Binding {
+    fn drop(&mut self) {
+        removed("MediaPropertiesChanged", self.session.RemoveMediaPropertiesChanged(self.media));
+        if let Some(token) = self.playback.take() {
+            removed("PlaybackInfoChanged", self.session.RemovePlaybackInfoChanged(token));
+        }
+    }
+}
+
+fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
+           preferred: Option<String>, fallback: bool) -> Result<()> {
+    unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
+    let _com = ComGuard;
+    let manager = Manager::RequestAsync()?.get()?;
+    let sender = tx.clone();
+    let sessions = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = sender.send(Signal::Select);
+        Ok(())
+    }))?;
+    let sender = tx.clone();
+    let current = manager.CurrentSessionChanged(&TypedEventHandler::new(move |_, _| {
+        let _ = sender.send(Signal::Select);
+        Ok(())
+    }));
+    if let Ok(current) = current {
+        let mut binding: Option<Binding> = None;
+        let preferred = preferred.as_deref().unwrap_or("").trim().to_lowercase();
+        let mut last = None;
+        let mut signal = Signal::Select;
+        'events: loop {
+            let mut select = false;
+            loop {
+                match signal {
+                    Signal::Shutdown => break 'events,
+                    Signal::Select => select = true,
+                    Signal::Refresh => (),
+                }
+                match rx.try_recv() {
+                    Ok(next) => signal = next,
+                    Err(_) => break,
+                }
+            }
+            let result = (|| -> Result<()> {
+                if select {
+                    let next = choose(&manager, &preferred, fallback)?;
+                    let old = binding.as_ref().map(|b| b.session.as_raw());
+                    if old != next.as_ref().map(|s| s.as_raw()) {
+                        drop(binding.take());
+                        if let Some(session) = next {
+                            binding = Some(Binding::new(session, &tx)?);
+                        }
+                    }
+                }
+                let snapshot = binding.as_ref().map(|b| read_snapshot(&b.session)).transpose()?;
+                let fingerprint = snapshot.as_ref().map(|s| (
+                    s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
+                    s.cover_bytes.len(), fnv1a64(&s.cover_bytes),
+                ));
+                if last.as_ref() == Some(&fingerprint) { return Ok(()); }
+                let generation = {
+                    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
+                    *slot = snapshot;
+                    GENERATION.fetch_add(1, Ordering::Relaxed) + 1
+                };
+                unsafe {
+                    PostMessageW(HWND(raw as *mut core::ffi::c_void), WM_APP_MEDIA_UPDATE,
+                                 WPARAM(generation as usize), LPARAM(0))?;
+                }
+                last = Some(fingerprint);
+                Ok(())
+            })();
+            if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
+            match rx.recv() {
+                Ok(next) => signal = next,
+                Err(_) => break,
+            }
+        }
+        drop(binding);
+        removed("CurrentSessionChanged", manager.RemoveCurrentSessionChanged(current));
+    } else {
+        removed("SessionsChanged", manager.RemoveSessionsChanged(sessions));
+        return current.map(|_| ());
+    }
+    removed("SessionsChanged", manager.RemoveSessionsChanged(sessions));
+    Ok(())
+}
+
+fn status(session: &Session) -> Result<Status> {
+    session.GetPlaybackInfo()?.PlaybackStatus()
+}
+
+fn status_name(value: Status) -> &'static str {
+    match value {
+        Status::Playing => "Playing",
+        Status::Paused => "Paused",
+        Status::Stopped => "Stopped",
+        Status::Opened => "Opened",
+        Status::Changing => "Changing",
+        Status::Closed => "Closed",
+        _ => "Unknown",
+    }
+}
+
+fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<Session>> {
+    let sessions = manager.GetSessions()?;
+    let current = manager.GetCurrentSession().ok();
+    let mut first = None;
+    let mut playing = None;
+    let mut matched = None;
+    log(format_args!("SMTC sessions count={}", sessions.Size()?));
+    for session in &sessions {
+        let app = session.SourceAppUserModelId().map(|id| id.to_string_lossy());
+        let state = status(&session).map(status_name);
+        log(format_args!("SMTC candidate app={app:?} status={state:?}"));
+        first.get_or_insert_with(|| session.clone());
+        if matches!(state, Ok("Playing")) {
+            playing.get_or_insert_with(|| session.clone());
+        }
+        if !preferred.is_empty() && app.is_ok_and(|id| id.to_lowercase().contains(preferred)) {
+            matched.get_or_insert(session);
+        }
+    }
+    let selected = if matched.is_some() || (!preferred.is_empty() && !fallback) {
+        matched
+    } else if current.as_ref().and_then(|s| status(s).ok()) == Some(Status::Playing) {
+        current
+    } else {
+        playing.or(current).or(first)
+    };
+    let id = selected.as_ref().map(|s| s.SourceAppUserModelId().map(|v| v.to_string_lossy()));
+    log(format_args!("SMTC selected app={id:?}"));
+    Ok(selected)
+}
+
+fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
+    let props = session.TryGetMediaPropertiesAsync()?.get()?;
+    let cover_bytes = read_cover(&props).unwrap_or_else(|err| {
+        log(format_args!("WARN SMTC thumbnail read failed: {err}"));
+        Vec::new()
+    });
+    Ok(MediaSnapshot {
+        app: session.SourceAppUserModelId()?.to_string_lossy(),
+        status: status_name(status(session)?),
+        title: props.Title()?.to_string_lossy(),
+        artist: props.Artist()?.to_string_lossy(),
+        album: props.AlbumTitle()?.to_string_lossy(),
+        cover_bytes,
+    })
+}
+
+fn read_cover(props: &Properties) -> Result<Vec<u8>> {
+    let Ok(reference) = props.Thumbnail() else { return Ok(Vec::new()) };
+    let stream = reference.OpenReadAsync()?.get()?;
+    let size = stream.Size()?;
+    if size == 0 || size > 16 * 1024 * 1024 { return Ok(Vec::new()); }
+    let input = stream.GetInputStreamAt(0)?;
+    let reader = DataReader::CreateDataReader(&input)?;
+    let loaded = reader.LoadAsync(size as u32)?.get()?;
+    let mut bytes = vec![0; loaded as usize];
+    reader.ReadBytes(&mut bytes)?;
+    Ok(bytes)
+}
+
+fn fnv1a64(bytes: &[u8]) -> u64 {
+    bytes.iter().fold(0xcbf29ce484222325, |hash, &byte| {
+        (hash ^ u64::from(byte)).wrapping_mul(0x100000001b3)
+    })
+}
+
+fn format_of(bytes: &[u8]) -> &'static str {
+    if bytes.is_empty() { "none" }
+    else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "PNG" }
+    else if bytes.starts_with(b"\xff\xd8\xff") { "JPEG" }
+    else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "WebP" }
+    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { "GIF" }
+    else if bytes.starts_with(b"BM") { "BMP" }
+    else if bytes.starts_with(b"II\x2a\0") || bytes.starts_with(b"MM\0\x2a") { "TIFF" }
+    else if bytes.starts_with(b"\0\0\x01\0") { "ICO" }
+    else { "unknown" }
+}

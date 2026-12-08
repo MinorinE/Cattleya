@@ -1,4 +1,6 @@
-﻿#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+mod smtc;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
@@ -16,11 +18,12 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::*;
 
+pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 static BRUSH_DETACHED: AtomicBool = AtomicBool::new(false);
 
-fn log(message: std::fmt::Arguments<'_>) {
+pub(crate) fn log(message: std::fmt::Arguments<'_>) {
     if let Some(lock) = LOG.get() {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap_or_default();
         let mut file = lock.lock().unwrap_or_else(|err| err.into_inner());
@@ -37,7 +40,7 @@ fn init_log() -> io::Result<()> {
         // PanicHookInfo's Display includes file:line:column and the panic message.
         log(format_args!("PANIC {info}"));
     }));
-    log(format_args!("Starting ncm-widget {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
+    log(format_args!("Starting Floatune {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
     Ok(())
 }
 
@@ -71,7 +74,7 @@ unsafe fn run() -> Result<()> {
     if brush.is_invalid() {
         return Err(Error::from_win32());
     }
-    let class_name = w!("NcmWidgetWindowClass");
+    let class_name = w!("FloatuneWindowClass");
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
@@ -87,7 +90,7 @@ unsafe fn run() -> Result<()> {
     }
 
     let result = CreateWindowExW(
-        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class_name, w!("ncm-widget"), WS_POPUP,
+        WS_EX_TOPMOST | WS_EX_TOOLWINDOW, class_name, w!("Floatune"), WS_POPUP,
         100, 100, 320, 84, None, None, instance, None,
     ).and_then(|hwnd| {
         let result = show_and_dispatch(hwnd);
@@ -116,6 +119,15 @@ unsafe fn show_and_dispatch(hwnd: HWND) -> Result<()> {
     }
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px", hwnd.0, dpi as f64 / 96.0, width, height));
     let _ = ShowWindow(hwnd, SW_SHOW);
+    let smtc_handle = smtc::start(hwnd, None, true).map_err(|err| {
+        Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
+    })?;
+    let result = dispatch_messages();
+    smtc_handle.shutdown();
+    result
+}
+
+unsafe fn dispatch_messages() -> Result<()> {
     let mut msg = MSG::default();
     loop {
         match GetMessageW(&mut msg, None, 0, 0).0 {
@@ -135,6 +147,10 @@ unsafe fn show_and_dispatch(hwnd: HWND) -> Result<()> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     let reason = match message {
+        WM_APP_MEDIA_UPDATE => {
+            smtc::log_update(wparam.0 as u64);
+            return LRESULT(0);
+        }
         WM_RBUTTONUP => "right click",
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
