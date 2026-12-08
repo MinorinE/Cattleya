@@ -1,5 +1,6 @@
 use std::sync::{mpsc, Arc, Mutex, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 use std::thread::{self, JoinHandle};
 
 use windows::core::Result;
@@ -17,8 +18,47 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{log, WM_APP_MEDIA_UPDATE};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct TimelineSnapshot {
+    pub start_ms: i64,
+    pub end_ms: i64,
+    pub position_ms: i64,
+    pub captured_at: Instant,
+}
+
+impl TimelineSnapshot {
+    pub fn progress_at(&self, now: Instant, playing: bool) -> Option<f32> {
+        if self.end_ms <= self.start_ms { return None; }
+        let elapsed = if playing { now.saturating_duration_since(self.captured_at).as_secs_f64() * 1000.0 } else { 0.0 };
+        Some(((self.position_ms as f64 - self.start_ms as f64 + elapsed)
+            / (self.end_ms as f64 - self.start_ms as f64)).clamp(0.0, 1.0) as f32)
+    }
+}
+
+fn timeline(session: &Session, playing: bool) -> Result<TimelineSnapshot> {
+    let props = session.GetTimelineProperties()?;
+    let start_ms = props.StartTime()?.Duration / 10_000;
+    let end_ms = props.EndTime()?.Duration / 10_000;
+    let mut position_ms = props.Position()?.Duration / 10_000;
+    if playing {
+        if let Ok(updated) = props.LastUpdatedTime() {
+            if updated.UniversalTime > 0 {
+                if let Ok(unix) = SystemTime::now().duration_since(UNIX_EPOCH) {
+                    let windows_ms = unix.as_millis() as i64 + 11_644_473_600_000;
+                    let delta = windows_ms - updated.UniversalTime / 10_000;
+                    if delta > 0 && end_ms > start_ms && delta <= end_ms - start_ms {
+                        position_ms = position_ms.saturating_add(delta);
+                    }
+                }
+            }
+        }
+    }
+    Ok(TimelineSnapshot { start_ms, end_ms, position_ms, captured_at: Instant::now() })
+}
+
 #[derive(Clone)]
 pub(crate) struct MediaSnapshot {
+    pub(crate) timeline: Option<TimelineSnapshot>,
     pub(crate) app: String,
     pub(crate) status: &'static str,
     pub(crate) title: String,
@@ -58,7 +98,7 @@ pub(crate) fn log_update(generation: u64) {
 pub(crate) enum MediaCommand { Previous, PlayPause, Next }
 
 enum Signal {
-    Select, Refresh, Playback, Shutdown,
+    Select, Refresh, Playback, Timeline, Shutdown,
     Command(MediaCommand),
     SetFilter(Option<String>, bool),
 }
@@ -131,6 +171,7 @@ struct Binding {
     cached: Option<MediaSnapshot>,
     session: Session,
     media: EventRegistrationToken,
+    timeline_token: Option<EventRegistrationToken>,
     playback: Option<EventRegistrationToken>,
 }
 
@@ -141,10 +182,15 @@ impl Binding {
             let _ = sender.send(Signal::Refresh);
             Ok(())
         }))?;
-        let mut binding = Self { app, cached: None, session, media, playback: None };
+        let mut binding = Self { app, cached: None, session, media, timeline_token: None, playback: None };
         let sender = tx.clone();
         binding.playback = Some(binding.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
             let _ = sender.send(Signal::Playback);
+            Ok(())
+        }))?);
+        let sender = tx.clone();
+        binding.timeline_token = Some(binding.session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            let _ = sender.send(Signal::Timeline);
             Ok(())
         }))?);
         Ok(binding)
@@ -154,6 +200,9 @@ impl Binding {
 impl Drop for Binding {
     fn drop(&mut self) {
         removed("MediaPropertiesChanged", self.session.RemoveMediaPropertiesChanged(self.media));
+        if let Some(token) = self.timeline_token.take() {
+            removed("TimelinePropertiesChanged", self.session.RemoveTimelinePropertiesChanged(token));
+        }
         if let Some(token) = self.playback.take() {
             removed("PlaybackInfoChanged", self.session.RemovePlaybackInfoChanged(token));
         }
@@ -188,6 +237,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
             let mut select = matches!(signal, Signal::Select);
             let mut refresh = matches!(signal, Signal::Refresh);
             let mut playback = matches!(signal, Signal::Playback);
+            let mut timeline_changed = matches!(signal, Signal::Timeline);
             match signal {
                 Signal::Shutdown => break,
                 Signal::SetFilter(app, allow_fallback) => {
@@ -201,12 +251,13 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                     playback = !refresh;
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
-                Signal::Select | Signal::Refresh | Signal::Playback => {
+                Signal::Select | Signal::Refresh | Signal::Playback | Signal::Timeline => {
                     while let Ok(next) = rx.try_recv() {
                         match next {
                             Signal::Shutdown => break 'events,
                             Signal::Select => select = true,
                             Signal::Refresh => refresh = true,
+                            Signal::Timeline => timeline_changed = true,
                             Signal::Playback => playback = true,
                             other => { pending = Some(other); break; }
                         }
@@ -217,7 +268,10 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 if refresh {
                     if let Some(b) = binding.as_mut() { b.cached = None; }
                 }
-                let mut state = binding.as_ref().and_then(|b| status(&b.session).ok());
+                let timeline_only = timeline_changed && !(refresh || playback || select);
+                let mut state = if timeline_only { None } else {
+                    binding.as_ref().and_then(|b| status(&b.session).ok())
+                };
                 if select || (playback && state != Some(Status::Playing)) {
                     let next = choose(&manager, &preferred, fallback)?;
                     let app = next.as_ref().map(|s| s.SourceAppUserModelId()
@@ -237,18 +291,24 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 }
                 let snapshot = if let Some(b) = binding.as_mut() {
                     if let Some(cached) = b.cached.as_mut() {
-                        cached.status = status_name(match state {
-                            Some(value) => value,
-                            None => status(&b.session)?,
-                        });
-                    } else {
+                        let old_status = cached.status;
+                        if !timeline_only {
+                            cached.status = status_name(match state {
+                                Some(value) => value,
+                                None => status(&b.session)?,
+                            });
+                        }
+                        if timeline_changed || playback || old_status != cached.status {
+                            cached.timeline = timeline(&b.session, cached.status == "Playing").ok();
+                        }
+                    } else if !timeline_only {
                         b.cached = Some(read_snapshot(&b.session)?);
                     }
                     b.cached.clone()
                 } else { None };
                 let fingerprint = snapshot.as_ref().map(|s| (
                     s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
-                    s.cover_bytes.len(), s.cover_hash,
+                    s.cover_bytes.len(), s.cover_hash, s.timeline,
                 ));
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
                 let generation = {
@@ -332,9 +392,11 @@ fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
         log(format_args!("WARN SMTC thumbnail read failed: {err}"));
         Vec::new()
     });
+    let state = status(session)?;
     Ok(MediaSnapshot {
+        timeline: timeline(session, state == Status::Playing).ok(),
         app: session.SourceAppUserModelId()?.to_string_lossy(),
-        status: status_name(status(session)?),
+        status: status_name(state),
         title: props.Title()?.to_string_lossy(),
         artist: props.Artist()?.to_string_lossy(),
         album: props.AlbumTitle()?.to_string_lossy(),

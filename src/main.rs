@@ -32,6 +32,7 @@ const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 thread_local! {
     static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
     static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
+    static ANIMATION_TIMER: Cell<bool> = const { Cell::new(false) };
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
     static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -141,7 +142,16 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             return Ok(());
         };
         if let Some(renderer) = state.as_mut() {
-            renderer.paint(hwnd, &config, dpi, media.as_ref(), HOVER.get(), PRESS.get())?;
+            let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), HOVER.get(), PRESS.get());
+            let active = matches!(frame, Ok(true)) && IsWindow(hwnd).as_bool();
+            if active && !ANIMATION_TIMER.get() {
+                if SetTimer(hwnd, 1, 33, None) == 0 { return Err(Error::from_win32()); }
+                ANIMATION_TIMER.set(true);
+            } else if !active && ANIMATION_TIMER.get() {
+                KillTimer(hwnd, 1)?;
+                ANIMATION_TIMER.set(false);
+            }
+            frame?;
         }
         if PAINT_AGAIN.replace(false) {
             PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0))?;
@@ -350,6 +360,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
 }
 
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
+    if smtc::latest_snapshot().1.is_none() { return None; }
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let dpi = GetDpiForWindow(hwnd);
@@ -364,6 +375,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         return LRESULT(0);
     }
     let reason = match message {
+        WM_TIMER if wparam.0 == 1 => {
+            if ANIMATION_TIMER.get() { warn("animation frame", redraw(hwnd)); }
+            return LRESULT(0);
+        }
         WM_MOUSEMOVE => {
             let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
@@ -443,6 +458,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            if ANIMATION_TIMER.replace(false) { warn("stop animation", KillTimer(hwnd, 1)); }
             if let Some(tray) = TRAY.take() {
                 notify(hwnd, tray, NIM_DELETE);
                 if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }

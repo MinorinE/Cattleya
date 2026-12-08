@@ -1,30 +1,46 @@
 use std::{fs, io::{self, Write}};
 
 const TEMPLATE: &str = "\
-# 窗口位置、尺寸与圆角（逻辑像素）
+# 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）
 x=100
 y=100
-width=320
-height=84
-corner_radius=14
+width=336
+height=96
+corner_radius=18
 
-# 颜色与透明度
-bg_color=#1E1E24
-bg_alpha=215
+# 外观配色（高定暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
+bg_color=#141416
+bg_alpha=240
 title_color=#FFFFFF
-artist_color=#B8B8C2
-accent_color=#E83C3C
+artist_color=#8A8A93
+accent_color=#F2F2F4
 
 # 字体与字号
 font_family=Microsoft YaHei UI
-title_size=15
+title_size=16
 artist_size=12
 
-# 首选播放器留空表示自动选择
+# 频谱与进度条开关
+spectrum_enabled=true
+progress_enabled=true
+
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right）
+dock_mode=floating
+edge_snap_enabled=true
+edge_snap_distance=24
+island_offset_x=12
+island_offset_y=6
+peek_on_track_change=true
+peek_duration_sec=3.5
+
+# 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）
 preferred_app=
 fallback_any_player=true
 click_through=false
 ";
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight }
 
 #[derive(Clone)]
 pub(crate) struct Config {
@@ -41,6 +57,15 @@ pub(crate) struct Config {
     pub font_family: String,
     pub title_size: f32,
     pub artist_size: f32,
+    pub spectrum_enabled: bool,
+    pub progress_enabled: bool,
+    pub dock_mode: DockMode,
+    pub edge_snap_enabled: bool,
+    pub edge_snap_distance: i32,
+    pub island_offset_x: i32,
+    pub island_offset_y: i32,
+    pub peek_on_track_change: bool,
+    pub peek_duration_sec: f32,
     pub preferred_app: Option<String>,
     pub fallback_any_player: bool,
     pub click_through: bool,
@@ -51,17 +76,26 @@ impl Default for Config {
         Self {
             x: 100,
             y: 100,
-            width: 320,
-            height: 84,
-            corner_radius: 14.0,
-            bg_color: 0x1E1E24,
-            bg_alpha: 215,
+            width: 336,
+            height: 96,
+            corner_radius: 18.0,
+            bg_color: 0x141416,
+            bg_alpha: 240,
             title_color: 0xFFFFFF,
-            artist_color: 0xB8B8C2,
-            accent_color: 0xE83C3C,
+            artist_color: 0x8A8A93,
+            accent_color: 0xF2F2F4,
             font_family: "Microsoft YaHei UI".into(),
-            title_size: 15.0,
+            title_size: 16.0,
             artist_size: 12.0,
+            spectrum_enabled: true,
+            progress_enabled: true,
+            dock_mode: DockMode::Floating,
+            edge_snap_enabled: true,
+            edge_snap_distance: 24,
+            island_offset_x: 12,
+            island_offset_y: 6,
+            peek_on_track_change: true,
+            peek_duration_sec: 3.5,
             preferred_app: None,
             fallback_any_player: true,
             click_through: false,
@@ -128,6 +162,15 @@ impl Config {
                 "font_family" => field!(font_family, (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())),
                 "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
+                "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
+                "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
+                "dock_mode" => field!(dock_mode, match value { "floating" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), _ => None }),
+                "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
+                "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
+                "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),
+                "island_offset_y" => field!(island_offset_y, value.parse::<i32>().ok()),
+                "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
+                "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
                 "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),

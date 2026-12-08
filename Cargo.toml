@@ -1,10 +1,10 @@
 [package]
 name = "floatune"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2021"
 
 [dependencies]
-# 唯一允许的第三方依赖，严格锁死 0.58.0，按 SPEC.md 2.1 白名单固定
+# 唯一允许的第三方依赖，严格锁死 0.58.0，按 SPEC.md 2.1 一次性固定 24 项白名单以最大化 CI 缓存命中率
 windows = { version = "=0.58.0", features = [
     "Foundation",
     "Foundation_Collections",
@@ -14,6 +14,12 @@ windows = { version = "=0.58.0", features = [
     "Win32_Foundation",
     "Win32_System_Com",
     "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_Media_Audio",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_UI_Controls",
+    "Win32_UI_Controls_Dialogs",
     "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
     "Win32_UI_HiDpi",
@@ -27,8 +33,5 @@ windows = { version = "=0.58.0", features = [
 ] }
 
 [profile.release]
-# M5 终版发布配置：极限体积压缩、跨模块 LTO 内联与符号裁剪
-opt-level = "s"
-lto = true
-codegen-units = 1
-strip = true
+# M6-M8 CI 迭代阶段显式关闭 LTO 以保证约 1 分钟极速编译；M9 终版再开启 opt-level = "s"、lto = true、codegen-units = 1、strip = true
+lto = false

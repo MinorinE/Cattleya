@@ -1,3 +1,4 @@
+use std::time::Instant;
 use crate::{config::Config, smtc::MediaSnapshot};
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
 use windows::Foundation::Numerics::Matrix3x2;
@@ -104,11 +105,11 @@ fn physical_size(c: &Config, scale: f32) -> SIZE {
 
 fn buttons(size: SIZE, s: f32) -> [(ControlButton, D2D_RECT_F); 3] {
     let (w, h) = (size.cx as f32, size.cy as f32);
-    let pad = (10.0*s).min(w.min(h)*0.12);
-    let cell = (27.0*s).min(w*0.10).min(h*0.7);
-    let left = w-pad-3.0*cell;
-    let top = (h-cell)*0.5;
-    let area = |i: f32| rect(left+i*cell, top, left+(i+1.0)*cell, top+cell);
+    let right = w - 12.0*s;
+    let area = |i: f32| {
+        let x = right + (36.0*i - 104.0)*s;
+        rect(x, h-44.0*s, x+32.0*s, h-12.0*s)
+    };
     [(ControlButton::Previous, area(0.0)), (ControlButton::PlayPause, area(1.0)), (ControlButton::Next, area(2.0))]
 }
 
@@ -116,8 +117,103 @@ pub(crate) fn hit_test(c: &Config, dpi: u32, x: i32, y: i32) -> Option<ControlBu
     let scale = dpi as f32 / 96.0;
     let (x, y) = (x as f32, y as f32);
     buttons(physical_size(c, scale), scale).into_iter().find_map(|(button, r)| {
-        (x >= r.left && x < r.right && y >= r.top && y < r.bottom).then_some(button)
+        (x >= r.left-2.0*scale && x < r.right+2.0*scale && y >= r.top-2.0*scale && y < r.bottom+2.0*scale).then_some(button)
     })
+}
+
+#[derive(Clone, Copy)]
+struct Spring {
+    from: f32, to: f32, value: f32, omega: f32, start: Instant,
+}
+
+impl Spring {
+    fn fixed(value: f32, now: Instant) -> Self {
+        Self { from: value, to: value, value, omega: 1.0, start: now }
+    }
+
+    fn update(&mut self, target: f32, omega: f32, now: Instant) -> bool {
+        let phase = self.omega * now.duration_since(self.start).as_secs_f32();
+        self.value = if phase >= 8.0 { self.to } else {
+            self.to + (self.from - self.to) * (-phase).exp() * (1.0 + phase)
+        };
+        if target != self.to {
+            self.from = self.value;
+            self.to = target;
+            self.start = now;
+            self.omega = omega;
+        }
+        self.from != self.to && now.duration_since(self.start).as_secs_f32()*self.omega < 8.0
+    }
+}
+
+struct Animation {
+    epoch: Instant, last_sample: Instant, track: Option<(String,String,String,String,u64)>,
+    playing: bool, cover: Spring, zoom: Spring, dot: Spring, glyph: Spring,
+    bar: Spring, progress: f32, hover: [Spring;3], press: [Spring;3], bands: [Spring;12],
+}
+
+impl Animation {
+    fn new() -> Self {
+        let now = Instant::now();
+        let fixed = |v| Spring::fixed(v, now);
+        Self { epoch: now, last_sample: now, track: None, playing: false, cover: fixed(1.0),
+            zoom: fixed(1.0), dot: fixed(0.0), glyph: fixed(1.0), bar: fixed(0.0), progress: 0.0,
+            hover: [fixed(0.0);3], press: [fixed(0.0);3], bands: [fixed(2.0);12] }
+    }
+
+    fn update(&mut self, c: &Config, media: Option<&MediaSnapshot>, hover: Option<ControlButton>,
+        press: Option<ControlButton>) -> bool {
+        let now = Instant::now();
+        let playing = media.is_some_and(|m| m.status == "Playing");
+        let progress = media.and_then(|m| m.timeline?.progress_at(now, playing));
+        if let Some(value) = progress { self.progress = value; }
+        match media {
+            Some(m) => {
+                let changed = !self.track.as_ref().is_some_and(|(app, title, artist, album, cover)| {
+                    app == &m.app && title == &m.title && artist == &m.artist && album == &m.album && *cover == m.cover_hash
+                });
+                if changed {
+                    self.track = Some((m.app.clone(), m.title.clone(), m.artist.clone(), m.album.clone(), m.cover_hash));
+                    if !m.cover_bytes.is_empty() {
+                        self.cover = Spring::fixed(0.0, now);
+                        self.zoom = Spring::fixed(0.97, now);
+                    }
+                }
+            }
+            None => self.track = None,
+        }
+        if playing != self.playing && media.is_some() { self.glyph = Spring::fixed(0.0, now); }
+        self.playing = playing;
+        let flag = |v: bool| if v { 1.0 } else { 0.0 };
+        let mut active = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
+        active |= self.cover.update(1.0, 24.0, now);
+        active |= self.zoom.update(1.0, 26.0, now);
+        active |= self.dot.update(flag(playing), 22.0, now);
+        active |= self.glyph.update(1.0, 36.0, now);
+        active |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
+        for (i, button) in [ControlButton::Previous, ControlButton::PlayPause, ControlButton::Next].into_iter().enumerate() {
+            let hot = media.is_some() && hover == Some(button);
+            let down = hot && press == Some(button);
+            active |= self.hover[i].update(flag(hot), if hot {50.0} else {40.0}, now);
+            active |= self.press[i].update(flag(down), if down {70.0} else {40.0}, now);
+        }
+        let sample = now.duration_since(self.last_sample).as_millis() >= 33;
+        if sample { self.last_sample = now; }
+        let t = now.duration_since(self.epoch).as_secs_f64();
+        for (i, band) in self.bands.iter_mut().enumerate() {
+            if playing && c.spectrum_enabled {
+                if sample {
+                    let i = i as f64;
+                    let k = 0.30 + 0.70*(t/0.3+i*0.9).sin().abs()*(0.6+0.4*(t/0.8+i*1.7).sin());
+                    let delta = 2.0 + 20.0*k as f32 - band.value;
+                    *band = Spring::fixed(band.value + delta*if delta > 0.0 {0.30} else {0.10}, now);
+                }
+            } else if c.spectrum_enabled {
+                active |= band.update(2.0, 26.0, now);
+            } else { *band = Spring::fixed(2.0, now); }
+        }
+        active
+    }
 }
 
 struct Target {
@@ -184,61 +280,114 @@ impl Target {
         self.rt.FillRoundedRectangle(shape, &self.ink);
     }
 
-    unsafe fn text(&self, text: &str, font: &IDWriteTextFormat, area: D2D_RECT_F, rgb: u32) {
+    unsafe fn text(&self, text: &str, font: &IDWriteTextFormat, area: D2D_RECT_F, rgb: u32, alpha: f32) {
         if area.right <= area.left || area.bottom <= area.top { return; }
-        self.ink.SetColor(&rgba(rgb, 1.0));
+        self.ink.SetColor(&rgba(rgb, alpha));
         let utf16: Vec<_> = text.encode_utf16().collect();
         self.rt.DrawText(&utf16, font, &area, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
     unsafe fn draw(&self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
-        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<()> {
+        a: &Animation, write: &IDWriteFactory) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let radius = (c.corner_radius * s).min(w.min(h) * 0.5);
+        let left = 98.0*s;
+        let right = w-12.0*s;
+        let artist_bottom = h-46.0*s;
+        let artist_top = artist_bottom-(c.artist_size*1.5).ceil()*s;
+        let title_h = (c.title_size*1.4).ceil()*s;
+        let title_top = artist_top-s-title_h;
+        let room = right-left-if media.is_some() {14.0*s} else {0.0};
+        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let layout = if room > 0.0 {
+            let text: Vec<_> = title.encode_utf16().collect();
+            let layout = write.CreateTextLayout(&text, &fonts.title, room, title_h)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let mut lines = [DWRITE_LINE_METRICS::default()];
+            let mut count = 0;
+            let dot_y = if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() && count == 1 {
+                title_top + metrics.top + lines[0].baseline - 0.37*c.title_size*s
+            } else {
+                title_top + title_h*0.5
+            };
+            Some((layout, metrics.widthIncludingTrailingWhitespace.min(room), dot_y))
+        } else { None };
         self.rt.BeginDraw();
         self.rt.Clear(Some(&rgba(0, 0.0)));
         self.fill(&rounded(rect(0.0, 0.0, w, h), radius), c.bg_color, c.bg_alpha as f32 / 255.0);
-        self.ink.SetColor(&rgba(0xffffff, 0.12));
+        self.ink.SetColor(&rgba(0xffffff, 0.08));
         self.rt.DrawRoundedRectangle(&rounded(rect(0.5, 0.5, w-0.5, h-0.5), (radius-0.5).max(0.0)), &self.ink, 1.0, None);
 
-        let pad = (10.0*s).min(w.min(h)*0.12);
-        let side = (h-2.0*pad).min(w*0.28);
-        let top = (h-side)*0.5;
-        let tile = rounded(rect(pad, top, pad+side, top+side), (9.0*s).min(side*0.5));
+        let pad = 12.0*s;
+        let side = 72.0*s;
+        let r = (c.corner_radius-12.0).clamp(2.0,12.0)*s;
+        let tile = rounded(rect(pad,pad,pad+side,pad+side),r);
         if let Some((bitmap, brush)) = &self.cover {
             let source = bitmap.GetSize();
-            let zoom = (side/source.width).max(side/source.height);
+            let scaled = side*a.zoom.value;
+            let inset = (side-scaled)*0.5;
+            let zoom = (scaled/source.width).max(scaled/source.height);
             brush.SetTransform(&Matrix3x2 { M11: zoom, M12: 0.0, M21: 0.0, M22: zoom,
-                M31: pad+(side-source.width*zoom)*0.5, M32: top+(side-source.height*zoom)*0.5 });
-            self.rt.FillRoundedRectangle(&tile, brush);
+                M31: pad+(side-source.width*zoom)*0.5, M32: pad+(side-source.height*zoom)*0.5 });
+            brush.SetOpacity(a.cover.value);
+            let radius = r*a.zoom.value;
+            self.rt.FillRoundedRectangle(&rounded(rect(pad+inset,pad+inset,pad+side-inset,pad+side-inset),radius), brush);
+            self.ink.SetColor(&rgba(0xffffff,0.06));
+            self.rt.DrawRoundedRectangle(&rounded(rect(pad+inset+0.5,pad+inset+0.5,pad+side-inset-0.5,pad+side-inset-0.5),
+                (radius-0.5).max(0.0)), &self.ink, 1.0, None);
         } else {
-            self.fill(&tile, c.accent_color, 0.18);
-            self.text("\u{E8D6}", &fonts.icon, tile.rect, c.accent_color);
+            self.fill(&tile, 0xffffff, 0.05);
+            self.text("\u{E8D6}", &fonts.note, tile.rect, c.artist_color, 0.55);
         }
-
-        let controls = buttons(size, s);
-        let left = pad+side+10.0*s;
-        let right = controls[0].1.left-5.0*s;
-        let mid = h*0.5;
-        let title = media.map_or("Floatune", |m| m.title.as_str());
-        let artist = media.map_or("等待媒体播放…", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
-        self.text(title, &fonts.title, rect(left, (mid-c.title_size*s*1.55).max(0.0), right, mid), c.title_color);
-        self.text(artist, &fonts.artist, rect(left, mid, right, (mid+c.artist_size*s*1.55).min(h)), c.artist_color);
-        let playing = media.is_some_and(|m| m.status == "Playing");
-        for (button, area) in controls {
-            let glyph = match button {
-                ControlButton::Previous => "\u{E892}",
-                ControlButton::Next => "\u{E893}",
-                ControlButton::PlayPause if playing => "\u{E769}",
-                ControlButton::PlayPause => "\u{E768}",
+        let artist = media.map_or("等待媒体播放", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
+        self.text(artist, &fonts.artist, rect(left,artist_top,right,artist_bottom), c.artist_color,1.0);
+        if let Some((layout, width, dot_y)) = layout {
+            self.ink.SetColor(&rgba(c.title_color,1.0));
+            self.rt.DrawTextLayout(D2D_POINT_2F { x:left, y:title_top }, &layout, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            if media.is_some() {
+                let point = D2D_POINT_2F { x:left+width+10.0*s, y:dot_y };
+                let k = a.dot.value;
+                let ellipse = |radius| D2D1_ELLIPSE { point, radiusX:radius*s, radiusY:radius*s };
+                self.ink.SetColor(&rgba(c.accent_color,0.14*k));
+                self.rt.FillEllipse(&ellipse(4.0), &self.ink);
+                let off = rgba(c.artist_color,0.45);
+                let on = rgba(c.accent_color,0.95);
+                let mix = |x:f32,y:f32| x+(y-x)*k;
+                self.ink.SetColor(&D2D1_COLOR_F { r:mix(off.r,on.r),g:mix(off.g,on.g),b:mix(off.b,on.b),a:mix(off.a,on.a) });
+                self.rt.FillEllipse(&ellipse(2.0), &self.ink);
+            }
+        }
+        if c.spectrum_enabled {
+            for (i, band) in a.bands.iter().enumerate() {
+                let x = left+i as f32*6.0*s;
+                self.fill(&rounded(rect(x,h-(12.0+band.value)*s,x+3.0*s,h-12.0*s),1.5*s),c.accent_color,0.50);
+            }
+        }
+        if right > left && a.bar.value > 0.0 {
+            let bar = |end| rounded(rect(left,h-8.0*s,end,h-6.0*s),s);
+            self.fill(&bar(right),c.accent_color,0.10*a.bar.value);
+            let played = (right-left)*a.progress;
+            if played.round() > 0.0 {
+                self.fill(&bar((left+played.max(2.0*s)).min(right)),c.accent_color,0.82*a.bar.value);
+            }
+        }
+        for (i,(button,area)) in buttons(size,s).into_iter().enumerate() {
+            let hv = a.hover[i].value;
+            let down = a.press[i].value;
+            let scale = 1.0-0.06*down;
+            let cx = (area.left+area.right)*0.5;
+            let cy = (area.top+area.bottom)*0.5;
+            self.rt.SetTransform(&Matrix3x2 { M11:scale,M12:0.0,M21:0.0,M22:scale,M31:cx*(1.0-scale),M32:cy*(1.0-scale) });
+            if media.is_some() { self.fill(&rounded(area,8.0*s),0xffffff,0.06*hv+0.04*down); }
+            let (glyph,font,alpha) = match button {
+                ControlButton::Previous => ("\u{E892}", &fonts.icon,0.62*(1.0+0.6*hv)),
+                ControlButton::Next => ("\u{E893}", &fonts.icon,0.62*(1.0+0.6*hv)),
+                ControlButton::PlayPause => (if a.playing {"\u{E769}"} else {"\u{E768}"}, &fonts.main,a.glyph.value),
             };
-            let middle = button == ControlButton::PlayPause;
-            let color = if middle && playing { c.accent_color } else { c.title_color };
-            let alpha = if pressed == Some(button) && hovered == Some(button) { 0.40 }
-                else if hovered == Some(button) { 0.28 } else if middle { 0.18 } else { 0.0 };
-            if alpha > 0.0 { self.fill(&rounded(area, (area.right-area.left)*0.5), color, alpha); }
-            self.text(glyph, &fonts.icon, area, color);
+            self.text(glyph,font,area,c.accent_color,if media.is_none() {0.22} else {alpha});
         }
+        self.rt.SetTransform(&Matrix3x2 { M11:1.0,M12:0.0,M21:0.0,M22:1.0,M31:0.0,M32:0.0 });
         self.rt.EndDraw(None, None)
     }
 }
@@ -249,6 +398,8 @@ struct Fonts {
     sizes: (u32, u32),
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
+    main: IDWriteTextFormat,
+    note: IDWriteTextFormat,
     icon: IDWriteTextFormat,
 }
 
@@ -266,6 +417,7 @@ unsafe fn font(factory: &IDWriteFactory, family: PCWSTR, size: f32, weight: DWRI
 }
 
 pub(crate) struct Renderer {
+    animation: Animation,
     target: Target,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
@@ -291,11 +443,11 @@ impl Renderer {
         }
         let icon_family = if exists.as_bool() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
         let target = Target::new(&factory)?;
-        Ok(Self { target, dib: None, fonts: None, icon_family, factory, wic, write, _apartment: apartment })
+        Ok(Self { animation: Animation::new(), target, dib: None, fonts: None, icon_family, factory, wic, write, _apartment: apartment })
     }
 
     pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
-        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<()> {
+        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<bool> {
         let scale = dpi as f32 / 96.0;
         let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
@@ -308,20 +460,23 @@ impl Renderer {
             self.fonts = Some(Fonts { dpi, family: c.font_family.clone(), sizes,
                 title: font(&self.write, family, c.title_size*scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
                 artist: font(&self.write, family, c.artist_size*scale, DWRITE_FONT_WEIGHT_NORMAL, false)?,
-                icon: font(&self.write, self.icon_family, 15.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
+                main: font(&self.write, self.icon_family, 20.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
+                note: font(&self.write, self.icon_family, 24.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
+                icon: font(&self.write, self.icon_family, 16.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
             });
         }
         let (Some(dib), Some(fonts)) = (&self.dib, &self.fonts) else { return Err(Error::from(E_FAIL)); };
         let bounds = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
+        let active = self.animation.update(c,media,hovered,pressed);
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
                 .and_then(|_| self.target.update_cover(&self.wic, media))
-                .and_then(|_| self.target.draw(c, media, fonts, size, scale, hovered, pressed));
+                .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, &self.write));
             match result {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.target = Target::new(&self.factory)?;
                 }
-                other => { other?; return dib.present(hwnd); }
+                other => { other?; dib.present(hwnd)?; return Ok(active); }
             }
         }
         Err(Error::from(D2DERR_RECREATE_TARGET))
