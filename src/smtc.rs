@@ -147,7 +147,7 @@ pub(crate) fn start(hwnd: HWND, preferred_app: Option<String>, fallback: bool) -
     let shared = SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(None))).clone();
     let (tx, rx) = mpsc::channel();
     let sender = tx.clone();
-    let worker = thread::Builder::new().name("floatune-smtc".into()).spawn(move || {
+    let worker = thread::Builder::new().name("floatune-smtc".into()).stack_size(256 * 1024).spawn(move || {
         if let Err(err) = monitor(raw, shared, sender, rx, preferred_app, fallback) {
             log(format_args!("ERROR SMTC worker: {err}"));
         }

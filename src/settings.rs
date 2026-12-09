@@ -1,6 +1,6 @@
 use crate::{
     config::{color, Config, DockMode, FpsMode},
-    render::{card_rect, Dib, Renderer, Spring},
+    render::{card_rect, rasterize_text, Dib, GlyphMask, Image, RectF, Renderer, Spring, Surface},
     smtc::MediaSnapshot,
 };
 use std::{
@@ -11,14 +11,9 @@ use std::{
 };
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
-    Foundation::Numerics::Matrix3x2,
     Win32::{
         Foundation::*,
-        Graphics::{
-            Direct2D::{Common::*, *},
-            DirectWrite::*,
-            Gdi::*,
-        },
+        Graphics::{DirectWrite::*, Gdi::*},
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::EM_SETSEL, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*,
@@ -85,8 +80,8 @@ impl Box2 {
             mix(self.h, b.h, t),
         )
     }
-    fn physical(self, s: f32) -> D2D_RECT_F {
-        D2D_RECT_F {
+    fn physical(self, s: f32) -> RectF {
+        RectF {
             left: (self.x * s).round(),
             top: (self.y * s).round(),
             right: ((self.x + self.w) * s).round(),
@@ -599,78 +594,31 @@ impl Ui {
 }
 
 // All chrome coordinates are logical. Only the canvas converts them to physical pixels.
+const STAGE_STOPS: [(u32, f32); 2] = [(0x08080a, 1.), (0x3a3a40, 1.)];
+const HUE_STOPS: [(u32, f32); 7] = [
+    (0xff0000, 1.),
+    (0xffff00, 1.),
+    (0x00ff00, 1.),
+    (0x00ffff, 1.),
+    (0x0000ff, 1.),
+    (0xff00ff, 1.),
+    (0xff0000, 1.),
+];
+const SHADE_STOPS: [(u32, f32); 2] = [(0, 0.), (0, 1.)];
+
 struct Canvas {
     brand_end: f32,
-    rt: ID2D1DCRenderTarget,
-    ink: ID2D1SolidColorBrush,
+    write: IDWriteFactory2,
     formats: Vec<IDWriteTextFormat>,
-    stage: ID2D1LinearGradientBrush,
-    hues: ID2D1LinearGradientBrush,
-    shade: ID2D1LinearGradientBrush,
-    sv: Option<(u32, ID2D1LinearGradientBrush)>,
+    masks: HashMap<(usize, u8, i32, i32, String), GlyphMask>,
     s: f32,
     alpha: f32,
     dx: f32,
     dy: f32,
 }
-fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
-    D2D1_COLOR_F {
-        r: ((rgb >> 16) & 255) as f32 / 255.,
-        g: ((rgb >> 8) & 255) as f32 / 255.,
-        b: (rgb & 255) as f32 / 255.,
-        a,
-    }
-}
-fn pt(x: f32, y: f32) -> D2D_POINT_2F {
-    D2D_POINT_2F { x, y }
-}
-unsafe fn gradient(
-    rt: &ID2D1DCRenderTarget,
-    colors: &[(u32, f32)],
-) -> Result<ID2D1LinearGradientBrush> {
-    let stops: Vec<_> = colors
-        .iter()
-        .enumerate()
-        .map(|(i, (c, a))| D2D1_GRADIENT_STOP {
-            position: i as f32 / (colors.len() - 1) as f32,
-            color: rgba(*c, *a),
-        })
-        .collect();
-    let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
-    rt.CreateLinearGradientBrush(
-        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
-            startPoint: pt(0., 0.),
-            endPoint: pt(1., 0.),
-        },
-        None,
-        &stops,
-    )
-}
-unsafe fn paint_gradient(
-    rt: &ID2D1DCRenderTarget,
-    brush: &ID2D1LinearGradientBrush,
-    r: D2D_RECT_F,
-    radius: f32,
-    a: f32,
-    from: D2D_POINT_2F,
-    to: D2D_POINT_2F,
-) {
-    brush.SetStartPoint(from);
-    brush.SetEndPoint(to);
-    brush.SetOpacity(a);
-    rt.FillRoundedRectangle(
-        &D2D1_ROUNDED_RECT {
-            rect: r,
-            radiusX: radius,
-            radiusY: radius,
-        },
-        brush,
-    );
-}
 impl Canvas {
     unsafe fn new(card: &Renderer, s: f32) -> Result<Self> {
-        let rt = card.canvas();
-        let ink = rt.CreateSolidColorBrush(&rgba(WHITE, 1.), None)?;
+        let write = card.writer().clone();
         let mut formats = Vec::new();
         for (size, bold, icon) in [
             (13., false, false),
@@ -685,7 +633,7 @@ impl Canvas {
             } else {
                 w!("Microsoft YaHei UI")
             };
-            let fmt = card.writer().CreateTextFormat(
+            let fmt = write.CreateTextFormat(
                 family,
                 None,
                 if bold {
@@ -703,35 +651,15 @@ impl Canvas {
             formats.push(fmt);
         }
         let brand: Vec<u16> = "Floatune".encode_utf16().collect();
-        let layout = card
-            .writer()
-            .CreateTextLayout(&brand, &formats[3], 76. * s, 20. * s)?;
+        let layout = write.CreateTextLayout(&brand, &formats[3], 76. * s, 20. * s)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics)?;
         let brand_end = 48. + metrics.width / s + 6.;
-        let stage = gradient(&rt, &[(0x08080a, 1.), (0x3a3a40, 1.)])?;
-        let hues = gradient(
-            &rt,
-            &[
-                (0xff0000, 1.),
-                (0xffff00, 1.),
-                (0x00ff00, 1.),
-                (0x00ffff, 1.),
-                (0x0000ff, 1.),
-                (0xff00ff, 1.),
-                (0xff0000, 1.),
-            ],
-        )?;
-        let shade = gradient(&rt, &[(0, 0.), (0, 1.)])?;
         Ok(Self {
-            rt,
-            ink,
+            write,
             formats,
+            masks: HashMap::new(),
             brand_end,
-            stage,
-            hues,
-            shade,
-            sv: None,
             s,
             alpha: 1.,
             dx: 0.,
@@ -743,36 +671,25 @@ impl Canvas {
         self.dx = x;
         self.dy = y;
     }
-    fn rect(&self, r: Box2) -> D2D_RECT_F {
+    fn rect(&self, r: Box2) -> RectF {
         r.offset(self.dx, self.dy).physical(self.s)
     }
-    fn shape(&self, r: Box2, rad: f32) -> D2D1_ROUNDED_RECT {
-        D2D1_ROUNDED_RECT {
-            rect: self.rect(r),
-            radiusX: rad * self.s,
-            radiusY: rad * self.s,
-        }
-    }
-    unsafe fn fill(&self, r: Box2, rad: f32, c: u32, a: f32) {
+    fn fill(&self, surf: &mut Surface<'_>, r: Box2, rad: f32, c: u32, a: f32) {
         if self.alpha * a <= 0. || r.w <= 0. || r.h <= 0. {
             return;
         }
-        self.ink.SetColor(&rgba(c, a * self.alpha));
-        self.rt.FillRoundedRectangle(&self.shape(r, rad), &self.ink);
+        surf.fill_rounded_rect(self.rect(r), rad * self.s, c, a * self.alpha);
     }
-    unsafe fn stroke(&self, r: Box2, rad: f32, c: u32, a: f32) {
-        let mut q = self.shape(r, rad);
-        q.rect.left += 0.5;
-        q.rect.right -= 0.5;
-        q.rect.top += 0.5;
-        q.rect.bottom -= 0.5;
-        q.radiusX = (q.radiusX - 0.5).max(0.);
-        q.radiusY = q.radiusX;
-        self.ink.SetColor(&rgba(c, self.alpha * a));
-        self.rt.DrawRoundedRectangle(&q, &self.ink, 1., None);
+    fn stroke(&self, surf: &mut Surface<'_>, r: Box2, rad: f32, c: u32, a: f32) {
+        if self.alpha * a <= 0. || r.w <= 0. || r.h <= 0. {
+            return;
+        }
+        surf.stroke_rounded_rect(self.rect(r), rad * self.s, c, a * self.alpha);
     }
+    #[allow(clippy::too_many_arguments)]
     unsafe fn text(
-        &self,
+        &mut self,
+        surf: &mut Surface<'_>,
         r: Box2,
         v: &str,
         font: usize,
@@ -783,28 +700,29 @@ impl Canvas {
         if v.is_empty() || self.alpha * a <= 0. {
             return;
         }
-        let fmt = &self.formats[font];
-        let _ = fmt.SetTextAlignment(align);
-        self.ink.SetColor(&rgba(c, self.alpha * a));
-        let units: Vec<_> = v.encode_utf16().collect();
-        self.rt.DrawText(
-            &units,
-            fmt,
-            &self.rect(r),
-            &self.ink,
-            D2D1_DRAW_TEXT_OPTIONS_CLIP,
-            DWRITE_MEASURING_MODE_NATURAL,
-        );
+        let phys = self.rect(r);
+        let rw = (phys.right - phys.left).round() as i32;
+        let rh = (phys.bottom - phys.top).round() as i32;
+        if rw <= 0 || rh <= 0 {
+            return;
+        }
+        let key = (font, align.0 as u8, rw, rh, v.to_owned());
+        if !self.masks.contains_key(&key) {
+            if self.masks.len() >= 256 {
+                self.masks.clear();
+            }
+            let fmt = &self.formats[font];
+            let _ = fmt.SetTextAlignment(align);
+            if let Ok(mask) = rasterize_text(&self.write, v, fmt, rw as f32, rh as f32) {
+                self.masks.insert(key.clone(), mask);
+            }
+        }
+        if let Some(mask) = self.masks.get(&key) {
+            surf.draw_mask(mask, phys.left, phys.top, phys, c, self.alpha * a);
+        }
     }
-    unsafe fn zoom(&self, k: f32, x: f32, y: f32) {
-        self.rt.SetTransform(&Matrix3x2 {
-            M11: k,
-            M12: 0.,
-            M21: 0.,
-            M22: k,
-            M31: x * self.s * (1. - k),
-            M32: y * self.s * (1. - k),
-        });
+    fn zoom(&self, surf: &mut Surface<'_>, k: f32, x: f32, y: f32) {
+        surf.set_transform(k, x * self.s * (1. - k), y * self.s * (1. - k));
     }
 }
 const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
@@ -842,12 +760,21 @@ fn effects(u: &mut Ui, id: Hit) -> (f32, f32, f32) {
         ),
     )
 }
-unsafe fn button(g: &Canvas, u: &mut Ui, id: Hit, r: Box2, title: &str, primary: bool) {
+unsafe fn button(
+    g: &mut Canvas,
+    surf: &mut Surface<'_>,
+    u: &mut Ui,
+    id: Hit,
+    r: Box2,
+    title: &str,
+    primary: bool,
+) {
     let (h, p, f) = effects(u, id);
-    g.zoom(1. - 0.03 * p, r.x + r.w / 2. + g.dx, r.y + r.h / 2. + g.dy);
+    g.zoom(surf, 1. - 0.03 * p, r.x + r.w / 2. + g.dx, r.y + r.h / 2. + g.dy);
     let secondary = id == Hit::Button(1);
     let close = id == Hit::Close;
     g.fill(
+        surf,
         r,
         8.,
         WHITE,
@@ -858,9 +785,10 @@ unsafe fn button(g: &Canvas, u: &mut Ui, id: Hit, r: Box2, title: &str, primary:
         },
     );
     if !primary && (!close || f > 0.) {
-        g.stroke(r, 8., WHITE, if close { 0.55 * f } else { 0.1 + 0.45 * f });
+        g.stroke(surf, r, 8., WHITE, if close { 0.55 * f } else { 0.1 + 0.45 * f });
     }
     g.text(
+        surf,
         r,
         title,
         if close { 5 } else { 0 },
@@ -872,15 +800,16 @@ unsafe fn button(g: &Canvas, u: &mut Ui, id: Hit, r: Box2, title: &str, primary:
             0.62 + 0.38 * h
         },
     );
-    g.zoom(1., 0., 0.);
+    g.zoom(surf, 1., 0., 0.);
 }
-unsafe fn field_box(g: &Canvas, u: &mut Ui, k: Key, id: Hit, r: Box2) {
+unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, id: Hit, r: Box2) {
     let (h, p, f) = effects(u, id);
     let invalid = u.error.as_ref().is_some_and(|e| e.0 == k);
-    g.fill(r, 6., WHITE, 0.05 + 0.03 * h + 0.02 * f + 0.04 * p);
-    g.stroke(r, 6., WHITE, if invalid { 0.55 } else { 0.10 + 0.45 * f });
+    g.fill(surf, r, 6., WHITE, 0.05 + 0.03 * h + 0.02 * f + 0.04 * p);
+    g.stroke(surf, r, 6., WHITE, if invalid { 0.55 } else { 0.10 + 0.45 * f });
     if u.editing != Some((k, id == Hit::Hex)) {
         g.text(
+            surf,
             area(r.x + 10., r.y, r.w - 20., r.h),
             &u.value(k),
             0,
@@ -890,7 +819,7 @@ unsafe fn field_box(g: &Canvas, u: &mut Ui, k: Key, id: Hit, r: Box2) {
         );
     }
 }
-unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
+unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row) {
     let (label, r) = row.boxes();
     let k = row.key;
     let v = k.value(&u.draft);
@@ -898,6 +827,7 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
     let dim = u.anim(Motion::Dim(k), dim, 30., dim);
     let parent = g.alpha;
     g.text(
+        surf,
         label,
         row.label,
         0,
@@ -911,31 +841,32 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
     );
     g.alpha *= 1. - 0.55 * dim;
     match row.kind {
-        Text | Number => field_box(g, u, k, Hit::Field(k), r),
+        Text | Number => field_box(g, surf, u, k, Hit::Field(k), r),
         Color => {
             let sw = area(r.x, r.y, 32., 28.);
             let (h, _, f) = effects(u, Hit::Swatch(k));
-            g.fill(sw, 6., color(&v).unwrap_or(0), 1.);
-            g.stroke(sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
-            field_box(g, u, k, Hit::Field(k), row.edit());
+            g.fill(surf, sw, 6., color(&v).unwrap_or(0), 1.);
+            g.stroke(surf, sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
+            field_box(g, surf, u, k, Hit::Field(k), row.edit());
         }
         Slider(min, max, _) => {
             let (h, p, f) = effects(u, Hit::Field(k));
             let val = v.parse::<f32>().unwrap_or(min);
             let width = 320. * ((val - min) / (max - min)).clamp(0., 1.);
             let cy = r.y + 14.;
-            g.fill(area(368., cy - 2., 320., 4.), 2., WHITE, 0.14);
-            g.fill(area(368., cy - 2., width, 4.), 2., WHITE, 0.92);
+            g.fill(surf, area(368., cy - 2., 320., 4.), 2., WHITE, 0.14);
+            g.fill(surf, area(368., cy - 2., width, 4.), 2., WHITE, 0.92);
             let radius = 7. * (1. + 0.18 * p);
             let thumb = area(368. + width - radius, cy - radius, 2. * radius, 2. * radius);
-            g.fill(thumb, radius, WHITE, 0.92 + 0.08 * h);
-            g.stroke(thumb.inset(-2.), radius + 2., WHITE, 0.55 * f);
+            g.fill(surf, thumb, radius, WHITE, 0.92 + 0.08 * h);
+            g.stroke(surf, thumb.inset(-2.), radius + 2., WHITE, 0.55 * f);
             let read = if k == DurationSec {
                 format!("{val:.1} 秒")
             } else {
                 v
             };
             g.text(
+                surf,
                 area(704., r.y, 56., 28.),
                 &read,
                 0,
@@ -949,7 +880,7 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
             let to = flag(v == "true");
             let t = u.anim(Motion::Value(k), to, 30., to);
             let track = area(r.x + r.w - 36., r.y + 4., 36., 20.);
-            g.fill(track, 10., WHITE, 0.14 + 0.78 * t + 0.04 * h + 0.04 * p);
+            g.fill(surf, track, 10., WHITE, 0.14 + 0.78 * t + 0.04 * h + 0.04 * p);
             let width = 16. + 4. * (1. - (2. * t - 1.).abs());
             let knob = area(
                 track.x + 2. + 16. * t - (width - 16.) / 2.,
@@ -957,15 +888,16 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
                 width,
                 16.,
             );
-            g.fill(knob, 8., WHITE, 0.62);
-            g.fill(knob, 8., WIN, t);
-            g.stroke(track.inset(-2.), 12., WHITE, 0.55 * f);
+            g.fill(surf, knob, 8., WHITE, 0.62);
+            g.fill(surf, knob, 8., WIN, t);
+            g.stroke(surf, track.inset(-2.), 12., WHITE, 0.55 * f);
         }
         Segments => {
             let index = v.parse::<usize>().unwrap_or(0);
             let t = u.anim(Motion::Value(k), index as f32, 30., index as f32);
-            g.fill(r, 6., WHITE, 0.05);
+            g.fill(surf, r, 6., WHITE, 0.05);
             g.fill(
+                surf,
                 area(r.x + 4. + 96. * t, r.y + 4., 96., 20.),
                 6.,
                 WHITE,
@@ -979,6 +911,7 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
                 let (h, press, f) = effects(u, id);
                 let seg = area(r.x + 4. + 96. * i as f32, r.y + 4., 96., 20.);
                 g.fill(
+                    surf,
                     seg,
                     6.,
                     WHITE,
@@ -989,6 +922,7 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
                     },
                 );
                 g.text(
+                    surf,
                     seg,
                     name,
                     0,
@@ -996,7 +930,7 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
                     if i == index { WIN } else { WHITE },
                     if i == index { 1. } else { 0.62 },
                 );
-                g.stroke(seg, 6., WHITE, 0.55 * f);
+                g.stroke(surf, seg, 6., WHITE, 0.55 * f);
             }
         }
     }
@@ -1009,11 +943,11 @@ unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
         0.,
     );
     if pulse > 0. {
-        g.stroke(r.inset(-2.), 8., WHITE, 0.30 * pulse);
+        g.stroke(surf, r.inset(-2.), 8., WHITE, 0.30 * pulse);
     }
     g.alpha = parent;
 }
-unsafe fn popup(g: &mut Canvas, u: &mut Ui) -> Result<()> {
+unsafe fn popup(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui) -> Result<()> {
     let Some(k) = u.popup else { return Ok(()) };
     let on = u.popup_open;
     let a = u.anim(Motion::Popup, flag(on), if on { 30. } else { 40. }, 0.);
@@ -1024,45 +958,37 @@ unsafe fn popup(g: &mut Canvas, u: &mut Ui) -> Result<()> {
     let p = pop_box(k);
     let (_, r) = k.row().boxes();
     g.layer(a, 0., 0.);
-    g.fill(area(176., 212., 608., 292.), 0., WIN, 0.30);
-    g.zoom(0.96 + 0.04 * a, r.x + 32., r.y + 14.);
-    g.fill(p, 12., 0x1c1c20, 1.);
-    g.stroke(p, 12., WHITE, 0.16);
+    g.fill(surf, area(176., 212., 608., 292.), 0., WIN, 0.30);
+    g.zoom(surf, 0.96 + 0.04 * a, r.x + 32., r.y + 14.);
+    g.fill(surf, p, 12., 0x1c1c20, 1.);
+    g.stroke(surf, p, 12., WHITE, 0.16);
     let [h, s, v] = u.hsv;
     let tint = rgb(h, 1., 1.);
-    if g.sv.as_ref().map(|(c, _)| *c) != Some(tint) {
-        g.sv = Some((tint, gradient(&g.rt, &[(WHITE, 1.), (tint, 1.)])?));
-    }
     let sv = g.rect(area(p.x + 16., p.y + 16., 144., 144.));
-    if let Some((_, brush)) = &g.sv {
-        paint_gradient(
-            &g.rt,
-            brush,
-            sv,
-            6. * g.s,
-            a,
-            pt(sv.left, sv.top),
-            pt(sv.right, sv.top),
-        );
-    }
-    paint_gradient(
-        &g.rt,
-        &g.shade,
+    surf.fill_linear_gradient(
         sv,
         6. * g.s,
+        (sv.left, sv.top),
+        (sv.right, sv.top),
+        &[(WHITE, 1.), (tint, 1.)],
         a,
-        pt(sv.left, sv.top),
-        pt(sv.left, sv.bottom),
+    );
+    surf.fill_linear_gradient(
+        sv,
+        6. * g.s,
+        (sv.left, sv.top),
+        (sv.left, sv.bottom),
+        &SHADE_STOPS,
+        a,
     );
     let hue = g.rect(area(p.x + 172., p.y + 16., 12., 144.));
-    paint_gradient(
-        &g.rt,
-        &g.hues,
+    surf.fill_linear_gradient(
         hue,
         6. * g.s,
+        (hue.left, hue.top),
+        (hue.left, hue.bottom),
+        &HUE_STOPS,
         a,
-        pt(hue.left, hue.top),
-        pt(hue.left, hue.bottom),
     );
     let ring = area(
         p.x + 16. + 144. * s - 6.,
@@ -1070,19 +996,19 @@ unsafe fn popup(g: &mut Canvas, u: &mut Ui) -> Result<()> {
         12.,
         12.,
     );
-    g.stroke(ring.inset(-1.), 7., 0, 0.35);
-    g.stroke(ring, 6., WHITE, 1.);
-    g.stroke(ring.inset(1. / g.s), 5., WHITE, 1.);
+    g.stroke(surf, ring.inset(-1.), 7., 0, 0.35);
+    g.stroke(surf, ring, 6., WHITE, 1.);
+    g.stroke(surf, ring.inset(1. / g.s), 5., WHITE, 1.);
     let handle = area(p.x + 169., p.y + 14. + 144. * h / 360., 18., 4.);
-    g.fill(handle, 2., WHITE, 1.);
-    g.stroke(handle, 2., 0, 0.35);
-    field_box(g, u, k, Hit::Hex, area(p.x + 16., p.y + 172., 168., 28.));
+    g.fill(surf, handle, 2., WHITE, 1.);
+    g.stroke(surf, handle, 2., 0, 0.35);
+    field_box(g, surf, u, k, Hit::Hex, area(p.x + 16., p.y + 172., 168., 28.));
     for (i, c) in PRESETS.iter().enumerate() {
         let sw = area(p.x + 16. + 28. * i as f32, p.y + 212., 20., 20.);
-        g.fill(sw, 4., *c, 1.);
-        g.stroke(sw, 4., WHITE, 0.14);
+        g.fill(surf, sw, 4., *c, 1.);
+        g.stroke(surf, sw, 4., WHITE, 0.14);
     }
-    g.zoom(1., 0., 0.);
+    g.zoom(surf, 1., 0., 0.);
     g.layer(1., 0., 0.);
     Ok(())
 }
@@ -1091,8 +1017,8 @@ struct Graphics {
     canvas: Canvas,
     dib: Dib,
     sample: MediaSnapshot,
-    desktop: Option<ID2D1Bitmap>,
-    source: D2D_RECT_F,
+    desktop: Option<Image>,
+    source: RectF,
     font_check: Option<(String, bool)>,
 }
 impl Graphics {
@@ -1121,12 +1047,12 @@ impl Graphics {
             dib,
             sample,
             desktop: None,
-            source: D2D_RECT_F::default(),
+            source: RectF::default(),
             font_check: None,
         })
     }
     unsafe fn capture(&mut self, src: RECT) {
-        self.source = D2D_RECT_F {
+        self.source = RectF {
             left: src.left as f32,
             top: src.top as f32,
             right: src.right as f32,
@@ -1135,7 +1061,7 @@ impl Graphics {
         self.desktop = crate::RENDERER.with(|r| {
             r.try_borrow().ok().and_then(|v| {
                 v.as_ref()
-                    .and_then(|card| match card.snapshot(&self.canvas.rt) {
+                    .and_then(|card| match card.snapshot() {
                         Ok(bitmap) => Some(bitmap),
                         Err(e) => {
                             crate::log(format_args!("WARN settings handoff bitmap: {e}"));
@@ -1164,74 +1090,55 @@ impl Graphics {
         )
         .min(shell.w / 2.)
         .min(shell.h / 2.);
-        let rt = self.canvas.rt.clone();
-        let size = self.dib.size;
-        rt.BindDC(
-            self.dib.dc,
-            &RECT {
-                left: 0,
-                top: 0,
-                right: size.cx,
-                bottom: size.cy,
-            },
+        let s = self.canvas.s;
+        let clip = shell.physical(s);
+        let mut surf = Surface::new(&mut self.dib);
+        surf.clear();
+        surf.set_clip(clip);
+        Self::scene(
+            &mut surf,
+            &mut self.canvas,
+            &self.sample,
+            &self.desktop,
+            self.source,
+            &mut self.font_check,
+            u,
+            shell,
         )?;
-        rt.BeginDraw();
-        rt.SetTransform(&identity());
-        rt.Clear(Some(&rgba(0, 0.)));
-        let clip = shell.physical(self.canvas.s);
-        rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
-        let result = self.scene(u, shell, rad);
-        rt.PopAxisAlignedClip();
-        rt.SetTransform(&identity());
-        let end = rt.EndDraw(None, None);
-        result?;
-        end?;
-        // Clear premultiplied BGRA together. Touch only the four corner squares.
-        let radius = rad * self.canvas.s;
-        let (l, top, r, b) = (
-            clip.left as i32,
-            clip.top as i32,
-            clip.right as i32,
-            clip.bottom as i32,
-        );
-        for j in 0..radius.ceil() as i32 {
-            for i in 0..radius.ceil() as i32 {
-                if (radius - i as f32 - 0.5).powi(2) + (radius - j as f32 - 0.5).powi(2)
-                    <= radius * radius
-                {
-                    continue;
-                }
-                for y in [top + j, b - 1 - j] {
-                    for x in [l + i, r - 1 - i] {
-                        if (0..size.cx).contains(&x) && (0..size.cy).contains(&y) {
-                            *self
-                                .dib
-                                .pixels
-                                .add(y as usize * size.cx as usize + x as usize) = 0;
-                        }
-                    }
-                }
-            }
-        }
+        surf.reset_transform();
+        surf.set_opacity(1.);
+        surf.mask_rounded_corners(clip, rad * s);
+        let bg = smooth(t / 0.24);
+        surf.stroke_rounded_rect(clip, rad * s, WHITE, 0.08 * bg);
         Ok(if u.closing && u.far {
             (255. * t).round() as u8
         } else {
             255
         })
     }
-    unsafe fn scene(&mut self, u: &mut Ui, sh: Box2, rad: f32) -> Result<()> {
-        let g = &mut self.canvas;
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn scene(
+        surf: &mut Surface<'_>,
+        g: &mut Canvas,
+        sample: &MediaSnapshot,
+        desktop: &Option<Image>,
+        source: RectF,
+        font_check: &mut Option<(String, bool)>,
+        u: &mut Ui,
+        sh: Box2,
+    ) -> Result<()> {
         let t = u.u.value;
         let bg = smooth(t / 0.24);
         let stage = smooth((t - 0.36) / 0.44);
         let nav = smooth((t - 0.72) / 0.24);
         let footer = smooth((t - 0.76) / 0.22);
         g.layer(bg, 0., 0.);
-        g.fill(FULL, 0., RAIL, 1.);
-        g.fill(area(176., 40., 608., 464.), 0., WIN, 1.);
+        g.fill(surf, FULL, 0., RAIL, 1.);
+        g.fill(surf, area(176., 40., 608., 464.), 0., WIN, 1.);
         g.layer(smooth((t - 0.66) / 0.28), 0., sh.y.min(16.));
-        g.text(area(48., 12., 76., 20.), "Floatune", 3, LEFT, WHITE, 1.);
+        g.text(surf, area(48., 12., 76., 20.), "Floatune", 3, LEFT, WHITE, 1.);
         g.text(
+            surf,
             area(g.brand_end, 12., 76., 20.),
             "设置",
             4,
@@ -1241,6 +1148,7 @@ impl Graphics {
         );
         button(
             g,
+            surf,
             u,
             Hit::Close,
             area(728., 4., 32., 32.),
@@ -1248,13 +1156,14 @@ impl Graphics {
             false,
         );
         g.layer(nav, sh.x.min(38.), 0.);
-        g.fill(area(176., 40., 1. / g.s, 464.), 0., WHITE, 0.06);
+        g.fill(surf, area(176., 40., 1. / g.s, 464.), 0., WHITE, 0.06);
         let pos = u.anim(Motion::Nav, u.page as f32, 30., 0.);
-        g.fill(area(0., 64. + pos * 40., 4., 20.), 2., WHITE, 0.92);
+        g.fill(surf, area(0., 64. + pos * 40., 4., 20.), 2., WHITE, 0.92);
         for (i, title) in PAGES.iter().enumerate() {
             let (h, p, f) = effects(u, Hit::Nav(i));
             let r = area(12., 56. + 40. * i as f32, 152., 36.);
             g.fill(
+                surf,
                 r,
                 8.,
                 WHITE,
@@ -1264,8 +1173,9 @@ impl Graphics {
                     0.04 * h + 0.04 * p
                 },
             );
-            g.stroke(r, 8., WHITE, 0.55 * f);
+            g.stroke(surf, r, 8., WHITE, 0.55 * f);
             g.text(
+                surf,
                 area(24., r.y, 132., 36.),
                 title,
                 0,
@@ -1276,8 +1186,9 @@ impl Graphics {
         }
         let hint = u.hint.is_some_and(|end| end > u.now);
         let a = u.anim(Motion::Notice, flag(hint), if hint { 40. } else { 14. }, 0.);
-        g.fill(area(148., 152., 4., 4.), 2., WHITE, a * 0.92);
+        g.fill(surf, area(148., 152., 4., 4.), 2., WHITE, a * 0.92);
         g.text(
+            surf,
             area(24., 476., 140., 20.),
             concat!("v", env!("CARGO_PKG_VERSION")),
             1,
@@ -1288,26 +1199,19 @@ impl Graphics {
         g.layer(stage, 0., 0.);
         let well = area(200., 52., 560., 144.);
         let rect = g.rect(well);
-        paint_gradient(
-            &g.rt,
-            &g.stage,
+        surf.fill_linear_gradient(
             rect,
             12. * g.s,
+            (rect.left, rect.bottom),
+            (rect.right, rect.top),
+            &STAGE_STOPS,
             stage,
-            pt(rect.left, rect.bottom),
-            pt(rect.right, rect.top),
         );
-        g.stroke(well, 12., WHITE, 0.08);
+        g.stroke(surf, well, 12., WHITE, 0.08);
         let mut c = u.draft.clone();
-        if self.font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
+        if font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
             let mut list = None;
-            crate::RENDERER.with(|r| {
-                r.borrow()
-                    .as_ref()
-                    .ok_or(E_FAIL)?
-                    .writer()
-                    .GetSystemFontCollection(&mut list, false)
-            })?;
+            g.write.GetSystemFontCollection(&mut list, false)?;
             let mut found = BOOL::default();
             let mut index = 0;
             if let Some(list) = list {
@@ -1317,9 +1221,9 @@ impl Graphics {
                     &mut found,
                 )?;
             }
-            self.font_check = Some((c.font_family.clone(), found.as_bool()));
+            *font_check = Some((c.font_family.clone(), found.as_bool()));
         }
-        let fallback = self.font_check.as_ref().is_some_and(|(_, ok)| !*ok);
+        let fallback = font_check.as_ref().is_some_and(|(_, ok)| !*ok);
         if fallback {
             c.font_family = "Microsoft YaHei UI".into();
         }
@@ -1344,18 +1248,19 @@ impl Graphics {
         } else {
             format!("缩放 {}%", (scale * 100.).round())
         };
-        g.text(area(216., 56., 110., 20.), &caption, 1, LEFT, WHITE, 0.38);
+        g.text(surf, area(216., 56., 110., 20.), &caption, 1, LEFT, WHITE, 0.38);
         let dim = flag(c.dock_mode == DockMode::Floating);
         let d = u.anim(Motion::StageDim, dim, 30., dim);
         g.alpha *= 1. - 0.55 * d;
-        g.fill(area(664., 56., 88., 20.), 6., WHITE, 0.05);
-        g.fill(area(664. + (1. - m) * 44., 56., 44., 20.), 6., WHITE, 0.92);
+        g.fill(surf, area(664., 56., 88., 20.), 6., WHITE, 0.05);
+        g.fill(surf, area(664. + (1. - m) * 44., 56., 44., 20.), 6., WHITE, 0.92);
         for (i, title) in ["展开", "折叠"].iter().enumerate() {
             let (h, _, f) = effects(u, Hit::Stage(i));
             let seg = area(664. + 44. * i as f32, 56., 44., 20.);
-            g.fill(seg, 6., WHITE, 0.06 * h);
-            g.stroke(seg, 6., WHITE, 0.55 * f);
+            g.fill(surf, seg, 6., WHITE, 0.06 * h);
+            g.stroke(surf, seg, 6., WHITE, 0.55 * f);
             g.text(
+                surf,
                 seg,
                 title,
                 1,
@@ -1374,26 +1279,26 @@ impl Graphics {
             }
             let enter = smooth((t - 0.56) / 0.26);
             g.layer(a * enter, dx, 8. * (1. - enter));
-            g.text(area(200., 212., 560., 24.), PAGES[id], 2, LEFT, WHITE, 1.);
+            g.text(surf, area(200., 212., 560., 24.), PAGES[id], 2, LEFT, WHITE, 1.);
             for row in ROWS.iter().filter(|r| r.page == id) {
                 let enter = smooth((t - 0.56 - 0.022 * row.line as f32) / 0.26);
                 g.layer(a * enter, dx, 8. * (1. - enter));
-                row_draw(g, u, *row);
+                row_draw(g, surf, u, *row);
             }
         }
         g.layer(footer, 0., (sh.y + sh.h - 560.).max(-16.));
-        g.fill(area(0., 504., 784., 1. / g.s), 0., WHITE, 0.06);
+        g.fill(surf, area(0., 504., 784., 1. / g.s), 0., WHITE, 0.06);
         for (i, (title, x, w)) in BUTTONS.iter().enumerate() {
-            button(g, u, Hit::Button(i), area(*x, 516., *w, 32.), title, i == 2);
+            button(g, surf, u, Hit::Button(i), area(*x, 516., *w, 32.), title, i == 2);
         }
         let dirty = u.dirty();
         if let Some((_, msg)) = &u.error {
-            g.text(area(144., 524., 16., 16.), "\u{E7BA}", 5, CENTER, WHITE, 1.);
-            g.text(area(164., 516., 320., 32.), msg, 0, LEFT, WHITE, 1.);
+            g.text(surf, area(144., 524., 16., 16.), "\u{E7BA}", 5, CENTER, WHITE, 1.);
+            g.text(surf, area(164., 516., 320., 32.), msg, 0, LEFT, WHITE, 1.);
         } else {
             let mut msg = Vec::new();
             if dirty > 0 {
-                g.fill(area(148., 528., 8., 8.), 4., WHITE, 0.92);
+                g.fill(surf, area(148., 528., 8., 8.), 4., WHITE, 0.92);
                 msg.push(format!("{dirty} 项修改未保存"));
             }
             if fallback {
@@ -1406,6 +1311,7 @@ impl Graphics {
                 msg.push(u.notice.clone());
             }
             g.text(
+                surf,
                 area(162., 516., 324., 32.),
                 &msg.join("  "),
                 0,
@@ -1438,44 +1344,27 @@ impl Graphics {
         );
         // The first and last frames use the main renderer's exact premultiplied pixels.
         let live = 1. - smooth(t / 0.36);
-        if live < 1. || self.desktop.is_none() {
+        if live < 1. || desktop.is_none() {
             crate::RENDERER.with(|r| {
                 r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
+                    surf,
                     &c,
                     g.s * p,
                     m,
                     x * g.s - visible.left as f32,
                     y * g.s - visible.top as f32,
-                    &self.sample,
+                    sample,
                 )
             })?;
         }
-        if let Some(image) = self.desktop.as_ref().filter(|_| live > 0.) {
+        if let Some(image) = desktop.as_ref().filter(|_| live > 0.) {
             let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
-            g.rt.DrawBitmap(
-                image,
-                Some(&dst),
-                live,
-                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
-                Some(&self.source),
-            );
+            surf.blit_image_rect(image, source, dst, live);
         }
         if t == 1. {
-            popup(g, u)?;
+            popup(g, surf, u)?;
         }
-        g.layer(bg, 0., 0.);
-        g.stroke(sh, rad, WHITE, 0.08);
         Ok(())
-    }
-}
-fn identity() -> Matrix3x2 {
-    Matrix3x2 {
-        M11: 1.,
-        M12: 0.,
-        M21: 0.,
-        M22: 1.,
-        M31: 0.,
-        M32: 0.,
     }
 }
 
@@ -2251,12 +2140,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::log(format_args!("WARN settings frame: {e}"));
                 // A lost software target can be rebuilt without invalidating edits.
                 let recovery = (|| -> Result<()> {
-                    crate::RENDERER.with(|r| {
-                        r.borrow_mut()
-                            .as_mut()
-                            .ok_or(E_FAIL)?
-                            .recreate_target()
-                    })?;
                     *p.graphics.borrow_mut() = Graphics::new(p.scale.get())?;
                     p.anchor()?;
                     p.frame(false)
@@ -2344,11 +2227,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_NCDESTROY => {
             PAGE.with(|slot| slot.borrow_mut().take());
             drop(p);
-            crate::RENDERER.with(|r| {
-                if let Some(card) = r.borrow_mut().as_mut() {
-                    crate::warn("shrink settings target", card.recreate_target());
-                }
-            });
             crate::trim_memory();
             crate::log(format_args!("Settings closed"));
             return DefWindowProcW(hwnd, msg, w, l);
