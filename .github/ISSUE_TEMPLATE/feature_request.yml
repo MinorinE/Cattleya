@@ -1,0 +1,42 @@
+name: Feature request / 功能建议
+description: Suggest a behaviour, a visual detail or a new config key. / 想改的行为、视觉细节，或想要的新配置键。
+title: "[Feature] "
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Floatune deliberately stays tiny: a single `windows` crate dependency, no runtime
+        dependencies, and `0 %` idle CPU. Ideas that keep it that way win.
+        Floatune 刻意保持极小：单一 `windows` 依赖、零外部运行时、空闲 `0 %` CPU。符合这条前提的方案优先。
+
+  - type: textarea
+    id: problem
+    attributes:
+      label: What is the pain point? / 现在哪里不好用
+      description: Describe the situation, not the solution. / 先说场景，不用急着给方案。
+    validations:
+      required: true
+
+  - type: textarea
+    id: proposal
+    attributes:
+      label: Proposed behaviour / 期望的表现
+    validations:
+      required: true
+
+  - type: textarea
+    id: alternatives
+    attributes:
+      label: Alternatives considered / 考虑过的替代方案
+      description: Existing `config.ini` keys, other players, other widgets… / 现有配置键、别的播放器或挂件做法。
+    validations:
+      required: false
+
+  - type: checkboxes
+    id: constraints
+    attributes:
+      label: Footprint check / 资源占用自检
+      options:
+        - label: My idea can work without adding a third-party crate. / 我的想法不需要引入第三方 crate。
+        - label: My idea does not require CPU work while playback is paused. / 我的想法在暂停后不需要任何 CPU。

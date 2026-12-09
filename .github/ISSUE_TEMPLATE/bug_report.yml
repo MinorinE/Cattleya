@@ -1,0 +1,81 @@
+name: Bug report / 问题反馈
+description: Something is broken or renders wrong — attach debug.log and config.ini if you can. / 崩溃、卡顿或显示异常请走这里，尽量附上 debug.log 与 config.ini。
+title: "[Bug] "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping make Floatune better. Most reports are solved outright by `debug.log`
+        (next to `floatune.exe`) and your `config.ini` — please drag both in if you can.
+        感谢反馈。绝大多数问题看 `debug.log`（和 `floatune.exe` 同目录）与 `config.ini` 就能定位，方便的话请一并附上。
+
+  - type: textarea
+    id: what-happened
+    attributes:
+      label: What happened? / 发生了什么
+      description: What you expected versus what actually happened. / 预期表现与实际表现。
+      placeholder: |
+        Expected: ...
+        Actual: ...
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: Steps to reproduce / 复现步骤
+      placeholder: |
+        1. Start playback in Spotify
+        2. Drag the card to the left screen edge
+        3. ...
+    validations:
+      required: true
+
+  - type: input
+    id: version
+    attributes:
+      label: Floatune version / 版本
+      description: Shown in the tray menu. / 托盘菜单里可以看到。
+      placeholder: v1.1.0
+    validations:
+      required: true
+
+  - type: input
+    id: windows
+    attributes:
+      label: Windows build, scaling and refresh rate / 系统版本、缩放与刷新率
+      placeholder: Windows 11 23H2 (22631.4460), 150% scaling, 165 Hz
+    validations:
+      required: true
+
+  - type: input
+    id: player
+    attributes:
+      label: Media player / 播放器
+      description: Which app was playing (Spotify, Apple Music, Edge, foobar2000, …). / 出问题时是哪个播放器在放歌。
+      placeholder: Spotify 1.2.53
+    validations:
+      required: false
+
+  - type: dropdown
+    id: dock-mode
+    attributes:
+      label: Dock mode / 停靠形态
+      description: Taken from `dock_mode` in `config.ini`. / 对应 `config.ini` 里的 `dock_mode`。
+      options:
+        - floating（桌面自由悬浮）
+        - island（任务栏灵动岛）
+        - mini_left / mini_right（吸边 Mini）
+        - not sure / 不确定
+    validations:
+      required: false
+
+  - type: textarea
+    id: logs
+    attributes:
+      label: debug.log and config.ini
+      description: Paste the tail of `debug.log` or drag the files into this box. / 粘贴 `debug.log` 末尾内容，或直接把文件拖进来。
+      render: text
+    validations:
+      required: false
