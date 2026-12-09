@@ -192,6 +192,10 @@ unsafe fn run() -> Result<()> {
 }
 
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
+    if settings::holds_main() {
+        PACE.set(Pace::Idle);
+        return sync_window_timer(hwnd);
+    }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let config = CONFIG.with(|slot| slot.borrow().clone());
@@ -610,6 +614,14 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     set_click_through(hwnd, c.click_through)?;
     if CONFIG.with(|slot| slot.borrow().dock_mode != c.dock_mode) {
         DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
+        if settings::holds_main() {
+            RENDERER.with(|slot| {
+                if let Some(card) = slot.borrow_mut().as_mut() {
+                    card.reset_morph(c.dock_mode == DockMode::Floating);
+                    MORPH.set(card.morph());
+                }
+            });
+        }
     }
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
     settings::sync_external();

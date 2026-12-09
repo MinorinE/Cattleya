@@ -1,428 +1,2339 @@
-use crate::config::{color, Config, DockMode, FpsMode};
-use std::{cell::{Cell, RefCell}, mem::size_of, rc::Rc};
+use crate::{
+    config::{color, Config, DockMode, FpsMode},
+    render::{card_rect, Dib, Renderer, Spring},
+    smtc::MediaSnapshot,
+};
+use std::{
+    cell::{Cell, RefCell},
+    collections::HashMap,
+    rc::Rc,
+    time::{Duration, Instant},
+};
 use windows::{
     core::{w, Error, Result, HSTRING, PCWSTR},
+    Foundation::Numerics::Matrix3x2,
     Win32::{
-        Foundation::{COLORREF, E_FAIL, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
-        Graphics::Gdi::{CreateFontW, CreateSolidBrush, DeleteObject, GetSysColorBrush, InvalidateRect,
-            CLEARTYPE_QUALITY, COLOR_BTNFACE, DEFAULT_CHARSET, FW_NORMAL, HBRUSH, HFONT},
+        Foundation::*,
+        Graphics::{
+            Direct2D::{Common::*, *},
+            DirectWrite::*,
+            Gdi::*,
+        },
         System::LibraryLoader::GetModuleHandleW,
         UI::{
-            Controls::{Dialogs::{ChooseColorW, CHOOSECOLORW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT},
-                InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES,
-                BST_CHECKED, BST_UNCHECKED, TRACKBAR_CLASSW, TBS_HORZ, TBS_AUTOTICKS, TBS_TOOLTIPS,
-                TBM_SETRANGEMIN, TBM_SETRANGEMAX, TBM_SETPOS, TBM_SETTICFREQ},
-            HiDpi::{GetDpiForWindow, AdjustWindowRectExForDpi},
-            Input::KeyboardAndMouse::{GetFocus, SetFocus},
+            Controls::EM_SETSEL, HiDpi::GetDpiForWindow, Input::KeyboardAndMouse::*,
             WindowsAndMessaging::*,
-        }
-    }
+        },
+    },
 };
 
 const CLASS: PCWSTR = w!("FloatuneSettingsClass");
-const TBM_GETPOS_MSG: u32 = WM_USER;
-const SAVE: usize = 1;
-const CANCEL: usize = 2;
-const APPLY: usize = 3;
-const DEFAULTS: usize = 4;
-const DOCK: usize = 10;
-const X: usize = 11;
-const Y: usize = 12;
-const WIDTH: usize = 13;
-const HEIGHT: usize = 14;
-const RADIUS: usize = 15;
-const SNAP: usize = 16;
-const DISTANCE: usize = 17;
-const OFFSET_X: usize = 18;
-const OFFSET_Y: usize = 19;
-const PEEK: usize = 20;
-const DURATION: usize = 21;
-const ALPHA: usize = 22;
-const FAMILY: usize = 23;
-const TITLE: usize = 24;
-const ARTIST: usize = 25;
-const FPS: usize = 26;
-const SPECTRUM: usize = 27;
-const PROGRESS: usize = 28;
-const APP: usize = 29;
-const FALLBACK: usize = 30;
-const THROUGH: usize = 31;
-const COLOR_EDIT: usize = 40;
-const SWATCH: usize = 44;
-const PICK: usize = 48;
-const VALUE: usize = 100;
-const MODES: [DockMode; 4] = [DockMode::Floating, DockMode::Island, DockMode::MiniLeft, DockMode::MiniRight];
-
-thread_local! {
-    static INSTANCE: Cell<Option<HINSTANCE>> = const { Cell::new(None) };
-    static PAGE: RefCell<Option<Rc<Page>>> = const { RefCell::new(None) };
+const DRAW: u32 = WM_APP + 40;
+const TIMER: usize = 1;
+const WIN: u32 = 0x0f0f11;
+const RAIL: u32 = 0x0a0a0c;
+const WHITE: u32 = 0xffffff;
+const PAGES: [&str; 4] = ["外观", "字体", "位置与停靠", "播放与交互"];
+const PRESETS: [u32; 6] = [0x141416, 0x0b0b0c, 0x3a3a40, 0x8a8a93, 0xf2f2f4, WHITE];
+const MODES: [DockMode; 4] = [
+    DockMode::Floating,
+    DockMode::Island,
+    DockMode::MiniLeft,
+    DockMode::MiniRight,
+];
+const DOCK_NAMES: [&str; 4] = ["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini"];
+const FPS_NAMES: [&str; 4] = ["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
+fn mix(a: f32, b: f32, t: f32) -> f32 {
+    a + (b - a) * t
 }
-fn page() -> Option<Rc<Page>> { PAGE.with(|s| s.borrow().clone()) }
-fn style() -> WINDOW_STYLE {
-    WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_CLIPCHILDREN
+fn smooth(t: f32) -> f32 {
+    let v = t.clamp(0., 1.);
+    v * v * (3. - 2. * v)
+}
+fn flag(v: bool) -> f32 {
+    if v {
+        1.
+    } else {
+        0.
+    }
+}
+#[derive(Clone, Copy, Default)]
+struct Box2 {
+    x: f32,
+    y: f32,
+    w: f32,
+    h: f32,
+}
+fn area(x: f32, y: f32, w: f32, h: f32) -> Box2 {
+    Box2 { x, y, w, h }
+}
+impl Box2 {
+    fn offset(self, x: f32, y: f32) -> Self {
+        area(self.x + x, self.y + y, self.w, self.h)
+    }
+    fn inset(self, d: f32) -> Self {
+        area(self.x + d, self.y + d, self.w - 2. * d, self.h - 2. * d)
+    }
+    fn at(self, x: f32, y: f32) -> bool {
+        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
+    }
+    fn lerp(self, b: Self, t: f32) -> Self {
+        area(
+            mix(self.x, b.x, t),
+            mix(self.y, b.y, t),
+            mix(self.w, b.w, t),
+            mix(self.h, b.h, t),
+        )
+    }
+    fn physical(self, s: f32) -> D2D_RECT_F {
+        D2D_RECT_F {
+            left: (self.x * s).round(),
+            top: (self.y * s).round(),
+            right: ((self.x + self.w) * s).round(),
+            bottom: ((self.y + self.h) * s).round(),
+        }
+    }
+}
+const FULL: Box2 = Box2 {
+    x: 0.,
+    y: 0.,
+    w: 784.,
+    h: 560.,
+};
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Key {
+    Width,
+    Height,
+    Radius,
+    Alpha,
+    Bg,
+    TitleColor,
+    ArtistColor,
+    Accent,
+    Family,
+    TitleSize,
+    ArtistSize,
+    Dock,
+    X,
+    Y,
+    OffsetX,
+    OffsetY,
+    Snap,
+    Distance,
+    Peek,
+    DurationSec,
+    Fps,
+    App,
+    Fallback,
+    Spectrum,
+    Progress,
+    Through,
+}
+use Key::*;
+#[derive(Clone, Copy)]
+enum Kind {
+    Number,
+    Text,
+    Slider(f32, f32, f32),
+    Color,
+    Switch,
+    Segments,
+}
+use Kind::*;
+#[derive(Clone, Copy)]
+struct Row {
+    key: Key,
+    label: &'static str,
+    page: usize,
+    line: usize,
+    col: u8,
+    kind: Kind,
+}
+macro_rules! row {
+    ($key:ident,$label:literal,$page:literal,$line:literal,$col:literal,$kind:expr) => {
+        Row {
+            key: $key,
+            label: $label,
+            page: $page,
+            line: $line,
+            col: $col,
+            kind: $kind,
+        }
+    };
+}
+const ROWS: [Row; 26] = [
+    row!(Width, "画布宽度", 0, 0, 1, Number),
+    row!(Height, "画布高度", 0, 0, 2, Number),
+    row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),
+    row!(Alpha, "不透明度", 0, 2, 0, Slider(0., 255., 1.)),
+    row!(Bg, "背景色", 0, 3, 1, Color),
+    row!(TitleColor, "歌名色", 0, 3, 2, Color),
+    row!(ArtistColor, "歌手色", 0, 4, 1, Color),
+    row!(Accent, "强调色", 0, 4, 2, Color),
+    row!(Family, "字体名称", 1, 0, 0, Text),
+    row!(TitleSize, "歌名字号", 1, 1, 0, Slider(10., 32., 0.5)),
+    row!(ArtistSize, "歌手字号", 1, 2, 0, Slider(8., 24., 0.5)),
+    row!(Dock, "停靠形态", 2, 0, 0, Segments),
+    row!(X, "位置 X", 2, 1, 1, Number),
+    row!(Y, "位置 Y", 2, 1, 2, Number),
+    row!(OffsetX, "岛偏移 X", 2, 2, 1, Number),
+    row!(OffsetY, "岛偏移 Y", 2, 2, 2, Number),
+    row!(Snap, "启用边缘吸附", 2, 3, 0, Switch),
+    row!(Distance, "吸附距离", 2, 4, 0, Slider(0., 96., 1.)),
+    row!(Peek, "切歌时自动展开", 2, 5, 0, Switch),
+    row!(DurationSec, "展开时长", 2, 6, 0, Slider(0., 15., 0.1)),
+    row!(Fps, "帧率档位", 3, 0, 0, Segments),
+    row!(App, "首选播放器", 3, 1, 0, Text),
+    row!(Fallback, "允许回退到其他播放器", 3, 2, 0, Switch),
+    row!(Spectrum, "显示频谱", 3, 3, 1, Switch),
+    row!(Progress, "显示进度条", 3, 3, 2, Switch),
+    row!(Through, "鼠标穿透", 3, 4, 0, Switch),
+];
+impl Row {
+    fn boxes(self) -> (Box2, Box2) {
+        let y = 240. + 36. * self.line as f32;
+        let (x, label, field, w) = match self.col {
+            1 => (200., 76., 284., 188.),
+            2 => (488., 76., 572., 188.),
+            _ => (200., 152., 368., 392.),
+        };
+        (area(x, y, label, 28.), area(field, y, w, 28.))
+    }
+    fn edit(self) -> Box2 {
+        let (_, r) = self.boxes();
+        if matches!(self.kind, Color) {
+            area(r.x + 40., r.y, 148., 28.)
+        } else {
+            r
+        }
+    }
+}
+impl Key {
+    fn row(self) -> Row {
+        ROWS[self as usize]
+    }
+    fn value(self, c: &Config) -> String {
+        match self {
+            Width => c.width.to_string(),
+            Height => c.height.to_string(),
+            Radius => c.corner_radius.to_string(),
+            Alpha => c.bg_alpha.to_string(),
+            Bg => format!("#{:06X}", c.bg_color),
+            TitleColor => format!("#{:06X}", c.title_color),
+            ArtistColor => format!("#{:06X}", c.artist_color),
+            Accent => format!("#{:06X}", c.accent_color),
+            Family => c.font_family.to_string(),
+            TitleSize => c.title_size.to_string(),
+            ArtistSize => c.artist_size.to_string(),
+            Dock => (c.dock_mode as usize).to_string(),
+            X => c.x.to_string(),
+            Y => c.y.to_string(),
+            OffsetX => c.island_offset_x.to_string(),
+            OffsetY => c.island_offset_y.to_string(),
+            Snap => c.edge_snap_enabled.to_string(),
+            Distance => c.edge_snap_distance.to_string(),
+            Peek => c.peek_on_track_change.to_string(),
+            DurationSec => c.peek_duration_sec.to_string(),
+            Fps => (c.fps_mode as usize).to_string(),
+            App => c.preferred_app.clone().unwrap_or_default(),
+            Fallback => c.fallback_any_player.to_string(),
+            Spectrum => c.spectrum_enabled.to_string(),
+            Progress => c.progress_enabled.to_string(),
+            Through => c.click_through.to_string(),
+        }
+    }
+    fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
+        let v = v.trim();
+        let bad = || format!("{}必须是有效整数。", self.row().label);
+        match self {
+            Width => {
+                c.width = {
+                    let n = v.parse().map_err(|_| bad())?;
+                    if n < 176 {
+                        return Err("画布宽度至少为 176。".into());
+                    }
+                    n
+                }
+            }
+            Height => {
+                c.height = {
+                    let n = v.parse().map_err(|_| bad())?;
+                    if n < 96 {
+                        return Err("画布高度至少为 96。".into());
+                    }
+                    n
+                }
+            }
+            Radius => c.corner_radius = v.parse().map_err(|_| bad())?,
+            Alpha => c.bg_alpha = v.parse().map_err(|_| bad())?,
+            Bg => c.bg_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            TitleColor => c.title_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            ArtistColor => c.artist_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            Accent => c.accent_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            Family => {
+                c.font_family = if v.is_empty() || v.contains('\0') {
+                    return Err("请输入字体名称。".into());
+                } else {
+                    v.to_owned()
+                }
+            }
+            TitleSize => c.title_size = v.parse().map_err(|_| bad())?,
+            ArtistSize => c.artist_size = v.parse().map_err(|_| bad())?,
+            Dock => {
+                c.dock_mode = *MODES
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
+            X => c.x = v.parse().map_err(|_| bad())?,
+            Y => c.y = v.parse().map_err(|_| bad())?,
+            OffsetX => c.island_offset_x = v.parse().map_err(|_| bad())?,
+            OffsetY => c.island_offset_y = v.parse().map_err(|_| bad())?,
+            Snap => c.edge_snap_enabled = v.parse().map_err(|_| bad())?,
+            Distance => c.edge_snap_distance = v.parse().map_err(|_| bad())?,
+            Peek => c.peek_on_track_change = v.parse().map_err(|_| bad())?,
+            DurationSec => c.peek_duration_sec = v.parse().map_err(|_| bad())?,
+            Fps => {
+                c.fps_mode = *FpsMode::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
+            App => c.preferred_app = (!v.is_empty()).then(|| v.to_owned()),
+            Fallback => c.fallback_any_player = v.parse().map_err(|_| bad())?,
+            Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
+            Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
+            Through => c.click_through = v.parse().map_err(|_| bad())?,
+        }
+        Ok(())
+    }
+    fn dim(self, c: &Config) -> bool {
+        match self {
+            OffsetX | OffsetY => c.dock_mode != DockMode::Island,
+            Distance => !c.edge_snap_enabled,
+            DurationSec => !c.peek_on_track_change,
+            Fallback => c.preferred_app.is_none(),
+            _ => false,
+        }
+    }
+}
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+enum Hit {
+    Field(Key),
+    Swatch(Key),
+    Segment(Key, usize),
+    Nav(usize),
+    Stage(usize),
+    Button(usize),
+    Close,
+    Popup,
+    Hex,
+    Sv,
+    Hue,
+    Preset(usize),
+}
+const BUTTONS: [(&str, f32, f32); 4] = [
+    ("恢复默认", 24., 104.),
+    ("应用", 496., 88.),
+    ("保存", 592., 88.),
+    ("取消", 688., 72.),
+];
+fn pop_box(key: Key) -> Box2 {
+    let (_, r) = key.row().boxes();
+    area(
+        if r.x < 400. { r.x + 36. } else { r.x - 204. },
+        (r.y + 14. - 124.).clamp(48., 248.),
+        200.,
+        248.,
+    )
+}
+fn rgb(h: f32, s: f32, v: f32) -> u32 {
+    let channel = |n: f32| {
+        let k = (n + h / 60.) % 6.;
+        ((v - v * s * k.min(4. - k).clamp(0., 1.)) * 255.).round() as u32
+    };
+    channel(5.) << 16 | channel(3.) << 8 | channel(1.)
+}
+fn hsv(c: u32, old: f32) -> [f32; 3] {
+    let (r, g, b) = (
+        ((c >> 16) & 255) as f32 / 255.,
+        ((c >> 8) & 255) as f32 / 255.,
+        (c & 255) as f32 / 255.,
+    );
+    let v = r.max(g).max(b);
+    let d = v - r.min(g).min(b);
+    let h = if d == 0. {
+        old
+    } else {
+        60. * (if v == r {
+            (g - b) / d
+        } else if v == g {
+            (b - r) / d + 2.
+        } else {
+            (r - g) / d + 4.
+        })
+        .rem_euclid(6.)
+    };
+    [h, if v == 0. { 0. } else { d / v }, v]
+}
+#[derive(Clone, Copy, Hash, PartialEq, Eq)]
+enum Motion {
+    Hover(Hit),
+    Press(Hit),
+    Focus(Hit),
+    Value(Key),
+    Dim(Key),
+    Pulse(Key),
+    Notice,
+    Nav,
+    Page,
+    Popup,
+    Stage,
+    Scale,
+    StageDim,
 }
 
-struct Child { id: usize, hwnd: HWND, bounds: [i32;4] }
-struct Form { hwnd: HWND, instance: HINSTANCE, children: Vec<Child> }
-impl Form {
-    unsafe fn add(&mut self, id: usize, class: PCWSTR, title: &str, style: WINDOW_STYLE, bounds: [i32;4]) -> Result<HWND> {
-        let ex = if matches!(id, X | Y | WIDTH | HEIGHT | OFFSET_X | OFFSET_Y | FAMILY | APP) || (COLOR_EDIT..COLOR_EDIT+4).contains(&id) { WS_EX_CLIENTEDGE } else { WINDOW_EX_STYLE::default() };
-        let hwnd = CreateWindowExW(ex, class, &HSTRING::from(title), WS_CHILD | WS_VISIBLE | style,
-            0,0,0,0,self.hwnd, HMENU(id as *mut _), self.instance,None)?;
-        self.children.push(Child {id, hwnd, bounds});
-        Ok(hwnd)
+struct Ui {
+    draft: Config,
+    base: Config,
+    raw: HashMap<Key, String>,
+    error: Option<(Key, String)>,
+    notice: String,
+    page: usize,
+    old_page: usize,
+    manual: Option<bool>,
+    focus: Option<Hit>,
+    hover: Option<Hit>,
+    pressed: Option<Hit>,
+    popup: Option<Key>,
+    popup_open: bool,
+    hsv: [f32; 3],
+    editing: Option<(Key, bool)>,
+    springs: HashMap<Motion, Spring>,
+    u: Spring,
+    closing: bool,
+    origin: Box2,
+    m0: f32,
+    far: bool,
+    pulses: HashMap<Key, Instant>,
+    hint: Option<Instant>,
+    moving: bool,
+    now: Instant,
+}
+impl Ui {
+    fn new(c: Config) -> Self {
+        let now = Instant::now();
+        Self {
+            base: c.clone(),
+            draft: c,
+            raw: HashMap::new(),
+            error: None,
+            notice: String::new(),
+            page: 0,
+            old_page: 0,
+            manual: None,
+            focus: None,
+            hover: None,
+            pressed: None,
+            popup: None,
+            popup_open: false,
+            hsv: [0.; 3],
+            editing: None,
+            springs: HashMap::new(),
+            u: Spring::fixed(0., now),
+            closing: false,
+            origin: FULL,
+            m0: 1.,
+            far: false,
+            pulses: HashMap::new(),
+            hint: None,
+            moving: false,
+            now,
+        }
     }
-    unsafe fn label(&mut self, title: &str, x:i32,y:i32,width:i32) -> Result<()> {
-        self.add(0,w!("STATIC"),title,WINDOW_STYLE(0),[x,y+3,width,21])?;
-        Ok(())
+    fn anim(&mut self, id: Motion, to: f32, omega: f32, initial: f32) -> f32 {
+        let sp = self
+            .springs
+            .entry(id)
+            .or_insert_with(|| Spring::fixed(initial, self.now));
+        self.moving |= sp.update(to, omega, self.now);
+        sp.value
     }
-    unsafe fn group(&mut self,title:&str,bounds:[i32;4]) -> Result<()> {
-        self.add(0,w!("BUTTON"),title,WINDOW_STYLE(BS_GROUPBOX as u32) | WS_GROUP,bounds)?;
-        Ok(())
+    fn change_page(&mut self, page: usize) {
+        if self.page != page {
+            self.old_page = self.page;
+            self.page = page;
+            self.manual = None;
+            self.springs
+                .insert(Motion::Page, Spring::fixed(0., Instant::now()));
+        }
+        self.popup_open = false;
     }
-    unsafe fn edit(&mut self,id:usize,title:&str,x:i32,y:i32,label:i32,width:i32) -> Result<()> {
-        self.label(title,x,y,label)?;
-        let mut style=ES_AUTOHSCROLL;
-        if matches!(id,WIDTH|HEIGHT) { style |= ES_NUMBER; }
-        self.add(id,w!("EDIT"),"",WS_TABSTOP|WINDOW_STYLE(style as u32),[x+label,y,width,23])?;
-        Ok(())
+    fn value(&self, k: Key) -> String {
+        self.raw
+            .get(&k)
+            .cloned()
+            .unwrap_or_else(|| k.value(&self.draft))
     }
-    unsafe fn combo(&mut self,id:usize,title:&str,x:i32,y:i32,choices:[&str;4]) -> Result<()> {
-        self.label(title,x,y,80)?;
-        let h=self.add(id,w!("COMBOBOX"),"",WS_TABSTOP|WS_VSCROLL|WINDOW_STYLE(CBS_DROPDOWNLIST as u32),[x+80,y,244,160])?;
-        for choice in choices {
-            let text=HSTRING::from(choice);
-            if SendMessageW(h,CB_ADDSTRING,WPARAM(0),LPARAM(text.as_ptr() as isize)).0 < 0 {
-                return Err(Error::new(E_FAIL,"Cannot populate combo box"));
+    fn set(&mut self, k: Key, v: String) {
+        if k.assign(&mut self.draft, &v).is_ok() {
+            self.raw.remove(&k);
+        } else {
+            self.raw.insert(k, v);
+        }
+        self.notice.clear();
+        self.error = None;
+    }
+    fn invalid(&self, scale: f32) -> Option<(Key, String)> {
+        let mut checked = self.draft.clone();
+        for row in ROWS {
+            let value = self.value(row.key);
+            if let Err(err) = row.key.assign(&mut checked, &value) {
+                return Some((row.key, err));
+            }
+            if let Slider(lo, hi, _) = row.kind {
+                if !value.parse::<f32>().is_ok_and(|n| (lo..=hi).contains(&n)) {
+                    return Some((row.key, format!("{}必须在 {lo} 到 {hi} 之间。", row.label)));
+                }
             }
         }
-        Ok(())
-    }
-    unsafe fn check(&mut self,id:usize,title:&str,x:i32,y:i32,width:i32) -> Result<()> {
-        self.add(id,w!("BUTTON"),title,WS_TABSTOP|WINDOW_STYLE(BS_AUTOCHECKBOX as u32),[x,y,width,22])?;
-        Ok(())
-    }
-    unsafe fn slider(&mut self,id:usize,title:&str,x:i32,y:i32,min:i32,max:i32) -> Result<()> {
-        self.label(title,x,y,84)?;
-        let h=self.add(id,TRACKBAR_CLASSW,"",WS_TABSTOP|WINDOW_STYLE(TBS_HORZ|TBS_AUTOTICKS|TBS_TOOLTIPS),[x+84,y,192,27])?;
-        SendMessageW(h,TBM_SETRANGEMIN,WPARAM(0),LPARAM(min as isize));
-        SendMessageW(h,TBM_SETRANGEMAX,WPARAM(0),LPARAM(max as isize));
-        SendMessageW(h,TBM_SETTICFREQ,WPARAM(((max-min)/8).max(1) as usize),LPARAM(0));
-        self.add(VALUE+id,w!("STATIC"),"",WINDOW_STYLE(0),[x+281,y+3,55,22])?;
-        Ok(())
-    }
-    unsafe fn build(&mut self) -> Result<()> {
-        self.group("窗口与停靠",[12,8,362,291])?;
-        self.combo(DOCK,"停靠形态",24,30,["自由悬浮","任务栏灵动岛","左侧吸边 Mini","右侧吸边 Mini"])?;
-        self.edit(X,"位置 X",24,61,70,87)?;
-        self.edit(Y,"位置 Y",197,61,68,87)?;
-        self.edit(WIDTH,"画布宽度",24,91,70,87)?;
-        self.edit(HEIGHT,"画布高度",197,91,68,87)?;
-        self.slider(RADIUS,"圆角",24,122,0,48)?;
-        self.edit(OFFSET_X,"岛偏移 X",24,153,70,87)?;
-        self.edit(OFFSET_Y,"岛偏移 Y",197,153,68,87)?;
-        self.check(SNAP,"启用边缘吸附",24,182,300)?;
-        self.slider(DISTANCE,"吸附距离",24,208,0,96)?;
-        self.check(PEEK,"切歌时自动展开",24,237,300)?;
-        self.slider(DURATION,"展开时长",24,263,0,150)?;
-
-        self.group("播放与交互",[12,307,362,184])?;
-        self.combo(FPS,"帧率档位",24,331,["自适应高刷","显示器原生刷新率","锁定 60 FPS","锁定 30 FPS"])?;
-        self.edit(APP,"首选播放器",24,365,80,244)?;
-        self.check(FALLBACK,"允许回退到其他播放器",24,398,310)?;
-        self.check(SPECTRUM,"显示频谱",24,427,150)?;
-        self.check(PROGRESS,"显示进度条",197,427,150)?;
-        self.check(THROUGH,"鼠标穿透",24,456,300)?;
-
-        self.group("配色",[386,8,362,224])?;
-        for (i,title) in ["背景","歌名","歌手","强调色"].iter().enumerate() {
-            let y=35+i as i32*37;
-            self.label(title,400,y,66)?;
-            self.add(SWATCH+i,w!("STATIC"),"",WINDOW_STYLE(0x0100|0x1000),[470,y,33,23])?;
-            self.add(COLOR_EDIT+i,w!("EDIT"),"",WS_TABSTOP|WINDOW_STYLE(ES_AUTOHSCROLL as u32),[515,y,117,23])?;
-            self.add(PICK+i,w!("BUTTON"),"选色…",WS_TABSTOP|WINDOW_STYLE(BS_PUSHBUTTON as u32),[644,y,87,24])?;
+        let w = (self.draft.width as f32 * scale).round() as i32;
+        let h = (self.draft.height as f32 * scale).round() as i32;
+        if w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_none() {
+            Some((Width, "画布尺寸超过当前 DPI 可用的位图范围。".into()))
+        } else {
+            None
         }
-        self.slider(ALPHA,"不透明度",400,191,0,255)?;
-        self.group("字体",[386,242,362,140])?;
-        self.edit(FAMILY,"字体名称",400,269,84,242)?;
-        self.slider(TITLE,"歌名字号",400,305,10,32)?;
-        self.slider(ARTIST,"歌手字号",400,340,8,24)?;
-
-        for (id,title,x,width) in [(DEFAULTS,"恢复默认",12,96),(APPLY,"应用",470,84),(SAVE,"保存",566,84),(CANCEL,"取消",662,86)] {
-            let style=if id==SAVE {BS_DEFPUSHBUTTON} else {BS_PUSHBUTTON};
-            self.add(id,w!("BUTTON"),title,WS_TABSTOP|WINDOW_STYLE(style as u32),[x,501,width,30])?;
+    }
+    fn dirty(&self) -> usize {
+        ROWS.iter()
+            .filter(|r| self.value(r.key) != r.key.value(&self.base))
+            .count()
+    }
+    fn open_color(&mut self, key: Key) {
+        self.popup = Some(key);
+        self.popup_open = true;
+        self.hsv = hsv(color(&key.value(&self.draft)).unwrap_or(0), 0.);
+    }
+    fn targets(&self) -> Vec<(Hit, Box2)> {
+        let mut out = Vec::new();
+        for row in ROWS.iter().filter(|r| r.page == self.page) {
+            let (_, r) = row.boxes();
+            match row.kind {
+                Color => {
+                    out.push((Hit::Swatch(row.key), area(r.x, r.y, 32., 28.)));
+                    out.push((Hit::Field(row.key), row.edit()));
+                }
+                Segments => {
+                    for i in 0..4 {
+                        out.push((
+                            Hit::Segment(row.key, i),
+                            area(r.x + 4. + 96. * i as f32, r.y, 96., 28.),
+                        ));
+                    }
+                }
+                Slider(..) => out.push((Hit::Field(row.key), area(r.x, r.y + 2., 320., 24.))),
+                Switch => out.push((Hit::Field(row.key), area(r.x + r.w - 40., r.y, 44., 28.))),
+                _ => out.push((Hit::Field(row.key), r)),
+            }
         }
-        Ok(())
+        for i in 0..4 {
+            out.push((Hit::Nav(i), area(12., 56. + 40. * i as f32, 152., 36.)));
+        }
+        for (i, (_, x, w)) in BUTTONS.iter().enumerate() {
+            out.push((Hit::Button(i), area(*x, 516., *w, 32.)));
+        }
+        out.push((Hit::Close, area(724., 2., 36., 36.)));
+        for i in 0..2 {
+            out.push((Hit::Stage(i), area(664. + 44. * i as f32, 52., 44., 28.)));
+        }
+        if let Some(k) = self.popup.filter(|_| self.popup_open) {
+            let p = pop_box(k);
+            out.push((Hit::Popup, p));
+            for (id, r) in [
+                (Hit::Sv, area(16., 16., 144., 144.)),
+                (Hit::Hue, area(172., 16., 12., 144.)),
+                (Hit::Hex, area(16., 172., 168., 28.)),
+            ] {
+                out.push((id, r.offset(p.x, p.y)));
+            }
+            for i in 0..6 {
+                out.push((
+                    Hit::Preset(i),
+                    area(p.x + 16. + 28. * i as f32, p.y + 212., 20., 20.),
+                ));
+            }
+        }
+        out
+    }
+    fn hit(&self, x: f32, y: f32) -> Option<Hit> {
+        self.targets()
+            .into_iter()
+            .rev()
+            .find(|(_, r)| r.at(x, y))
+            .map(|(id, _)| id)
+    }
+    fn drag(&mut self, id: Hit, x: f32, y: f32) {
+        match id {
+            Hit::Field(k) => {
+                if let Slider(min, max, step) = k.row().kind {
+                    let fraction = ((x - 368.) / 320.).clamp(0., 1.);
+                    let value = min + ((max - min) * fraction / step).round() * step;
+                    self.set(k, ((value * 10.).round() / 10.).to_string());
+                }
+            }
+            Hit::Sv | Hit::Hue => {
+                if let Some(k) = self.popup {
+                    let p = pop_box(k);
+                    if id == Hit::Sv {
+                        self.hsv[1] = ((x - p.x - 16.) / 144.).clamp(0., 1.);
+                        self.hsv[2] = 1. - ((y - p.y - 16.) / 144.).clamp(0., 1.);
+                    } else {
+                        self.hsv[0] = 360. * ((y - p.y - 16.) / 144.).clamp(0., 1.);
+                    }
+                    let [h, s, v] = self.hsv;
+                    self.set(k, format!("#{:06X}", rgb(h, s, v)));
+                }
+            }
+            _ => (),
+        }
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct External { mode: DockMode, x:i32, y:i32, through:bool }
-impl From<&Config> for External {
-    fn from(c:&Config)->Self { Self { mode:c.dock_mode,x:c.x,y:c.y,through:c.click_through } }
+// All chrome coordinates are logical. Only the canvas converts them to physical pixels.
+struct Canvas {
+    brand_end: f32,
+    rt: ID2D1DCRenderTarget,
+    ink: ID2D1SolidColorBrush,
+    formats: Vec<IDWriteTextFormat>,
+    stage: ID2D1LinearGradientBrush,
+    hues: ID2D1LinearGradientBrush,
+    shade: ID2D1LinearGradientBrush,
+    sv: Option<(u32, ID2D1LinearGradientBrush)>,
+    s: f32,
+    alpha: f32,
+    dx: f32,
+    dy: f32,
 }
-struct Page {
-    form:Form, main:HWND, font:Cell<HFONT>, brushes:[Cell<HBRUSH>;4],
-    custom:Cell<[COLORREF;16]>, external:Cell<External>,
+fn rgba(rgb: u32, a: f32) -> D2D1_COLOR_F {
+    D2D1_COLOR_F {
+        r: ((rgb >> 16) & 255) as f32 / 255.,
+        g: ((rgb >> 8) & 255) as f32 / 255.,
+        b: (rgb & 255) as f32 / 255.,
+        a,
+    }
 }
-fn bgr(rgb:u32)->u32 { ((rgb & 255)<<16) | (rgb & 0xff00) | ((rgb>>16)&255) }
-impl Page {
-    fn h(&self,id:usize)->HWND {
-        self.form.children.iter().find(|c|c.id==id).map(|c|c.hwnd).unwrap_or_default()
-    }
-    unsafe fn msg(&self,id:usize,msg:u32,w:usize,l:isize)->isize {
-        SendMessageW(self.h(id),msg,WPARAM(w),LPARAM(l)).0
-    }
-    unsafe fn text(&self,id:usize)->String {
-        let h=self.h(id);
-        let mut buf=vec![0u16;GetWindowTextLengthW(h) as usize+1];
-        let n=GetWindowTextW(h,&mut buf);
-        String::from_utf16_lossy(&buf[..n as usize]).trim().to_owned()
-    }
-    unsafe fn set(&self,id:usize,value:impl ToString) {
-        crate::warn("settings field",SetWindowTextW(self.h(id),&HSTRING::from(value.to_string())));
-    }
-    unsafe fn checked(&self,id:usize)->bool { self.msg(id,BM_GETCHECK,0,0) as u32 == BST_CHECKED.0 }
-    unsafe fn check(&self,id:usize,on:bool) {
-        let state = if on { BST_CHECKED } else { BST_UNCHECKED };
-        self.msg(id,BM_SETCHECK,state.0 as usize,0);
-    }
-    unsafe fn label(&self,id:usize) {
-        let pos=self.msg(id,TBM_GETPOS_MSG,0,0);
-        if id==DURATION {self.set(VALUE+id,format!("{:.1} 秒",pos as f32/10.0));}
-        else {self.set(VALUE+id,pos);}
-    }
-    unsafe fn values(&self,c:&Config) {
-        self.msg(DOCK,CB_SETCURSEL,c.dock_mode as usize,0);
-        self.msg(FPS,CB_SETCURSEL,c.fps_mode as usize,0);
-        for (id,n) in [(X,c.x),(Y,c.y),(WIDTH,c.width),(HEIGHT,c.height),(OFFSET_X,c.island_offset_x),(OFFSET_Y,c.island_offset_y)] {self.set(id,n);}
-        for (id,n) in [(RADIUS,c.corner_radius.round() as i32),(ALPHA,c.bg_alpha.into()),(DISTANCE,c.edge_snap_distance),
-            (DURATION,(c.peek_duration_sec*10.0).round() as i32),(TITLE,c.title_size.round() as i32),(ARTIST,c.artist_size.round() as i32)] {
-            self.msg(id,TBM_SETPOS,1,n as isize);
-            self.label(id);
+fn pt(x: f32, y: f32) -> D2D_POINT_2F {
+    D2D_POINT_2F { x, y }
+}
+unsafe fn gradient(
+    rt: &ID2D1DCRenderTarget,
+    colors: &[(u32, f32)],
+) -> Result<ID2D1LinearGradientBrush> {
+    let stops: Vec<_> = colors
+        .iter()
+        .enumerate()
+        .map(|(i, (c, a))| D2D1_GRADIENT_STOP {
+            position: i as f32 / (colors.len() - 1) as f32,
+            color: rgba(*c, *a),
+        })
+        .collect();
+    let stops = rt.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+    rt.CreateLinearGradientBrush(
+        &D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES {
+            startPoint: pt(0., 0.),
+            endPoint: pt(1., 0.),
+        },
+        None,
+        &stops,
+    )
+}
+unsafe fn paint_gradient(
+    rt: &ID2D1DCRenderTarget,
+    brush: &ID2D1LinearGradientBrush,
+    r: D2D_RECT_F,
+    radius: f32,
+    a: f32,
+    from: D2D_POINT_2F,
+    to: D2D_POINT_2F,
+) {
+    brush.SetStartPoint(from);
+    brush.SetEndPoint(to);
+    brush.SetOpacity(a);
+    rt.FillRoundedRectangle(
+        &D2D1_ROUNDED_RECT {
+            rect: r,
+            radiusX: radius,
+            radiusY: radius,
+        },
+        brush,
+    );
+}
+impl Canvas {
+    unsafe fn new(card: &Renderer, s: f32) -> Result<Self> {
+        let rt = card.canvas();
+        let ink = rt.CreateSolidColorBrush(&rgba(WHITE, 1.), None)?;
+        let mut formats = Vec::new();
+        for (size, bold, icon) in [
+            (13., false, false),
+            (11., false, false),
+            (16., true, false),
+            (15., true, false),
+            (15., false, false),
+            (14., false, true),
+        ] {
+            let family = if icon {
+                card.symbols()
+            } else {
+                w!("Microsoft YaHei UI")
+            };
+            let fmt = card.writer().CreateTextFormat(
+                family,
+                None,
+                if bold {
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD
+                } else {
+                    DWRITE_FONT_WEIGHT_NORMAL
+                },
+                DWRITE_FONT_STYLE_NORMAL,
+                DWRITE_FONT_STRETCH_NORMAL,
+                size * s,
+                w!("zh-CN"),
+            )?;
+            fmt.SetParagraphAlignment(DWRITE_PARAGRAPH_ALIGNMENT_CENTER)?;
+            fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
+            formats.push(fmt);
         }
-        for (id,on) in [(SNAP,c.edge_snap_enabled),(PEEK,c.peek_on_track_change),(SPECTRUM,c.spectrum_enabled),
-            (PROGRESS,c.progress_enabled),(FALLBACK,c.fallback_any_player),(THROUGH,c.click_through)] {self.check(id,on);}
-        for (i,rgb) in [c.bg_color,c.title_color,c.artist_color,c.accent_color].into_iter().enumerate() {
-            self.set(COLOR_EDIT+i,format!("#{rgb:06X}"));
-        }
-        self.set(FAMILY,&c.font_family);
-        self.set(APP,c.preferred_app.as_deref().unwrap_or(""));
-    }
-    unsafe fn read(&self)->std::result::Result<Config,String> {
-        let number=|id,label:&str| self.text(id).parse::<i32>().map_err(|_|format!("{label}必须是有效整数。"));
-        let width=number(WIDTH,"画布宽度")?;
-        let height=number(HEIGHT,"画布高度")?;
-        if width<176 || height<96 {return Err("画布宽度至少为 176，高度至少为 96。".into());}
-        let scale = GetDpiForWindow(self.main) as f64 / 96.0;
-        let pixels = |n| (f64::from(n) * scale).round() as i32;
-        if pixels(width).checked_mul(pixels(height)).and_then(|area|area.checked_mul(4)).is_none() {
-            return Err("画布尺寸超过当前 DPI 可用的位图范围。".into());
-        }
-        let font_family=self.text(FAMILY);
-        if font_family.is_empty() {return Err("请输入字体名称。".into());}
-        let mut colors=[0;4];
-        for (i,c) in colors.iter_mut().enumerate() {
-            *c=color(&self.text(COLOR_EDIT+i)).ok_or("颜色必须使用 #RRGGBB 格式。")?;
-        }
-        let pos=|id|self.msg(id,TBM_GETPOS_MSG,0,0);
-        let app=self.text(APP);
-        Ok(Config {
-            x:number(X,"位置 X")?, y:number(Y,"位置 Y")?, width,height,
-            dock_mode:*MODES.get(self.msg(DOCK,CB_GETCURSEL,0,0) as usize).ok_or("请选择停靠形态。")?,
-            fps_mode:*FpsMode::ALL.get(self.msg(FPS,CB_GETCURSEL,0,0) as usize).ok_or("请选择帧率档位。")?,
-            corner_radius:pos(RADIUS) as f32, edge_snap_distance:pos(DISTANCE) as i32,
-            island_offset_x:number(OFFSET_X,"岛偏移 X")?,island_offset_y:number(OFFSET_Y,"岛偏移 Y")?,
-            peek_duration_sec:pos(DURATION) as f32/10.0, peek_on_track_change:self.checked(PEEK),
-            edge_snap_enabled:self.checked(SNAP), bg_alpha:pos(ALPHA) as u8,
-            bg_color:colors[0],title_color:colors[1],artist_color:colors[2],accent_color:colors[3],
-            font_family,title_size:pos(TITLE) as f32,artist_size:pos(ARTIST) as f32,
-            spectrum_enabled:self.checked(SPECTRUM),progress_enabled:self.checked(PROGRESS),
-            preferred_app:(!app.is_empty()).then_some(app),fallback_any_player:self.checked(FALLBACK),
-            click_through:self.checked(THROUGH),
+        let brand: Vec<u16> = "Floatune".encode_utf16().collect();
+        let layout = card
+            .writer()
+            .CreateTextLayout(&brand, &formats[3], 76. * s, 20. * s)?;
+        let mut metrics = DWRITE_TEXT_METRICS::default();
+        layout.GetMetrics(&mut metrics)?;
+        let brand_end = 48. + metrics.width / s + 6.;
+        let stage = gradient(&rt, &[(0x08080a, 1.), (0x3a3a40, 1.)])?;
+        let hues = gradient(
+            &rt,
+            &[
+                (0xff0000, 1.),
+                (0xffff00, 1.),
+                (0x00ff00, 1.),
+                (0x00ffff, 1.),
+                (0x0000ff, 1.),
+                (0xff00ff, 1.),
+                (0xff0000, 1.),
+            ],
+        )?;
+        let shade = gradient(&rt, &[(0, 0.), (0, 1.)])?;
+        Ok(Self {
+            rt,
+            ink,
+            formats,
+            brand_end,
+            stage,
+            hues,
+            shade,
+            sv: None,
+            s,
+            alpha: 1.,
+            dx: 0.,
+            dy: 0.,
         })
     }
-
-    unsafe fn preview(&self,i:usize) {
-        if let Some(rgb)=color(&self.text(COLOR_EDIT+i)) {
-            let brush=CreateSolidBrush(COLORREF(bgr(rgb)));
-            if !brush.is_invalid() {
-                let old=self.brushes[i].replace(brush);
-                if !old.is_invalid() {let _=DeleteObject(old);}
-                let _=InvalidateRect(self.h(SWATCH+i),None,true);
-            }
+    fn layer(&mut self, a: f32, x: f32, y: f32) {
+        self.alpha = a;
+        self.dx = x;
+        self.dy = y;
+    }
+    fn rect(&self, r: Box2) -> D2D_RECT_F {
+        r.offset(self.dx, self.dy).physical(self.s)
+    }
+    fn shape(&self, r: Box2, rad: f32) -> D2D1_ROUNDED_RECT {
+        D2D1_ROUNDED_RECT {
+            rect: self.rect(r),
+            radiusX: rad * self.s,
+            radiusY: rad * self.s,
         }
     }
-    unsafe fn choose(&self,i:usize) {
-        let mut colors=self.custom.get();
-        let mut dialog=CHOOSECOLORW { lStructSize:size_of::<CHOOSECOLORW>() as u32,
-            hwndOwner:self.form.hwnd,hInstance:HWND::default(),
-            rgbResult:COLORREF(bgr(color(&self.text(COLOR_EDIT+i)).unwrap_or(0))),
-            lpCustColors:colors.as_mut_ptr(),Flags:CC_RGBINIT|CC_FULLOPEN|CC_ANYCOLOR,..Default::default() };
-        let ok=crate::modal(self.main,||ChooseColorW(&mut dialog)).as_bool();
-        self.custom.set(colors);
-        if ok && IsWindow(self.form.hwnd).as_bool() {
-            self.set(COLOR_EDIT+i,format!("#{:06X}",bgr(dialog.rgbResult.0)));
+    unsafe fn fill(&self, r: Box2, rad: f32, c: u32, a: f32) {
+        if self.alpha * a <= 0. || r.w <= 0. || r.h <= 0. {
+            return;
         }
+        self.ink.SetColor(&rgba(c, a * self.alpha));
+        self.rt.FillRoundedRectangle(&self.shape(r, rad), &self.ink);
     }
-    unsafe fn apply(&self)->bool {
-        match self.read().and_then(|c|c.save().map_err(|err|format!("无法保存 config.ini：{err}"))) {
-            Ok(())=>{
-                if SendMessageW(self.main,crate::WM_APP_RELOAD_CONFIG,WPARAM(0),LPARAM(0)).0 == 0 {
-                    crate::modal(self.main,||MessageBoxW(self.form.hwnd,w!("配置已保存，主卡重载失败。详情见 debug.log。"),w!("Floatune 设置"),MB_OK|MB_ICONWARNING));
-                    return false;
+    unsafe fn stroke(&self, r: Box2, rad: f32, c: u32, a: f32) {
+        let mut q = self.shape(r, rad);
+        q.rect.left += 0.5;
+        q.rect.right -= 0.5;
+        q.rect.top += 0.5;
+        q.rect.bottom -= 0.5;
+        q.radiusX = (q.radiusX - 0.5).max(0.);
+        q.radiusY = q.radiusX;
+        self.ink.SetColor(&rgba(c, self.alpha * a));
+        self.rt.DrawRoundedRectangle(&q, &self.ink, 1., None);
+    }
+    unsafe fn text(
+        &self,
+        r: Box2,
+        v: &str,
+        font: usize,
+        align: DWRITE_TEXT_ALIGNMENT,
+        c: u32,
+        a: f32,
+    ) {
+        if v.is_empty() || self.alpha * a <= 0. {
+            return;
+        }
+        let fmt = &self.formats[font];
+        let _ = fmt.SetTextAlignment(align);
+        self.ink.SetColor(&rgba(c, self.alpha * a));
+        let units: Vec<_> = v.encode_utf16().collect();
+        self.rt.DrawText(
+            &units,
+            fmt,
+            &self.rect(r),
+            &self.ink,
+            D2D1_DRAW_TEXT_OPTIONS_CLIP,
+            DWRITE_MEASURING_MODE_NATURAL,
+        );
+    }
+    unsafe fn zoom(&self, k: f32, x: f32, y: f32) {
+        self.rt.SetTransform(&Matrix3x2 {
+            M11: k,
+            M12: 0.,
+            M21: 0.,
+            M22: k,
+            M31: x * self.s * (1. - k),
+            M32: y * self.s * (1. - k),
+        });
+    }
+}
+const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
+const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
+fn effects(u: &mut Ui, id: Hit) -> (f32, f32, f32) {
+    let hover = u.hover == Some(id);
+    let press = u.pressed == Some(id);
+    let focus = u.focus == Some(id);
+    (
+        u.anim(
+            Motion::Hover(id),
+            flag(hover),
+            if hover { 50. } else { 40. },
+            0.,
+        ),
+        u.anim(
+            Motion::Press(id),
+            flag(press),
+            if press {
+                if matches!(id,Hit::Field(k) if matches!(k.row().kind,Slider(..))) {
+                    60.
+                } else {
+                    70.
                 }
-                crate::log(format_args!("Settings applied"));
-                true
-            }
-            Err(reason)=>{
-                crate::modal(self.main,||MessageBoxW(self.form.hwnd,&HSTRING::from(reason),w!("Floatune 设置"),MB_OK|MB_ICONWARNING));
-                false
+            } else {
+                40.
+            },
+            0.,
+        ),
+        u.anim(
+            Motion::Focus(id),
+            flag(focus),
+            if focus { 40. } else { 34. },
+            0.,
+        ),
+    )
+}
+unsafe fn button(g: &Canvas, u: &mut Ui, id: Hit, r: Box2, title: &str, primary: bool) {
+    let (h, p, f) = effects(u, id);
+    g.zoom(1. - 0.03 * p, r.x + r.w / 2. + g.dx, r.y + r.h / 2. + g.dy);
+    let secondary = id == Hit::Button(1);
+    let close = id == Hit::Close;
+    g.fill(
+        r,
+        8.,
+        WHITE,
+        if primary {
+            0.92 + 0.08 * h
+        } else {
+            (if secondary { 0.05 } else { 0. }) + 0.06 * h + 0.10 * p
+        },
+    );
+    if !primary && (!close || f > 0.) {
+        g.stroke(r, 8., WHITE, if close { 0.55 * f } else { 0.1 + 0.45 * f });
+    }
+    g.text(
+        r,
+        title,
+        if close { 5 } else { 0 },
+        CENTER,
+        if primary { WIN } else { WHITE },
+        if primary || secondary {
+            1.
+        } else {
+            0.62 + 0.38 * h
+        },
+    );
+    g.zoom(1., 0., 0.);
+}
+unsafe fn field_box(g: &Canvas, u: &mut Ui, k: Key, id: Hit, r: Box2) {
+    let (h, p, f) = effects(u, id);
+    let invalid = u.error.as_ref().is_some_and(|e| e.0 == k);
+    g.fill(r, 6., WHITE, 0.05 + 0.03 * h + 0.02 * f + 0.04 * p);
+    g.stroke(r, 6., WHITE, if invalid { 0.55 } else { 0.10 + 0.45 * f });
+    if u.editing != Some((k, id == Hit::Hex)) {
+        g.text(
+            area(r.x + 10., r.y, r.w - 20., r.h),
+            &u.value(k),
+            0,
+            LEFT,
+            WHITE,
+            1.,
+        );
+    }
+}
+unsafe fn row_draw(g: &mut Canvas, u: &mut Ui, row: Row) {
+    let (label, r) = row.boxes();
+    let k = row.key;
+    let v = k.value(&u.draft);
+    let dim = flag(k.dim(&u.draft));
+    let dim = u.anim(Motion::Dim(k), dim, 30., dim);
+    let parent = g.alpha;
+    g.text(
+        label,
+        row.label,
+        0,
+        LEFT,
+        WHITE,
+        if u.error.as_ref().is_some_and(|e| e.0 == k) {
+            1.
+        } else {
+            0.62 * (1. - 0.45 * dim)
+        },
+    );
+    g.alpha *= 1. - 0.55 * dim;
+    match row.kind {
+        Text | Number => field_box(g, u, k, Hit::Field(k), r),
+        Color => {
+            let sw = area(r.x, r.y, 32., 28.);
+            let (h, _, f) = effects(u, Hit::Swatch(k));
+            g.fill(sw, 6., color(&v).unwrap_or(0), 1.);
+            g.stroke(sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
+            field_box(g, u, k, Hit::Field(k), row.edit());
+        }
+        Slider(min, max, _) => {
+            let (h, p, f) = effects(u, Hit::Field(k));
+            let val = v.parse::<f32>().unwrap_or(min);
+            let width = 320. * ((val - min) / (max - min)).clamp(0., 1.);
+            let cy = r.y + 14.;
+            g.fill(area(368., cy - 2., 320., 4.), 2., WHITE, 0.14);
+            g.fill(area(368., cy - 2., width, 4.), 2., WHITE, 0.92);
+            let radius = 7. * (1. + 0.18 * p);
+            let thumb = area(368. + width - radius, cy - radius, 2. * radius, 2. * radius);
+            g.fill(thumb, radius, WHITE, 0.92 + 0.08 * h);
+            g.stroke(thumb.inset(-2.), radius + 2., WHITE, 0.55 * f);
+            let read = if k == DurationSec {
+                format!("{val:.1} 秒")
+            } else {
+                v
+            };
+            g.text(
+                area(704., r.y, 56., 28.),
+                &read,
+                0,
+                DWRITE_TEXT_ALIGNMENT_TRAILING,
+                WHITE,
+                1.,
+            );
+        }
+        Switch => {
+            let (h, p, f) = effects(u, Hit::Field(k));
+            let to = flag(v == "true");
+            let t = u.anim(Motion::Value(k), to, 30., to);
+            let track = area(r.x + r.w - 36., r.y + 4., 36., 20.);
+            g.fill(track, 10., WHITE, 0.14 + 0.78 * t + 0.04 * h + 0.04 * p);
+            let width = 16. + 4. * (1. - (2. * t - 1.).abs());
+            let knob = area(
+                track.x + 2. + 16. * t - (width - 16.) / 2.,
+                track.y + 2.,
+                width,
+                16.,
+            );
+            g.fill(knob, 8., WHITE, 0.62);
+            g.fill(knob, 8., WIN, t);
+            g.stroke(track.inset(-2.), 12., WHITE, 0.55 * f);
+        }
+        Segments => {
+            let index = v.parse::<usize>().unwrap_or(0);
+            let t = u.anim(Motion::Value(k), index as f32, 30., index as f32);
+            g.fill(r, 6., WHITE, 0.05);
+            g.fill(
+                area(r.x + 4. + 96. * t, r.y + 4., 96., 20.),
+                6.,
+                WHITE,
+                0.92,
+            );
+            for (i, name) in (if k == Dock { DOCK_NAMES } else { FPS_NAMES })
+                .iter()
+                .enumerate()
+            {
+                let id = Hit::Segment(k, i);
+                let (h, press, f) = effects(u, id);
+                let seg = area(r.x + 4. + 96. * i as f32, r.y + 4., 96., 20.);
+                g.fill(
+                    seg,
+                    6.,
+                    WHITE,
+                    if i != index {
+                        0.06 * h + 0.04 * press
+                    } else {
+                        0.04 * press
+                    },
+                );
+                g.text(
+                    seg,
+                    name,
+                    0,
+                    CENTER,
+                    if i == index { WIN } else { WHITE },
+                    if i == index { 1. } else { 0.62 },
+                );
+                g.stroke(seg, 6., WHITE, 0.55 * f);
             }
         }
     }
-    unsafe fn layout(&self,dpi:u32,origin:Option<(i32,i32)>)->Result<()> {
-        let px=|v:i32|((v as i64*dpi as i64+48)/96) as i32;
-        let mut rect=RECT { right:px(760),bottom:px(540),..Default::default() };
-        AdjustWindowRectExForDpi(&mut rect,style(),false,WINDOW_EX_STYLE::default(),dpi)?;
-        let (x,y)=origin.unwrap_or_default();
-        let mut flags=SWP_NOZORDER|SWP_NOACTIVATE;
-        if origin.is_none() {flags|=SWP_NOMOVE;}
-        SetWindowPos(self.form.hwnd,None,x,y,rect.right-rect.left,rect.bottom-rect.top,flags)?;
-        let font=CreateFontW(-px(14),0,0,0,FW_NORMAL.0 as i32,0,0,0,DEFAULT_CHARSET.0 as u32,
-            0,0,CLEARTYPE_QUALITY.0 as u32,0,w!("Microsoft YaHei UI"));
-        if font.is_invalid() {return Err(Error::from_win32());}
-        let old=self.font.replace(font);
-        for child in &self.form.children {
-            SendMessageW(child.hwnd,WM_SETFONT,WPARAM(font.0 as usize),LPARAM(1));
+    let until = u.pulses.get(&k).copied();
+    let active = until.is_some_and(|end| end > u.now);
+    let pulse = u.anim(
+        Motion::Pulse(k),
+        flag(active),
+        if active { 40. } else { 14. },
+        0.,
+    );
+    if pulse > 0. {
+        g.stroke(r.inset(-2.), 8., WHITE, 0.30 * pulse);
+    }
+    g.alpha = parent;
+}
+unsafe fn popup(g: &mut Canvas, u: &mut Ui) -> Result<()> {
+    let Some(k) = u.popup else { return Ok(()) };
+    let on = u.popup_open;
+    let a = u.anim(Motion::Popup, flag(on), if on { 30. } else { 40. }, 0.);
+    if a == 0. && !on {
+        u.popup = None;
+        return Ok(());
+    }
+    let p = pop_box(k);
+    let (_, r) = k.row().boxes();
+    g.layer(a, 0., 0.);
+    g.fill(area(176., 212., 608., 292.), 0., WIN, 0.30);
+    g.zoom(0.96 + 0.04 * a, r.x + 32., r.y + 14.);
+    g.fill(p, 12., 0x1c1c20, 1.);
+    g.stroke(p, 12., WHITE, 0.16);
+    let [h, s, v] = u.hsv;
+    let tint = rgb(h, 1., 1.);
+    if g.sv.as_ref().map(|(c, _)| *c) != Some(tint) {
+        g.sv = Some((tint, gradient(&g.rt, &[(WHITE, 1.), (tint, 1.)])?));
+    }
+    let sv = g.rect(area(p.x + 16., p.y + 16., 144., 144.));
+    if let Some((_, brush)) = &g.sv {
+        paint_gradient(
+            &g.rt,
+            brush,
+            sv,
+            6. * g.s,
+            a,
+            pt(sv.left, sv.top),
+            pt(sv.right, sv.top),
+        );
+    }
+    paint_gradient(
+        &g.rt,
+        &g.shade,
+        sv,
+        6. * g.s,
+        a,
+        pt(sv.left, sv.top),
+        pt(sv.left, sv.bottom),
+    );
+    let hue = g.rect(area(p.x + 172., p.y + 16., 12., 144.));
+    paint_gradient(
+        &g.rt,
+        &g.hues,
+        hue,
+        6. * g.s,
+        a,
+        pt(hue.left, hue.top),
+        pt(hue.left, hue.bottom),
+    );
+    let ring = area(
+        p.x + 16. + 144. * s - 6.,
+        p.y + 16. + 144. * (1. - v) - 6.,
+        12.,
+        12.,
+    );
+    g.stroke(ring.inset(-1.), 7., 0, 0.35);
+    g.stroke(ring, 6., WHITE, 1.);
+    g.stroke(ring.inset(1. / g.s), 5., WHITE, 1.);
+    let handle = area(p.x + 169., p.y + 14. + 144. * h / 360., 18., 4.);
+    g.fill(handle, 2., WHITE, 1.);
+    g.stroke(handle, 2., 0, 0.35);
+    field_box(g, u, k, Hit::Hex, area(p.x + 16., p.y + 172., 168., 28.));
+    for (i, c) in PRESETS.iter().enumerate() {
+        let sw = area(p.x + 16. + 28. * i as f32, p.y + 212., 20., 20.);
+        g.fill(sw, 4., *c, 1.);
+        g.stroke(sw, 4., WHITE, 0.14);
+    }
+    g.zoom(1., 0., 0.);
+    g.layer(1., 0., 0.);
+    Ok(())
+}
+
+struct Graphics {
+    canvas: Canvas,
+    dib: Dib,
+    card: Renderer,
+    sample: MediaSnapshot,
+    desktop: Option<ID2D1Bitmap>,
+    source: D2D_RECT_F,
+    font_check: Option<(String, bool)>,
+}
+impl Graphics {
+    unsafe fn new(s: f32) -> Result<Self> {
+        let card = Renderer::new(1.)?;
+        let canvas = Canvas::new(&card, s)?;
+        let dib = Dib::new(SIZE {
+            cx: (784. * s).round() as i32,
+            cy: (560. * s).round() as i32,
+        })?;
+        let sample = MediaSnapshot {
+            timeline: None,
+            app: String::new(),
+            status: "Playing",
+            title: "起风了".into(),
+            artist: "买辣椒也用券".into(),
+            album: String::new(),
+            cover_bytes: std::sync::Arc::from([]),
+            cover_hash: 0,
+        };
+        Ok(Self {
+            canvas,
+            dib,
+            card,
+            sample,
+            desktop: None,
+            source: D2D_RECT_F::default(),
+            font_check: None,
+        })
+    }
+    unsafe fn capture(&mut self, src: RECT) {
+        self.source = D2D_RECT_F {
+            left: src.left as f32,
+            top: src.top as f32,
+            right: src.right as f32,
+            bottom: src.bottom as f32,
+        };
+        self.desktop = crate::RENDERER.with(|r| {
+            r.try_borrow().ok().and_then(|v| {
+                v.as_ref()
+                    .and_then(|card| match card.snapshot(&self.canvas.rt) {
+                        Ok(bitmap) => Some(bitmap),
+                        Err(e) => {
+                            crate::log(format_args!("WARN settings handoff bitmap: {e}"));
+                            None
+                        }
+                    })
+            })
+        });
+    }
+    unsafe fn draw(&mut self, u: &mut Ui, opening_frame: bool) -> Result<u8> {
+        u.now = Instant::now();
+        u.moving = false;
+        if !opening_frame {
+            u.moving =
+                u.u.update(flag(!u.closing), if u.closing { 26. } else { 20. }, u.now);
         }
-        if !old.is_invalid() {let _=DeleteObject(old);}
-        for child in &self.form.children {
-            let [x,y,w,h]=child.bounds;
-            SetWindowPos(child.hwnd,None,px(x),px(y),px(w),px(h),SWP_NOZORDER|SWP_NOACTIVATE)?;
+        let t = u.u.value;
+        let shell = u.origin.lerp(FULL, t);
+        let rad = mix(
+            u.base
+                .corner_radius
+                .min(u.origin.w / 2.)
+                .min(u.origin.h / 2.),
+            16.,
+            t,
+        )
+        .min(shell.w / 2.)
+        .min(shell.h / 2.);
+        let rt = self.canvas.rt.clone();
+        let size = self.dib.size;
+        rt.BindDC(
+            self.dib.dc,
+            &RECT {
+                left: 0,
+                top: 0,
+                right: size.cx,
+                bottom: size.cy,
+            },
+        )?;
+        rt.BeginDraw();
+        rt.SetTransform(&identity());
+        rt.Clear(Some(&rgba(0, 0.)));
+        let clip = shell.physical(self.canvas.s);
+        rt.PushAxisAlignedClip(&clip, D2D1_ANTIALIAS_MODE_ALIASED);
+        let result = self.scene(u, shell, rad);
+        rt.PopAxisAlignedClip();
+        rt.SetTransform(&identity());
+        let end = rt.EndDraw(None, None);
+        result?;
+        end?;
+        // Clear premultiplied BGRA together. Touch only the four corner squares.
+        let radius = rad * self.canvas.s;
+        let (l, top, r, b) = (
+            clip.left as i32,
+            clip.top as i32,
+            clip.right as i32,
+            clip.bottom as i32,
+        );
+        for j in 0..radius.ceil() as i32 {
+            for i in 0..radius.ceil() as i32 {
+                if (radius - i as f32 - 0.5).powi(2) + (radius - j as f32 - 0.5).powi(2)
+                    <= radius * radius
+                {
+                    continue;
+                }
+                for y in [top + j, b - 1 - j] {
+                    for x in [l + i, r - 1 - i] {
+                        if (0..size.cx).contains(&x) && (0..size.cy).contains(&y) {
+                            *self
+                                .dib
+                                .pixels
+                                .add(y as usize * size.cx as usize + x as usize) = 0;
+                        }
+                    }
+                }
+            }
         }
+        Ok(if u.closing && u.far {
+            (255. * t).round() as u8
+        } else {
+            255
+        })
+    }
+    unsafe fn scene(&mut self, u: &mut Ui, sh: Box2, rad: f32) -> Result<()> {
+        let g = &mut self.canvas;
+        let t = u.u.value;
+        let bg = smooth(t / 0.24);
+        let stage = smooth((t - 0.36) / 0.44);
+        let nav = smooth((t - 0.72) / 0.24);
+        let footer = smooth((t - 0.76) / 0.22);
+        g.layer(bg, 0., 0.);
+        g.fill(FULL, 0., RAIL, 1.);
+        g.fill(area(176., 40., 608., 464.), 0., WIN, 1.);
+        g.layer(smooth((t - 0.66) / 0.28), 0., sh.y.min(16.));
+        g.text(area(48., 12., 76., 20.), "Floatune", 3, LEFT, WHITE, 1.);
+        g.text(
+            area(g.brand_end, 12., 76., 20.),
+            "设置",
+            4,
+            LEFT,
+            WHITE,
+            0.38,
+        );
+        button(
+            g,
+            u,
+            Hit::Close,
+            area(728., 4., 32., 32.),
+            "\u{E711}",
+            false,
+        );
+        g.layer(nav, sh.x.min(38.), 0.);
+        g.fill(area(176., 40., 1. / g.s, 464.), 0., WHITE, 0.06);
+        let pos = u.anim(Motion::Nav, u.page as f32, 30., 0.);
+        g.fill(area(0., 64. + pos * 40., 4., 20.), 2., WHITE, 0.92);
+        for (i, title) in PAGES.iter().enumerate() {
+            let (h, p, f) = effects(u, Hit::Nav(i));
+            let r = area(12., 56. + 40. * i as f32, 152., 36.);
+            g.fill(
+                r,
+                8.,
+                WHITE,
+                if u.page == i {
+                    0.05
+                } else {
+                    0.04 * h + 0.04 * p
+                },
+            );
+            g.stroke(r, 8., WHITE, 0.55 * f);
+            g.text(
+                area(24., r.y, 132., 36.),
+                title,
+                0,
+                LEFT,
+                WHITE,
+                if u.page == i { 1. } else { 0.62 },
+            );
+        }
+        let hint = u.hint.is_some_and(|end| end > u.now);
+        let a = u.anim(Motion::Notice, flag(hint), if hint { 40. } else { 14. }, 0.);
+        g.fill(area(148., 152., 4., 4.), 2., WHITE, a * 0.92);
+        g.text(
+            area(24., 476., 140., 20.),
+            concat!("v", env!("CARGO_PKG_VERSION")),
+            1,
+            LEFT,
+            WHITE,
+            0.38,
+        );
+        g.layer(stage, 0., 0.);
+        let well = area(200., 52., 560., 144.);
+        let rect = g.rect(well);
+        paint_gradient(
+            &g.rt,
+            &g.stage,
+            rect,
+            12. * g.s,
+            stage,
+            pt(rect.left, rect.bottom),
+            pt(rect.right, rect.top),
+        );
+        g.stroke(well, 12., WHITE, 0.08);
+        let mut c = u.draft.clone();
+        if self.font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
+            let mut list = None;
+            self.card
+                .writer()
+                .GetSystemFontCollection(&mut list, false)?;
+            let mut found = BOOL::default();
+            let mut index = 0;
+            if let Some(list) = list {
+                list.FindFamilyName(
+                    &HSTRING::from(c.font_family.as_str()),
+                    &mut index,
+                    &mut found,
+                )?;
+            }
+            self.font_check = Some((c.font_family.clone(), found.as_bool()));
+        }
+        let fallback = self.font_check.as_ref().is_some_and(|(_, ok)| !*ok);
+        if fallback {
+            c.font_family = "Microsoft YaHei UI".into();
+        }
+        let width = c.width.max(176) as f32;
+        let height = c.height.max(96) as f32;
+        let fit = 1f32.min(512. / width).min(96. / height);
+        let scale = u.anim(Motion::Scale, fit, 30., fit);
+        // While zoom catches up to a growing draft, keep the interpolated canvas in the well.
+        c.width = c.width.min((512. / scale).round() as i32);
+        c.height = c.height.min((96. / scale).round() as i32);
+        let (width, height) = (c.width.max(176) as f32, c.height.max(96) as f32);
+        let expanded = c.dock_mode == DockMode::Floating || u.manual.unwrap_or(u.page != 2);
+        let m = u.anim(
+            Motion::Stage,
+            flag(expanded),
+            if expanded { 24. } else { 18. },
+            1.,
+        );
+        g.layer(smooth((t - 0.68) / 0.26), 0., 0.);
+        let caption = if fit >= 1. {
+            "实时预览".to_string()
+        } else {
+            format!("缩放 {}%", (scale * 100.).round())
+        };
+        g.text(area(216., 56., 110., 20.), &caption, 1, LEFT, WHITE, 0.38);
+        let dim = flag(c.dock_mode == DockMode::Floating);
+        let d = u.anim(Motion::StageDim, dim, 30., dim);
+        g.alpha *= 1. - 0.55 * d;
+        g.fill(area(664., 56., 88., 20.), 6., WHITE, 0.05);
+        g.fill(area(664. + (1. - m) * 44., 56., 44., 20.), 6., WHITE, 0.92);
+        for (i, title) in ["展开", "折叠"].iter().enumerate() {
+            let (h, _, f) = effects(u, Hit::Stage(i));
+            let seg = area(664. + 44. * i as f32, 56., 44., 20.);
+            g.fill(seg, 6., WHITE, 0.06 * h);
+            g.stroke(seg, 6., WHITE, 0.55 * f);
+            g.text(
+                seg,
+                title,
+                1,
+                CENTER,
+                if (i == 0) == expanded { WIN } else { WHITE },
+                1.,
+            );
+        }
+        let page = u.anim(Motion::Page, 1., 30., 1.);
+        for (id, a, dx) in [
+            (u.old_page, 1. - page, -12. * page),
+            (u.page, page, 12. * (1. - page)),
+        ] {
+            if a <= 0. {
+                continue;
+            }
+            let enter = smooth((t - 0.56) / 0.26);
+            g.layer(a * enter, dx, 8. * (1. - enter));
+            g.text(area(200., 212., 560., 24.), PAGES[id], 2, LEFT, WHITE, 1.);
+            for row in ROWS.iter().filter(|r| r.page == id) {
+                let enter = smooth((t - 0.56 - 0.022 * row.line as f32) / 0.26);
+                g.layer(a * enter, dx, 8. * (1. - enter));
+                row_draw(g, u, *row);
+            }
+        }
+        g.layer(footer, 0., (sh.y + sh.h - 560.).max(-16.));
+        g.fill(area(0., 504., 784., 1. / g.s), 0., WHITE, 0.06);
+        for (i, (title, x, w)) in BUTTONS.iter().enumerate() {
+            button(g, u, Hit::Button(i), area(*x, 516., *w, 32.), title, i == 2);
+        }
+        let dirty = u.dirty();
+        if let Some((_, msg)) = &u.error {
+            g.text(area(144., 524., 16., 16.), "\u{E7BA}", 5, CENTER, WHITE, 1.);
+            g.text(area(164., 516., 320., 32.), msg, 0, LEFT, WHITE, 1.);
+        } else {
+            let mut msg = Vec::new();
+            if dirty > 0 {
+                g.fill(area(148., 528., 8., 8.), 4., WHITE, 0.92);
+                msg.push(format!("{dirty} 项修改未保存"));
+            }
+            if fallback {
+                msg.push(format!(
+                    "字体「{}」不可用，预览已回退。",
+                    u.draft.font_family
+                ));
+            }
+            if !u.notice.is_empty() {
+                msg.push(u.notice.clone());
+            }
+            g.text(
+                area(162., 516., 324., 32.),
+                &msg.join("  "),
+                0,
+                LEFT,
+                WHITE,
+                0.62,
+            );
+        }
+        g.layer(1., 0., 0.);
+        // Position the visible sub-card, including the right/bottom inset of collapsed modes.
+        let m = mix(u.m0, m, t);
+        let p = mix(1., scale, t);
+        let visible = card_rect(&c, m, g.s * p);
+        let end = card_rect(&c, m, g.s * scale);
+        let x = mix(
+            u.origin.x,
+            480. - width * scale / 2. + end.left as f32 / g.s,
+            t,
+        );
+        let y = mix(
+            u.origin.y,
+            124. - height * scale / 2. + end.top as f32 / g.s,
+            t,
+        );
+        let dest = area(
+            x,
+            y,
+            (visible.right - visible.left) as f32 / g.s,
+            (visible.bottom - visible.top) as f32 / g.s,
+        );
+        // The first and last frames use the main renderer's exact premultiplied pixels.
+        let live = 1. - smooth(t / 0.36);
+        if live < 1. || self.desktop.is_none() {
+            self.card.preview(
+                &c,
+                g.s * p,
+                m,
+                x * g.s - visible.left as f32,
+                y * g.s - visible.top as f32,
+                &self.sample,
+            )?;
+        }
+        if let Some(image) = self.desktop.as_ref().filter(|_| live > 0.) {
+            let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
+            g.rt.DrawBitmap(
+                image,
+                Some(&dst),
+                live,
+                D2D1_BITMAP_INTERPOLATION_MODE_LINEAR,
+                Some(&self.source),
+            );
+        }
+        if t == 1. {
+            popup(g, u)?;
+        }
+        g.layer(bg, 0., 0.);
+        g.stroke(sh, rad, WHITE, 0.08);
         Ok(())
     }
 }
+fn identity() -> Matrix3x2 {
+    Matrix3x2 {
+        M11: 1.,
+        M12: 0.,
+        M21: 0.,
+        M22: 1.,
+        M31: 0.,
+        M32: 0.,
+    }
+}
 
-impl Drop for Page {
+thread_local! {
+    static CLASS_INSTANCE:Cell<Option<HINSTANCE>>=const{Cell::new(None)};
+    static PAGE:RefCell<Option<Rc<Page>>>=const{RefCell::new(None)};
+    static HIDDEN:Cell<bool>=const{Cell::new(false)};
+}
+pub(super) fn holds_main() -> bool {
+    HIDDEN.get()
+}
+fn page() -> Option<Rc<Page>> {
+    PAGE.with(|slot| slot.borrow().clone())
+}
+struct EditFont(HFONT);
+impl Drop for EditFont {
     fn drop(&mut self) {
         unsafe {
-            let font=self.font.get();
-            if !font.is_invalid() {let _=DeleteObject(font);}
-            for slot in &self.brushes {
-                let brush=slot.get();
-                if !brush.is_invalid() {let _=DeleteObject(brush);}
+            let _ = DeleteObject(self.0);
+        }
+    }
+}
+struct Page {
+    moved: Cell<bool>,
+    hwnd: HWND,
+    main: HWND,
+    ui: RefCell<Ui>,
+    graphics: RefCell<Graphics>,
+    scale: Cell<f32>,
+    font: RefCell<Option<EditFont>>,
+    edits: Vec<(Option<Key>, HWND)>,
+    timer: Cell<u32>,
+    queued: Cell<bool>,
+    programmatic: Cell<bool>,
+    painting: Cell<bool>,
+}
+unsafe fn desktop(main: HWND) -> Result<(RECT, RECT, f32)> {
+    let mut bounds = RECT::default();
+    GetWindowRect(main, &mut bounds)?;
+    let m = crate::MORPH.get();
+    let s = GetDpiForWindow(main) as f32 / 96.;
+    let local = crate::CONFIG.with(|c| card_rect(&c.borrow(), m, s));
+    let screen = RECT {
+        left: bounds.left.saturating_add(local.left),
+        right: bounds.left.saturating_add(local.right),
+        top: bounds.top.saturating_add(local.top),
+        bottom: bounds.top.saturating_add(local.bottom),
+    };
+    Ok((screen, local, m))
+}
+impl Page {
+    fn edit(&self, key: Key, pop: bool) -> Option<HWND> {
+        let want = if pop { None } else { Some(key) };
+        self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
+    }
+    unsafe fn request(&self) {
+        if !self.queued.replace(true) {
+            if let Err(e) = PostMessageW(self.hwnd, DRAW, WPARAM(0), LPARAM(0)) {
+                self.queued.set(false);
+                crate::log(format_args!("WARN settings redraw: {e}"));
             }
         }
+    }
+    unsafe fn clock(&self, delay: u32) -> Result<()> {
+        if delay != self.timer.get() {
+            if delay != 0 {
+                if SetTimer(self.hwnd, TIMER, delay, None) == 0 {
+                    return Err(Error::from_win32());
+                }
+            } else {
+                KillTimer(self.hwnd, TIMER)?;
+            }
+            self.timer.set(delay);
+        }
+        Ok(())
+    }
+    unsafe fn anchor(&self) -> Result<()> {
+        let (screen, src, m) = desktop(self.main)?;
+        let mut bounds = RECT::default();
+        GetWindowRect(self.hwnd, &mut bounds)?;
+        let s = self.scale.get();
+        let w = ((screen.right as f64 - screen.left as f64) as f32 / s).clamp(1., 784.);
+        let h = ((screen.bottom as f64 - screen.top as f64) as f32 / s).clamp(1., 560.);
+        let x = (screen.left as f64 - bounds.left as f64) as f32 / s;
+        let y = (screen.top as f64 - bounds.top as f64) as f32 / s;
+        let origin = area(x.clamp(0., 784. - w), y.clamp(0., 560. - h), w, h);
+        {
+            let mut u = self.ui.borrow_mut();
+            u.m0 = m;
+            u.origin = origin;
+            u.far = x + w <= 0.
+                || x >= 784.
+                || y + h <= 0.
+                || y >= 560.
+                || self.moved.get() && (x < 0. || y < 0. || x + w > 784. || y + h > 560.);
+        }
+        self.graphics.borrow_mut().capture(src);
+        Ok(())
+    }
+    unsafe fn new_font(&self) -> Result<()> {
+        let font = CreateFontW(
+            -(13. * self.scale.get()).round() as i32,
+            0,
+            0,
+            0,
+            FW_NORMAL.0 as i32,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET.0 as u32,
+            0,
+            0,
+            CLEARTYPE_QUALITY.0 as u32,
+            0,
+            w!("Microsoft YaHei UI"),
+        );
+        if font.is_invalid() {
+            return Err(Error::from_win32());
+        }
+        for (_, h) in &self.edits {
+            SendMessageW(*h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        }
+        *self.font.borrow_mut() = Some(EditFont(font));
+        Ok(())
+    }
+    // ULW presents the DIB, not a redirected child-window surface. Let the real EDIT
+    // paint its own glyphs and selection into the same DIB before presentation.
+    unsafe fn composite_edit(&self, dib: &Dib) {
+        let Some((key, popup)) = self.ui.borrow().editing else {
+            return;
+        };
+        let Some(edit) = self.edit(key, popup) else {
+            return;
+        };
+        let mut pos = POINT::default();
+        if !ClientToScreen(edit, &mut pos).as_bool()
+            || !ScreenToClient(self.hwnd, &mut pos).as_bool()
+        {
+            return;
+        }
+        let mut rect = RECT::default();
+        if GetClientRect(edit, &mut rect).is_err() {
+            return;
+        }
+        let saved = SaveDC(dib.dc);
+        if saved == 0 {
+            return;
+        }
+        let _ = SetViewportOrgEx(dib.dc, pos.x, pos.y, None);
+        IntersectClipRect(dib.dc, 0, 0, rect.right, rect.bottom);
+        SendMessageW(
+            edit,
+            WM_PRINTCLIENT,
+            WPARAM(dib.dc.0 as usize),
+            LPARAM(PRF_CLIENT as isize),
+        );
+        let _ = RestoreDC(dib.dc, saved);
+        let _ = GdiFlush();
+        // GDI text can zero the alpha byte. The focused field lies on opaque chrome.
+        for y in pos.y.max(0)..(pos.y + rect.bottom).min(dib.size.cy) {
+            for x in pos.x.max(0)..(pos.x + rect.right).min(dib.size.cx) {
+                *dib.pixels
+                    .add(y as usize * dib.size.cx as usize + x as usize) |= 0xff000000;
+            }
+        }
+    }
+    unsafe fn frame(&self, first: bool) -> Result<()> {
+        if self.painting.replace(true) {
+            return Ok(());
+        }
+        self.queued.set(false);
+        let result = (|| -> Result<(u32, bool)> {
+            let mut gfx = self.graphics.borrow_mut();
+            let (alpha, delay, done) = {
+                let mut u = self.ui.borrow_mut();
+                let alpha = gfx.draw(&mut u, first)?;
+                if u.u.value == 1. && !u.closing {
+                    gfx.desktop = None;
+                }
+                let pending = u
+                    .hint
+                    .into_iter()
+                    .chain(u.pulses.values().copied())
+                    .filter(|end| *end > u.now)
+                    .min();
+                let delay = if u.moving {
+                    10
+                } else {
+                    pending.map_or(0, |end| (end - u.now).as_millis() as u32 + 1)
+                };
+                (alpha, delay, u.closing && u.u.value == 0.)
+            };
+            self.composite_edit(&gfx.dib);
+            gfx.dib.present_alpha(self.hwnd, alpha)?;
+            Ok((delay, done))
+        })();
+        self.painting.set(false);
+        let (delay, done) = result?;
+        self.clock(delay)?;
+        if done {
+            self.restore();
+            DestroyWindow(self.hwnd)?;
+        }
+        Ok(())
+    }
+    unsafe fn restore(&self) {
+        if HIDDEN.replace(false) && IsWindow(self.main).as_bool() {
+            let _ = ShowWindow(self.main, SW_SHOWNA);
+            crate::warn("resume main card", crate::redraw(self.main));
+        }
+    }
+    unsafe fn close(&self) {
+        if self.ui.borrow().closing {
+            return;
+        }
+        self.blur();
+        {
+            let mut u = self.ui.borrow_mut();
+            u.draft = u.base.clone();
+            u.raw.clear();
+            u.popup_open = false;
+            u.popup = None;
+            u.closing = true;
+            u.pressed = None;
+        }
+        // Refresh the hidden surface once so a saved dock/DPI/size change becomes the return target.
+        HIDDEN.set(false);
+        crate::warn("refresh return card", crate::redraw(self.main));
+        HIDDEN.set(true);
+        crate::warn("settings return anchor", self.anchor());
+        crate::warn("pause hidden card", crate::redraw(self.main));
+        self.request();
+    }
+    unsafe fn show_edit(&self, k: Key, pop: bool) -> Result<()> {
+        let Some(h) = self.edit(k, pop) else {
+            return Ok(());
+        };
+        let (value, r) = {
+            let mut u = self.ui.borrow_mut();
+            if u.u.value < 1. || u.closing {
+                return Ok(());
+            }
+            u.editing = Some((k, pop));
+            (
+                u.value(k),
+                if pop {
+                    let p = pop_box(k);
+                    area(p.x + 16., p.y + 172., 168., 28.)
+                } else {
+                    k.row().edit()
+                },
+            )
+        };
+        self.programmatic.set(true);
+        let result = SetWindowTextW(h, &HSTRING::from(value));
+        self.programmatic.set(false);
+        result?;
+        let s = self.scale.get();
+        let r = area(r.x + 10., r.y + 5., r.w - 20., 20.).physical(s);
+        SetWindowPos(
+            h,
+            HWND_TOP,
+            r.left as i32,
+            r.top as i32,
+            (r.right - r.left) as i32,
+            (r.bottom - r.top) as i32,
+            SWP_NOACTIVATE,
+        )?;
+        let _ = ShowWindow(h, SW_SHOW);
+        let _ = SetFocus(h);
+        SendMessageW(h, EM_SETSEL, WPARAM(0), LPARAM(-1));
+        self.request();
+        Ok(())
+    }
+    unsafe fn input(&self, h: HWND, finish: bool) {
+        if self.programmatic.get() {
+            return;
+        }
+        let editing = self.ui.borrow().editing;
+        let Some((k, pop)) = editing else { return };
+        if Some(h) != self.edit(k, pop) {
+            return;
+        }
+        let mut buf = vec![0; GetWindowTextLengthW(h).max(0) as usize + 1];
+        let len = GetWindowTextW(h, &mut buf);
+        let text = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+        {
+            let mut u = self.ui.borrow_mut();
+            let validate = u.error.is_some();
+            u.set(k, text);
+            if matches!(k.row().kind, Color) {
+                if let Some(c) = color(&u.value(k)) {
+                    u.hsv = hsv(c, u.hsv[0]);
+                } else if finish {
+                    u.raw.remove(&k);
+                }
+            }
+            if validate {
+                u.error = u.invalid(self.scale.get());
+            }
+            if finish {
+                u.editing = None;
+            }
+        }
+        if finish {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        self.request();
+    }
+    unsafe fn blur(&self) {
+        let editing = self.ui.borrow().editing;
+        if let Some(h) = editing.and_then(|(k, p)| self.edit(k, p)) {
+            self.input(h, true);
+            if GetFocus() == h {
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+    }
+    unsafe fn apply(&self, close: bool) {
+        self.blur();
+        let err = self.ui.borrow().invalid(self.scale.get());
+        if let Some((k, msg)) = err {
+            {
+                let mut u = self.ui.borrow_mut();
+                u.change_page(k.row().page);
+                u.focus = Some(Hit::Field(k));
+                u.error = Some((k, msg));
+            }
+            if matches!(k.row().kind, Number | Text | Color) {
+                crate::warn("focus invalid field", self.show_edit(k, false));
+            }
+            self.request();
+            return;
+        }
+        let draft = self.ui.borrow().draft.clone();
+        if let Err(e) = draft.save() {
+            crate::log(format_args!("WARN saving settings: {e}"));
+            self.ui.borrow_mut().error = Some((Width, format!("无法写入 config.ini：{e}")));
+            self.request();
+            return;
+        }
+        // No RefCell borrow crosses the synchronous reload and its external-sync callback.
+        self.ui.borrow_mut().base = draft;
+        if SendMessageW(self.main, crate::WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0)).0 == 0 {
+            self.ui.borrow_mut().notice = "配置已保存，主卡重载失败。".into();
+            self.request();
+            return;
+        }
+        crate::log(format_args!("Settings applied"));
+        if close {
+            self.close()
+        } else {
+            self.request()
+        }
+    }
+    unsafe fn activate(&self, id: Hit) {
+        match id {
+            Hit::Close | Hit::Button(3) => self.close(),
+            Hit::Button(1) | Hit::Button(2) => self.apply(id == Hit::Button(2)),
+            Hit::Button(0) => {
+                let mut u = self.ui.borrow_mut();
+                u.draft = Config::default();
+                u.raw.clear();
+                u.error = None;
+                u.notice.clear();
+            }
+            Hit::Nav(i) => self.ui.borrow_mut().change_page(i),
+            Hit::Stage(i) => self.ui.borrow_mut().manual = Some(i == 0),
+            Hit::Segment(k, i) => self.ui.borrow_mut().set(k, i.to_string()),
+            Hit::Swatch(k) => self.ui.borrow_mut().open_color(k),
+            Hit::Hex => {
+                let key = self.ui.borrow().popup;
+                if let Some(k) = key {
+                    crate::warn("edit popup color", self.show_edit(k, true));
+                }
+            }
+            Hit::Field(k) => match k.row().kind {
+                Color | Text | Number => crate::warn("edit field", self.show_edit(k, false)),
+                Switch => {
+                    let mut u = self.ui.borrow_mut();
+                    let on = k.value(&u.draft) != "true";
+                    u.set(k, on.to_string());
+                }
+                _ => (),
+            },
+            Hit::Preset(i) => {
+                let mut u = self.ui.borrow_mut();
+                if let Some(k) = u.popup {
+                    u.hsv = hsv(PRESETS[i], u.hsv[0]);
+                    u.set(k, format!("#{:06X}", PRESETS[i]));
+                }
+            }
+            _ => (),
+        }
+        self.request();
+    }
+    unsafe fn pointer(&self, msg: u32, l: LPARAM) {
+        let s = self.scale.get();
+        let x = l.0 as i16 as f32 / s;
+        let y = (l.0 >> 16) as i16 as f32 / s;
+        if self.ui.borrow().u.value < 1. || self.ui.borrow().closing {
+            return;
+        }
+        let hit = self.ui.borrow().hit(x, y);
+        match msg {
+            WM_LBUTTONDOWN => {
+                self.blur();
+                let _ = SetFocus(self.hwnd);
+                {
+                    let mut u = self.ui.borrow_mut();
+                    if u.popup_open
+                        && !matches!(
+                            hit,
+                            Some(Hit::Popup | Hit::Hex | Hit::Sv | Hit::Hue | Hit::Preset(_))
+                        )
+                    {
+                        u.popup_open = false;
+                        if !matches!(hit, Some(Hit::Swatch(_))) {
+                            drop(u);
+                            self.request();
+                            return;
+                        }
+                    }
+                    u.focus = hit;
+                    u.pressed = hit;
+                    if let Some(id) = hit {
+                        u.drag(id, x, y);
+                    }
+                }
+                if hit.is_some() {
+                    SetCapture(self.hwnd);
+                }
+            }
+            WM_MOUSEMOVE => {
+                let mut track = TRACKMOUSEEVENT {
+                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+                    dwFlags: TME_LEAVE,
+                    hwndTrack: self.hwnd,
+                    ..Default::default()
+                };
+                let _ = TrackMouseEvent(&mut track);
+                let mut u = self.ui.borrow_mut();
+                if u.hover == hit && u.pressed.is_none() {
+                    return;
+                }
+                u.hover = hit;
+                if let Some(id) = u.pressed {
+                    u.drag(id, x, y);
+                }
+            }
+            WM_LBUTTONUP => {
+                let pressed = self.ui.borrow_mut().pressed.take();
+                if GetCapture() == self.hwnd {
+                    let _ = ReleaseCapture();
+                }
+                if let Some(id) = pressed.filter(|p| Some(*p) == hit) {
+                    self.activate(id);
+                }
+            }
+            _ => (),
+        }
+        self.request();
+    }
+    unsafe fn key(&self, v: usize) -> bool {
+        let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
+        let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
+        let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+        let focus = self.ui.borrow().focus;
+        if v == 27 {
+            if self.ui.borrow().popup_open {
+                self.blur();
+                self.ui.borrow_mut().popup_open = false;
+                self.request();
+            } else {
+                self.close();
+            }
+            return true;
+        }
+        if self.ui.borrow().u.value < 1. || self.ui.borrow().closing {
+            return true;
+        }
+        if alt && (49..=52).contains(&v) {
+            self.blur();
+            self.ui.borrow_mut().change_page(v - 49);
+            self.request();
+            return true;
+        }
+        if ctrl && v == 13 {
+            self.apply(true);
+            return true;
+        }
+        let editing = self.ui.borrow().editing.is_some();
+        if v == 9 || (v == 13 && editing) {
+            self.blur();
+            let targets: Vec<_> = self
+                .ui
+                .borrow()
+                .targets()
+                .into_iter()
+                .map(|(h, _)| h)
+                .filter(|h| {
+                    if self.ui.borrow().popup_open {
+                        matches!(h, Hit::Hex | Hit::Preset(_))
+                    } else {
+                        !matches!(h, Hit::Popup)
+                    }
+                })
+                .collect();
+            if targets.is_empty() {
+                return true;
+            }
+            let next = targets
+                .iter()
+                .position(|h| Some(*h) == focus)
+                .map(|i| (i + if shift { targets.len() - 1 } else { 1 }) % targets.len())
+                .unwrap_or(0);
+            let id = targets[next];
+            self.ui.borrow_mut().focus = Some(id);
+            if matches!(id, Hit::Hex)
+                || matches!(id,Hit::Field(k) if matches!(k.row().kind,Text|Number|Color))
+            {
+                self.activate(id);
+            } else {
+                let _ = SetFocus(self.hwnd);
+            }
+            self.request();
+            return true;
+        }
+        if editing {
+            return false;
+        }
+        match (v, focus) {
+            (38 | 40, Some(Hit::Nav(i))) => {
+                let next = (i + if v == 38 { 3 } else { 1 }) % 4;
+                self.ui.borrow_mut().focus = Some(Hit::Nav(next));
+                self.activate(Hit::Nav(next));
+            }
+            (37 | 39, Some(Hit::Segment(k, i))) => {
+                let n = if v == 37 {
+                    i.saturating_sub(1)
+                } else {
+                    (i + 1).min(3)
+                };
+                let id = Hit::Segment(k, n);
+                self.ui.borrow_mut().focus = Some(id);
+                self.activate(id);
+            }
+            (35 | 36 | 37 | 39, Some(Hit::Field(k))) => {
+                if let Slider(lo, hi, step) = k.row().kind {
+                    let mut u = self.ui.borrow_mut();
+                    let n = k.value(&u.draft).parse::<f32>().unwrap_or(lo);
+                    let by = step * if shift { 10. } else { 1. };
+                    let v = match v {
+                        35 => hi,
+                        36 => lo,
+                        37 => (n - by).max(lo),
+                        _ => (n + by).min(hi),
+                    };
+                    let v = (v * 10.).round() / 10.;
+                    u.set(k, v.to_string());
+                } else {
+                    return false;
+                }
+            }
+            (32, Some(id)) => self.activate(id),
+            (13, Some(id @ Hit::Field(k))) if matches!(k.row().kind, Switch) => self.activate(id),
+            (13, Some(id @ Hit::Button(_))) => self.activate(id),
+            (13, _) => self.apply(true),
+            _ => return false,
+        }
+        self.request();
+        true
     }
 }
 
 pub(super) unsafe fn sync_external() {
-    let Some(page)=page() else {return};
-    let next=crate::CONFIG.with(|c| External::from(&*c.borrow()));
-    let old=page.external.replace(next);
-    if next.mode!=old.mode {page.msg(DOCK,CB_SETCURSEL,next.mode as usize,0);}
-    if next.x!=old.x {page.set(X,next.x);}
-    if next.y!=old.y {page.set(Y,next.y);}
-    if next.through!=old.through {page.check(THROUGH,next.through);}
+    let Some(p) = page() else { return };
+    let c = crate::CONFIG.with(|slot| slot.borrow().clone());
+    let mut replace_edit = None;
+    {
+        let mut u = p.ui.borrow_mut();
+        for k in [Dock, X, Y, Through] {
+            let value = k.value(&c);
+            if u.value(k) == value && k.value(&u.base) == value {
+                continue;
+            }
+            u.raw.remove(&k);
+            let _ = k.assign(&mut u.base, &value);
+            let _ = k.assign(&mut u.draft, &value);
+            let now = Instant::now();
+            u.pulses.insert(k, now + Duration::from_millis(200));
+            if k != Through && u.page != 2 {
+                u.hint = Some(now + Duration::from_millis(1200));
+            }
+            if u.editing == Some((k, false)) {
+                replace_edit = Some((k, value));
+            }
+        }
+    }
+    if let Some((k, value)) = replace_edit {
+        if let Some(h) = p.edit(k, false) {
+            p.programmatic.set(true);
+            crate::warn(
+                "sync settings edit",
+                SetWindowTextW(h, &HSTRING::from(value)),
+            );
+            p.programmatic.set(false);
+        }
+    }
+    p.request();
 }
-
-pub(super) unsafe fn open(main:HWND)->Result<()> {
-    if let Some(page)=page() {
-        let _=ShowWindow(page.form.hwnd,SW_RESTORE);
-        let _=SetForegroundWindow(page.form.hwnd);
+pub(super) unsafe fn open(main: HWND) -> Result<()> {
+    if let Some(p) = page() {
+        {
+            let mut u = p.ui.borrow_mut();
+            if u.closing {
+                u.closing = false;
+                u.far = false;
+            }
+        }
+        let _ = ShowWindow(p.hwnd, SW_RESTORE);
+        let _ = SetForegroundWindow(p.hwnd);
+        p.request();
         return Ok(());
     }
-    let instance=HINSTANCE::from(GetModuleHandleW(None)?);
-    if INSTANCE.get().is_none() {
-        InitCommonControlsEx(&INITCOMMONCONTROLSEX {dwSize:size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC:ICC_BAR_CLASSES}).ok()?;
-        let class=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:CLASS,
-            hCursor:LoadCursorW(None,IDC_ARROW)?,hbrBackground:GetSysColorBrush(COLOR_BTNFACE),..Default::default()};
-        if RegisterClassW(&class)==0 {return Err(Error::from_win32());}
-        INSTANCE.set(Some(instance));
+    let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+    if CLASS_INSTANCE.get().is_none() {
+        let class = WNDCLASSW {
+            lpfnWndProc: Some(proc),
+            hInstance: instance,
+            lpszClassName: CLASS,
+            hCursor: LoadCursorW(None, IDC_ARROW)?,
+            ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 {
+            return Err(Error::from_win32());
+        }
+        CLASS_INSTANCE.set(Some(instance));
     }
-    let hwnd=CreateWindowExW(WINDOW_EX_STYLE::default(),CLASS,w!("Floatune 设置"),style(),
-        CW_USEDEFAULT,CW_USEDEFAULT,760,540,None,None,instance,None)?;
-    let result=(||->Result<()> {
-        let mut form=Form {hwnd,instance,children:Vec::new()};
-        form.build()?;
-        let config=crate::CONFIG.with(|s|s.borrow().clone());
-        let p=Rc::new(Page {form,main,font:Cell::default(),brushes:Default::default(),
-            custom:Cell::new([COLORREF(0xffffff);16]),external:Cell::new(External::from(&config))});
-        PAGE.with(|s|*s.borrow_mut()=Some(p.clone()));
-        p.layout(GetDpiForWindow(hwnd),None)?;
-        p.values(&config);
-        let _=ShowWindow(hwnd,SW_SHOW);
-        let _=SetForegroundWindow(hwnd);
-        let _=SetFocus(p.h(DOCK));
+    let (screen, _, _) = desktop(main)?;
+    let work = crate::monitor_bounds(main)?.rcWork;
+    let s = GetDpiForWindow(main) as f32 / 96.;
+    if s <= 0. {
+        return Err(Error::from_win32());
+    }
+    let px = |v: f32| (v * s).round() as i32;
+    let x = (((i64::from(screen.left) + i64::from(screen.right)) / 2) as i32)
+        .saturating_sub(px(480.))
+        .clamp(
+            work.left,
+            work.right.saturating_sub(px(784.)).max(work.left),
+        );
+    let y = (((i64::from(screen.top) + i64::from(screen.bottom)) / 2) as i32)
+        .saturating_sub(px(124.))
+        .clamp(work.top, work.bottom.saturating_sub(px(560.)).max(work.top));
+    let hwnd = CreateWindowExW(
+        WS_EX_LAYERED | WS_EX_APPWINDOW,
+        CLASS,
+        w!("Floatune 设置"),
+        WS_POPUP,
+        x,
+        y,
+        px(784.),
+        px(560.),
+        None,
+        None,
+        instance,
+        None,
+    )?;
+    let result = (|| -> Result<()> {
+        let mut edits = Vec::new();
+        let fields = ROWS
+            .iter()
+            .filter(|r| matches!(r.kind, Color | Number | Text))
+            .map(|r| Some(r.key))
+            .chain(std::iter::once(None));
+        for (i, key) in fields.enumerate() {
+            let num = if matches!(key, Some(Width | Height)) {
+                ES_NUMBER
+            } else {
+                0
+            };
+            let edit = CreateWindowExW(
+                WINDOW_EX_STYLE::default(),
+                w!("EDIT"),
+                None,
+                WS_CHILD | WINDOW_STYLE((ES_AUTOHSCROLL | num) as u32),
+                0,
+                0,
+                0,
+                0,
+                hwnd,
+                HMENU((100 + i) as *mut _),
+                instance,
+                None,
+            )?;
+            edits.push((key, edit));
+        }
+        let s = GetDpiForWindow(hwnd) as f32 / 96.;
+        let p = Rc::new(Page {
+            moved: Cell::new(false),
+            hwnd,
+            main,
+            edits,
+            scale: Cell::new(s),
+            font: RefCell::default(),
+            ui: RefCell::new(Ui::new(crate::CONFIG.with(|s| s.borrow().clone()))),
+            graphics: RefCell::new(Graphics::new(s)?),
+            timer: Cell::new(0),
+            queued: Cell::new(false),
+            programmatic: Cell::new(false),
+            painting: Cell::new(false),
+        });
+        PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
+        p.new_font()?;
+        p.anchor()?;
+        p.frame(true)?;
+        let _ = ShowWindow(hwnd, SW_SHOW);
+        HIDDEN.set(true);
+        let _ = ShowWindow(main, SW_HIDE);
+        crate::warn("pause hidden card", crate::redraw(main));
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetFocus(hwnd);
+        p.request();
         crate::log(format_args!("Settings opened"));
         Ok(())
     })();
-    if result.is_err() {crate::warn("destroy incomplete settings",DestroyWindow(hwnd));}
+    if result.is_err() {
+        crate::warn("release incomplete settings", DestroyWindow(hwnd));
+    }
     result
 }
-
-pub(super) unsafe fn is_dialog_message(msg:&MSG)->bool {
-    page().is_some_and(|p| (msg.hwnd==p.form.hwnd || IsChild(p.form.hwnd,msg.hwnd).as_bool())
-        && IsDialogMessageW(p.form.hwnd,msg).as_bool())
+pub(super) unsafe fn is_dialog_message(msg: &MSG) -> bool {
+    let Some(p) = page() else { return false };
+    let child = IsChild(p.hwnd, msg.hwnd).as_bool();
+    if !child && msg.hwnd != p.hwnd {
+        return false;
+    }
+    if child
+        && matches!(
+            msg.message,
+            WM_KEYDOWN | WM_CHAR | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK
+        )
+        || child && msg.message == WM_MOUSEMOVE && msg.wParam.0 & 1 != 0
+    {
+        p.request();
+    }
+    matches!(msg.message, WM_KEYDOWN | WM_SYSKEYDOWN) && p.key(msg.wParam.0)
 }
-
 pub(super) unsafe fn shutdown() {
-    if let Some(p)=page() {crate::warn("close settings",DestroyWindow(p.form.hwnd));}
-    if let Some(instance)=INSTANCE.take() {crate::warn("unregister settings",UnregisterClassW(CLASS,instance));}
+    HIDDEN.set(false);
+    if let Some(p) = page() {
+        crate::warn("close settings", DestroyWindow(p.hwnd));
+    }
+    if let Some(instance) = CLASS_INSTANCE.take() {
+        crate::warn("unregister settings", UnregisterClassW(CLASS, instance));
+    }
 }
-
-unsafe extern "system" fn proc(hwnd:HWND,message:u32,w:WPARAM,l:LPARAM)->LRESULT {
-    let Some(p)=page().filter(|p|p.form.hwnd==hwnd) else {return DefWindowProcW(hwnd,message,w,l)};
-    match message {
-        WM_COMMAND=>{
-            let id=w.0 & 0xffff;
-            let event=(w.0>>16) as u32;
-            if (COLOR_EDIT..COLOR_EDIT+4).contains(&id) && event==EN_CHANGE {
-                p.preview(id-COLOR_EDIT);
-            } else if event==0 {
-                match id {
-                    DEFAULTS=>p.values(&Config::default()),
-                    APPLY=>{p.apply();}
-                    SAVE=>{if p.apply(){crate::warn("close settings",DestroyWindow(hwnd));}}
-                    CANCEL=>crate::warn("cancel settings",DestroyWindow(hwnd)),
-                    _ if (PICK..PICK+4).contains(&id)=>p.choose(id-PICK),
-                    _ if (SWATCH..SWATCH+4).contains(&id)=>p.choose(id-SWATCH),
-                    _=>()
+unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    let Some(p) = page().filter(|p| p.hwnd == hwnd) else {
+        return DefWindowProcW(hwnd, msg, w, l);
+    };
+    match msg {
+        WM_CTLCOLOREDIT => {
+            let dc = HDC(w.0 as *mut _);
+            SetBkMode(dc, TRANSPARENT);
+            SetTextColor(dc, COLORREF(WHITE));
+            return LRESULT(GetStockObject(NULL_BRUSH).0 as isize);
+        }
+        WM_TIMER if w.0 == TIMER => p.request(),
+        DRAW => {
+            if let Err(e) = p.frame(false) {
+                crate::log(format_args!("WARN settings frame: {e}"));
+                // A lost software target can be rebuilt without invalidating edits.
+                let recovery = (|| -> Result<()> {
+                    *p.graphics.borrow_mut() = Graphics::new(p.scale.get())?;
+                    p.anchor()?;
+                    p.frame(false)
+                })();
+                if let Err(e) = recovery {
+                    crate::log(format_args!("WARN settings recovery: {e}"));
+                    p.restore();
+                    crate::warn("close failed canvas", DestroyWindow(hwnd));
                 }
             }
         }
-        WM_HSCROLL=>{
-            if let Some(c)=p.form.children.iter().find(|c|c.hwnd.0 as isize==l.0) {p.label(c.id);}
+        WM_PAINT => {
+            let mut ps = PAINTSTRUCT::default();
+            let _ = BeginPaint(hwnd, &mut ps);
+            let _ = EndPaint(hwnd, &ps);
+            p.request();
         }
-        WM_CTLCOLORSTATIC=>{
-            for i in 0..4 {
-                if p.h(SWATCH+i).0 as isize==l.0 && !p.brushes[i].get().is_invalid() {
-                    return LRESULT(p.brushes[i].get().0 as isize);
+        WM_ERASEBKGND => return LRESULT(1),
+        WM_NCHITTEST => {
+            let mut pos = POINT {
+                x: l.0 as i16 as i32,
+                y: (l.0 >> 16) as i16 as i32,
+            };
+            if ScreenToClient(hwnd, &mut pos).as_bool() {
+                let s = p.scale.get();
+                let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
+                if p.ui
+                    .try_borrow()
+                    .is_ok_and(|u| u.u.value == 1. && !u.closing)
+                    && y < 40.
+                    && !area(724., 2., 36., 36.).at(x, y)
+                {
+                    return LRESULT(HTCAPTION as isize);
                 }
             }
-            return DefWindowProcW(hwnd,message,w,l);
+            return LRESULT(HTCLIENT as isize);
         }
-        WM_DPICHANGED=>{
-            if let Some(rect)=(l.0 as *const RECT).as_ref() {
-                crate::warn("settings DPI layout",p.layout((w.0 & 0xffff) as u32,Some((rect.left,rect.top))));
+        WM_NCLBUTTONDBLCLK => return LRESULT(0),
+        WM_EXITSIZEMOVE => p.moved.set(true),
+        WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => p.pointer(msg, l),
+        crate::WM_MOUSELEAVE_MSG => {
+            p.ui.borrow_mut().hover = None;
+            p.request();
+        }
+        WM_CAPTURECHANGED => {
+            p.ui.borrow_mut().pressed = None;
+            p.request();
+        }
+        WM_COMMAND => {
+            let code = (w.0 >> 16) as u32;
+            if code == EN_CHANGE || code == EN_KILLFOCUS {
+                p.input(HWND(l.0 as *mut _), code == EN_KILLFOCUS);
             }
         }
-        // IsDialogMessage sends DM_GETDEFID to locate the default pushbutton.
-        WM_USER=>return LRESULT((0x534b << 16) | SAVE as isize),
-        WM_NEXTDLGCTL=>{
-            let next = if l.0 != 0 { Some(HWND(w.0 as *mut _)) }
-                else { GetNextDlgTabItem(hwnd,GetFocus(),w.0 != 0).ok() };
-            if let Some(control) = next { let _ = SetFocus(control); }
+        WM_DPICHANGED => {
+            if let Some(rect) = (l.0 as *const RECT).as_ref() {
+                let s = (w.0 & 0xffff) as f32 / 96.;
+                p.blur();
+                let result = (|| -> Result<()> {
+                    let gfx = Graphics::new(s)?;
+                    *p.graphics.borrow_mut() = gfx;
+                    p.scale.set(s);
+                    SetWindowPos(
+                        hwnd,
+                        None,
+                        rect.left,
+                        rect.top,
+                        (784. * s).round() as i32,
+                        (560. * s).round() as i32,
+                        SWP_NOZORDER | SWP_NOACTIVATE,
+                    )?;
+                    p.new_font()?;
+                    p.anchor()?;
+                    p.request();
+                    Ok(())
+                })();
+                crate::warn("settings DPI", result);
+            }
         }
-        WM_NCDESTROY=>{
-            PAGE.with(|s|s.borrow_mut().take());
+        WM_CLOSE => p.close(),
+        WM_DESTROY => {
+            crate::warn("stop settings timer", p.clock(0));
+            p.restore();
+        }
+        WM_NCDESTROY => {
+            PAGE.with(|slot| slot.borrow_mut().take());
             crate::log(format_args!("Settings closed"));
-            return DefWindowProcW(hwnd,message,w,l);
+            return DefWindowProcW(hwnd, msg, w, l);
         }
-        _=>return DefWindowProcW(hwnd,message,w,l),
+        _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     LRESULT(0)
 }

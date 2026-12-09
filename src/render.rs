@@ -26,15 +26,16 @@ impl Drop for Apartment {
     }
 }
 
-struct Dib {
-    dc: HDC,
+pub(crate) struct Dib {
+    pub(crate) pixels: *mut u32,
+    pub(crate) dc: HDC,
     bitmap: HBITMAP,
     old: HGDIOBJ,
-    size: SIZE,
+    pub(crate) size: SIZE,
 }
 
 impl Dib {
-    unsafe fn new(size: SIZE) -> Result<Self> {
+    pub(crate) unsafe fn new(size: SIZE) -> Result<Self> {
         if size.cx <= 0 || size.cy <= 0 || size.cx.checked_mul(size.cy).and_then(|n| n.checked_mul(4)).is_none() {
             return Err(Error::new(E_INVALIDARG, "Invalid DIB dimensions"));
         }
@@ -58,15 +59,15 @@ impl Dib {
             let _ = DeleteDC(dc);
             return Err(Error::new(E_FAIL, "Cannot select DIB"));
         }
-        Ok(Self { dc, bitmap, old, size })
+        Ok(Self { dc, bitmap, old, size, pixels:pixels.cast() })
     }
 
-    unsafe fn present(&self, hwnd: HWND) -> Result<()> {
+    pub(crate) unsafe fn present_alpha(&self, hwnd: HWND, alpha:u8) -> Result<()> {
         let screen = GetDC(None);
         if screen.is_invalid() { return Err(Error::from_win32()); }
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8, BlendFlags: 0,
-            SourceConstantAlpha: 255, AlphaFormat: AC_SRC_ALPHA as u8,
+            SourceConstantAlpha: alpha, AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let result = UpdateLayeredWindow(hwnd, screen, None, Some(&self.size), self.dc,
             Some(&POINT::default()), COLORREF(0), Some(&blend), ULW_ALPHA);
@@ -154,16 +155,16 @@ pub(crate) fn hit_test(c: &Config, dpi: u32, m:f32, x: i32, y: i32) -> Option<Co
 }
 
 #[derive(Clone, Copy)]
-struct Spring {
-    from: f32, to: f32, value: f32, omega: f32, start: Instant,
+pub(crate) struct Spring {
+    from: f32, to: f32, pub(crate) value: f32, omega: f32, start: Instant,
 }
 
 impl Spring {
-    fn fixed(value: f32, now: Instant) -> Self {
+    pub(crate) fn fixed(value: f32, now: Instant) -> Self {
         Self { from: value, to: value, value, omega: 1.0, start: now }
     }
 
-    fn update(&mut self, target: f32, omega: f32, now: Instant) -> bool {
+    pub(crate) fn update(&mut self, target: f32, omega: f32, now: Instant) -> bool {
         let phase = self.omega * now.duration_since(self.start).as_secs_f32();
         self.value = if phase >= 8.0 { self.to } else {
             self.to + (self.from - self.to) * (-phase).exp() * (1.0 + phase)
@@ -349,7 +350,7 @@ impl Target {
     }
 
     unsafe fn draw(&mut self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
-        a: &Animation, m:f32, write: &IDWriteFactory) -> Result<()> {
+        a: &Animation, m:f32, write: &IDWriteFactory, origin:Option<(f32,f32)>) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let g=geometry(c,m);
         let radius=g.radius*s;
@@ -386,8 +387,9 @@ impl Target {
             let units:Vec<_>=title.encode_utf16().collect();
             self.island_title=Some((title.to_owned(),write.CreateTextLayout(&units,&fonts.title,96.0*s,title_h)?));
         }
-        self.rt.BeginDraw();
-        self.rt.Clear(Some(&rgba(0, 0.0)));
+        let (ox,oy)=origin.unwrap_or_default();
+        if origin.is_none() { self.rt.BeginDraw(); self.rt.Clear(Some(&rgba(0, 0.0))); }
+        self.rt.SetTransform(&transform(1.0,ox,oy));
         self.fill(&rounded(rect(l,t,rr,b), radius), c.bg_color, c.bg_alpha as f32 / 255.0);
         self.ink.SetColor(&rgba(0xffffff, 0.08));
         self.rt.DrawRoundedRectangle(&rounded(rect(l+0.5,t+0.5,rr-0.5,b-0.5), (radius-0.5).max(0.0)), &self.ink, 1.0, None);
@@ -422,10 +424,10 @@ impl Target {
         } else {
             self.fill(&tile, 0xffffff, 0.05);
             let z=(side/(72.0*s)).clamp(0.5,1.0);
-            self.rt.SetTransform(&transform(z,pad,top));
+            self.rt.SetTransform(&transform(z,ox+pad,oy+top));
             self.text("\u{E8D6}", &fonts.note, rect(0.0,0.0,side/z,side/z), c.artist_color, 0.55);
         }
-        self.rt.SetTransform(&transform(1.0,0.0,0.0));
+        self.rt.SetTransform(&transform(1.0,ox,oy));
         if ac>0.001 {
             let island=c.dock_mode==DockMode::Island;
             let dx=pad+side-32.0*s;
@@ -460,8 +462,8 @@ impl Target {
                 }
             }
         }
-        if ae<=0.001 {return self.rt.EndDraw(None,None);}
-        self.rt.SetTransform(&transform(g.k,g.ox*s,g.oy*s));
+        if ae<=0.001 {self.rt.SetTransform(&transform(1.0,0.0,0.0));return if origin.is_some(){Ok(())}else{self.rt.EndDraw(None,None)};}
+        self.rt.SetTransform(&transform(g.k,ox+g.ox*s,oy+g.oy*s));
         self.ink.SetOpacity(ae);
         let artist = media.map_or("等待媒体播放", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
         self.text(artist, &fonts.artist, rect(left,artist_top,right,artist_bottom), c.artist_color,1.0);
@@ -501,7 +503,7 @@ impl Target {
             let scale = 1.0-0.06*down;
             let cx = (area.left+area.right)*0.5;
             let cy = (area.top+area.bottom)*0.5;
-            self.rt.SetTransform(&Matrix3x2 { M11:g.k*scale,M12:0.0,M21:0.0,M22:g.k*scale,M31:g.ox*s+g.k*cx*(1.0-scale),M32:g.oy*s+g.k*cy*(1.0-scale) });
+            self.rt.SetTransform(&Matrix3x2 { M11:g.k*scale,M12:0.0,M21:0.0,M22:g.k*scale,M31:ox+g.ox*s+g.k*cx*(1.0-scale),M32:oy+g.oy*s+g.k*cy*(1.0-scale) });
             if media.is_some() { self.fill(&rounded(area,8.0*s),0xffffff,0.06*hv+0.04*down); }
             let (glyph,font,alpha) = match button {
                 ControlButton::Previous => ("\u{E892}", &fonts.icon,0.62*(1.0+0.6*hv)),
@@ -512,12 +514,12 @@ impl Target {
         }
         self.rt.SetTransform(&Matrix3x2 { M11:1.0,M12:0.0,M21:0.0,M22:1.0,M31:0.0,M32:0.0 });
         self.ink.SetOpacity(1.0);
-        self.rt.EndDraw(None, None)
+        if origin.is_some(){Ok(())}else{self.rt.EndDraw(None, None)}
     }
 }
 
 struct Fonts {
-    dpi: u32,
+    scale_bits: u32,
     family: String,
     sizes: (u32, u32),
     title: IDWriteTextFormat,
@@ -571,6 +573,132 @@ impl Renderer {
 
     pub fn morph(&self)->f32 {self.morph.value}
 
+    pub(crate) fn reset_morph(&mut self, expanded: bool) {
+        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+    }
+
+    pub(crate) fn canvas(&self) -> ID2D1DCRenderTarget {
+        self.target.rt.clone()
+    }
+    pub(crate) fn writer(&self) -> &IDWriteFactory {
+        &self.write
+    }
+    pub(crate) fn symbols(&self) -> PCWSTR {
+        self.icon_family
+    }
+
+    pub(crate) unsafe fn snapshot(&self, rt: &ID2D1DCRenderTarget) -> Result<ID2D1Bitmap> {
+        let dib = self.dib.as_ref().ok_or(E_FAIL)?;
+        rt.CreateBitmap(
+            D2D_SIZE_U {
+                width: dib.size.cx as u32,
+                height: dib.size.cy as u32,
+            },
+            Some(dib.pixels.cast()),
+            dib.size.cx as u32 * 4,
+            &D2D1_BITMAP_PROPERTIES {
+                pixelFormat: D2D1_PIXEL_FORMAT {
+                    format: DXGI_FORMAT_B8G8R8A8_UNORM,
+                    alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED,
+                },
+                dpiX: 96.0,
+                dpiY: 96.0,
+            },
+        )
+    }
+
+    unsafe fn ensure_fonts(&mut self, c: &Config, scale: f32) -> Result<()> {
+        let scale_bits = scale.to_bits();
+        let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
+        if self
+            .fonts
+            .as_ref()
+            .map(|f| (f.scale_bits, &f.family, f.sizes))
+            != Some((scale_bits, &c.font_family, sizes))
+        {
+            self.target.title = None;
+            self.target.island_title = None;
+            let name = HSTRING::from(c.font_family.as_str());
+            let family = PCWSTR(name.as_ptr());
+            self.fonts = Some(Fonts {
+                scale_bits,
+                family: c.font_family.clone(),
+                sizes,
+                title: font(
+                    &self.write,
+                    family,
+                    c.title_size * scale,
+                    DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                    false,
+                )?,
+                artist: font(
+                    &self.write,
+                    family,
+                    c.artist_size * scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    false,
+                )?,
+                main: font(
+                    &self.write,
+                    self.icon_family,
+                    20.0 * scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    true,
+                )?,
+                note: font(
+                    &self.write,
+                    self.icon_family,
+                    24.0 * scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    true,
+                )?,
+                icon: font(
+                    &self.write,
+                    self.icon_family,
+                    16.0 * scale,
+                    DWRITE_FONT_WEIGHT_NORMAL,
+                    true,
+                )?,
+            });
+        }
+        Ok(())
+    }
+
+    pub(crate) unsafe fn preview(
+        &mut self,
+        c: &Config,
+        s: f32,
+        m: f32,
+        x: f32,
+        y: f32,
+        sample: &MediaSnapshot,
+    ) -> Result<()> {
+        self.ensure_fonts(c, s)?;
+        let a = &mut self.animation;
+        a.playing = true;
+        a.dot.value = 1.0;
+        a.progress = 0.42;
+        a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
+        for (band, height) in a
+            .bands
+            .iter_mut()
+            .zip([6., 10., 14., 8., 18., 12., 5., 9., 15., 7., 11., 4.])
+        {
+            band.value = height;
+        }
+        self.target.draw(
+            c,
+            Some(sample),
+            self.fonts.as_ref().ok_or(E_FAIL)?,
+            physical_size(c, s),
+            s,
+            a,
+            m,
+            &self.write,
+            Some((x, y)),
+        )
+    }
+
     pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
         expanded:bool, hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<Pace> {
         let scale = dpi as f32 / 96.0;
@@ -578,20 +706,7 @@ impl Renderer {
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
             self.dib = Some(Dib::new(size)?);
         }
-        let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
-        if self.fonts.as_ref().map(|f| (f.dpi, &f.family, f.sizes)) != Some((dpi, &c.font_family, sizes)) {
-            self.target.title = None;
-            self.target.island_title=None;
-            let name = HSTRING::from(c.font_family.as_str());
-            let family = PCWSTR(name.as_ptr());
-            self.fonts = Some(Fonts { dpi, family: c.font_family.clone(), sizes,
-                title: font(&self.write, family, c.title_size*scale, DWRITE_FONT_WEIGHT_SEMI_BOLD, false)?,
-                artist: font(&self.write, family, c.artist_size*scale, DWRITE_FONT_WEIGHT_NORMAL, false)?,
-                main: font(&self.write, self.icon_family, 20.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
-                note: font(&self.write, self.icon_family, 24.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
-                icon: font(&self.write, self.icon_family, 16.0*scale, DWRITE_FONT_WEIGHT_NORMAL, true)?,
-            });
-        }
+        self.ensure_fonts(c,scale)?;
         let (Some(dib), Some(fonts)) = (&self.dib, &self.fonts) else { return Err(Error::from(E_FAIL)); };
         let bounds = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
         let moving=if c.dock_mode==DockMode::Floating {
@@ -602,12 +717,12 @@ impl Renderer {
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
                 .and_then(|_| self.target.update_cover(media))
-                .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, self.morph.value, &self.write));
+                .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, self.morph.value, &self.write,None));
             match result {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.target = Target::new(&self.factory)?;
                 }
-                other => { other?; dib.present(hwnd)?; return Ok(pace); }
+                other => { other?; dib.present_alpha(hwnd,255)?; return Ok(pace); }
             }
         }
         Err(Error::from(D2DERR_RECREATE_TARGET))
