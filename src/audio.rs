@@ -1,5 +1,5 @@
 use std::sync::{Arc, Condvar, Mutex, MutexGuard};
-use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result};
@@ -10,11 +10,16 @@ use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FO
 use windows::Win32::System::Com::*;
 
 const N: usize = 1024;
+const HOP: usize = N / 2;
 const BANDS: usize = 12;
+const EQ_DB: [f32; BANDS] = [2.5, 1.5, 1.0, 0.0, 0.8, 1.8, 3.2, 4.8, 6.6, 8.5, 10.2, 11.5];
+static CONSUMED: AtomicBool = AtomicBool::new(true);
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
 
 pub(crate) fn levels() -> [f32; 12] {
-    std::array::from_fn(|i| f32::from_bits(LEVELS[i].load(Ordering::Relaxed)))
+    let snapshot = std::array::from_fn(|i| f32::from_bits(LEVELS[i].load(Ordering::Relaxed)));
+    CONSUMED.store(true, Ordering::Release);
+    snapshot
 }
 
 fn publish(values: [f32; BANDS]) {
@@ -69,7 +74,7 @@ impl Handle {
 pub(crate) fn start() -> std::io::Result<Handle> {
     let control = Arc::new(Control::default());
     let shared = control.clone();
-    let worker = thread::Builder::new().name("WASAPI loopback".into()).spawn(move || unsafe {
+    let worker = thread::Builder::new().name("WASAPI loopback".into()).stack_size(256 * 1024).spawn(move || unsafe {
         if let Err(err) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
             crate::log(format_args!("WARN audio COM initialization: {err}"));
             return;
@@ -129,7 +134,7 @@ unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Resu
     let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
     let mix = TaskMem(client.GetMixFormat()?);
     let format = Format::parse(mix.0)?;
-    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000,
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 400_000,
         0, mix.0, None)?;
     let packets: IAudioCaptureClient = client.GetService()?;
     let mut fft = Spectrum::new(format.rate);
@@ -149,7 +154,7 @@ unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Resu
             packets.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
             let _packet = Packet { capture: &packets, frames };
             if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 {
-                fft.used = 0;
+                fft.silence();
             } else if frames != 0 && !data.is_null() {
                 let len = (frames as usize).checked_mul(format.stride)
                     .filter(|n| *n <= isize::MAX as usize).ok_or(E_INVALIDARG)?;
@@ -161,8 +166,7 @@ unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Resu
             }
         }
         if last_audio.elapsed() > Duration::from_millis(80) {
-            fft.used = 0;
-            publish(levels().map(|v| if v < 0.002 { 0.0 } else { v * 0.78 }));
+            fft.silence();
         }
         *warned = false;
         control.delay(generation, 16);
@@ -216,6 +220,8 @@ impl Format {
 }
 
 struct Spectrum {
+    ref_db: f32,
+    held: [f32; BANDS],
     samples: [f32; N],
     used: usize,
     window: [f32; N],
@@ -236,15 +242,36 @@ impl Spectrum {
             edges[i] = ((hz / bin).ceil() as usize).max(first).min(limit);
         }
         edges[BANDS] = limit;
-        Self { samples: [0.0; N], used: 0, window, edges }
+        Self { samples: [0.0; N], used: 0, window, edges, ref_db: -36.0, held: [0.0; BANDS] }
+    }
+
+    fn decay(&mut self) {
+        self.held = self.held.map(|v| if v < 0.002 { 0.0 } else { v * 0.78 });
+        publish(self.held);
+    }
+
+    fn silence(&mut self) {
+        if self.used != 0 { self.samples.fill(0.0); }
+        self.used = 0;
+        self.decay();
     }
 
     fn push(&mut self, sample: f32) {
         self.samples[self.used] = sample;
         self.used += 1;
         if self.used != N { return; }
-        self.used = 0;
+        self.analyze();
+        self.samples.copy_within(HOP..N, 0);
+        self.used = N - HOP;
+    }
+
+    fn analyze(&mut self) {
         let mean = self.samples.iter().sum::<f32>() / N as f32;
+        let rms2 = self.samples.iter().map(|s| (s - mean).powi(2)).sum::<f32>() / N as f32;
+        if rms2 < 1e-9 {
+            self.decay();
+            return;
+        }
         let mut re = [0.0; N];
         let mut im = [0.0; N];
         for i in 0..N {
@@ -270,13 +297,22 @@ impl Spectrum {
             }
             span *= 2;
         }
-        publish(std::array::from_fn(|i| {
-            let peak = (self.edges[i]..self.edges[i+1])
-                .map(|k| re[k]*re[k] + im[k]*im[k]).fold(0.0, f32::max);
-            // Correct Hann coherent gain and use the strongest bin in each band.
-            let amplitude = peak.sqrt() * 4.0 / N as f32;
-            let db = 20.0 * amplitude.max(1e-9).log10() + 0.55 * i as f32;
-            ((db + 56.0) / 42.0).clamp(0.0, 1.0)
-        }));
+        let db: [f32; BANDS] = std::array::from_fn(|i| {
+            let pwr = (self.edges[i]..self.edges[i+1])
+                .map(|k| re[k]*re[k] + im[k]*im[k]).sum::<f32>();
+            let amp = pwr.sqrt() * 4.0 / N as f32;
+            20.0 * amp.max(1e-9).log10() + EQ_DB[i]
+        });
+        let peak_db = db.into_iter().fold(f32::NEG_INFINITY, f32::max);
+        if peak_db > -72.0 {
+            let target = (peak_db + 0.5).clamp(-62.0, -2.0);
+            let rate = if target > self.ref_db { 0.25 } else { 0.010 };
+            self.ref_db += (target - self.ref_db) * rate;
+        }
+        let cur = db.map(|v| ((v - (self.ref_db - 19.0)) / 19.0).clamp(0.0, 1.0).powf(1.35));
+        self.held = if CONSUMED.swap(false, Ordering::AcqRel) { cur } else {
+            std::array::from_fn(|i| self.held[i].max(cur[i]))
+        };
+        publish(self.held);
     }
 }

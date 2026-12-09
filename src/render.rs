@@ -197,14 +197,17 @@ impl Animation {
             active |= self.hover[i].update(flag(hot), if hot {50.0} else {40.0}, now);
             active |= self.press[i].update(flag(down), if down {70.0} else {40.0}, now);
         }
-        let sample = now.duration_since(self.last_sample).as_millis() >= 33;
+        let dt = now.duration_since(self.last_sample).as_secs_f32();
+        let sample = dt >= 0.020;
+        let frames = (dt * 30.0).clamp(0.5, 3.0);
         if sample { self.last_sample = now; }
         let levels = (sample && playing && c.spectrum_enabled).then(crate::audio::levels);
         for (i, band) in self.bands.iter_mut().enumerate() {
             if playing && c.spectrum_enabled {
                 if let Some(levels) = &levels {
                     let delta = 2.0 + 20.0 * levels[i].clamp(0.0, 1.0) - band.value;
-                    *band = Spring::fixed(band.value + delta*if delta > 0.0 {0.30} else {0.10}, now);
+                    let rate = 1.0 - (1.0_f32 - if delta > 0.0 { 0.30 } else { 0.10 }).powf(frames);
+                    *band = Spring::fixed(band.value + delta * rate, now);
                 }
             } else if c.spectrum_enabled {
                 active |= band.update(2.0, 26.0, now);
@@ -214,7 +217,17 @@ impl Animation {
     }
 }
 
+struct TitleLayout {
+    text: String,
+    room: f32,
+    height: f32,
+    layout: IDWriteTextLayout,
+    width: f32,
+    dot_offset: f32,
+}
+
 struct Target {
+    title: Option<TitleLayout>,
     rt: ID2D1DCRenderTarget,
     ink: ID2D1SolidColorBrush,
     cover_hash: Option<u64>,
@@ -224,16 +237,18 @@ struct Target {
 impl Target {
     unsafe fn new(factory: &ID2D1Factory) -> Result<Self> {
         let rt = factory.CreateDCRenderTarget(&D2D1_RENDER_TARGET_PROPERTIES {
+            r#type: D2D1_RENDER_TARGET_TYPE_SOFTWARE,
             pixelFormat: D2D1_PIXEL_FORMAT { format: DXGI_FORMAT_B8G8R8A8_UNORM,
                 alphaMode: D2D1_ALPHA_MODE_PREMULTIPLIED },
             dpiX: 96.0, dpiY: 96.0, ..Default::default()
         })?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let ink = rt.CreateSolidColorBrush(&rgba(0, 0.0), None)?;
-        Ok(Self { rt, ink, cover: None, cover_hash: None })
+        Ok(Self { rt, ink, cover: None, cover_hash: None, title: None })
     }
 
-    unsafe fn decode(&self, wic: &IWICImagingFactory, bytes: &[u8]) -> Result<(ID2D1Bitmap, ID2D1BitmapBrush)> {
+    unsafe fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, ID2D1BitmapBrush)> {
+        let wic: IWICImagingFactory = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
         let decoder = wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
@@ -257,13 +272,13 @@ impl Target {
         Ok((bitmap, brush))
     }
 
-    unsafe fn update_cover(&mut self, wic: &IWICImagingFactory, media: Option<&MediaSnapshot>) -> Result<()> {
+    unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>) -> Result<()> {
         let cover = media.filter(|m| !m.cover_bytes.is_empty());
         let hash = cover.map(|m| m.cover_hash);
         if self.cover_hash == hash { return Ok(()); }
         self.cover = None;
         if let Some(m) = cover {
-            match self.decode(wic, &m.cover_bytes) {
+            match self.decode(&m.cover_bytes) {
                 Ok(decoded) => self.cover = Some(decoded),
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET => return Err(err),
                 Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
@@ -281,11 +296,23 @@ impl Target {
     unsafe fn text(&self, text: &str, font: &IDWriteTextFormat, area: D2D_RECT_F, rgb: u32, alpha: f32) {
         if area.right <= area.left || area.bottom <= area.top { return; }
         self.ink.SetColor(&rgba(rgb, alpha));
-        let utf16: Vec<_> = text.encode_utf16().collect();
-        self.rt.DrawText(&utf16, font, &area, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
+        let mut short = [0u16; 128];
+        let mut units = text.encode_utf16();
+        let mut len = 0;
+        for slot in &mut short {
+            let Some(unit) = units.next() else { break };
+            *slot = unit;
+            len += 1;
+        }
+        let long: Vec<u16>;
+        let utf16 = if let Some(next) = units.next() {
+            long = short.into_iter().chain(std::iter::once(next)).chain(units).collect();
+            long.as_slice()
+        } else { &short[..len] };
+        self.rt.DrawText(utf16, font, &area, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP, DWRITE_MEASURING_MODE_NATURAL);
     }
 
-    unsafe fn draw(&self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
+    unsafe fn draw(&mut self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
         a: &Animation, write: &IDWriteFactory) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let radius = (c.corner_radius * s).min(w.min(h) * 0.5);
@@ -297,20 +324,23 @@ impl Target {
         let title_top = artist_top-s-title_h;
         let room = right-left-if media.is_some() {14.0*s} else {0.0};
         let title = media.map_or("Floatune", |m| m.title.as_str());
-        let layout = if room > 0.0 {
+        if room <= 0.0 {
+            self.title = None;
+        } else if !self.title.as_ref().is_some_and(|t| t.text == title && t.room == room && t.height == title_h) {
             let text: Vec<_> = title.encode_utf16().collect();
             let layout = write.CreateTextLayout(&text, &fonts.title, room, title_h)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let mut lines = [DWRITE_LINE_METRICS::default()];
             let mut count = 0;
-            let dot_y = if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() && count == 1 {
-                title_top + metrics.top + lines[0].baseline - 0.37*c.title_size*s
+            let dot_offset = if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() && count == 1 {
+                metrics.top + lines[0].baseline - 0.37*c.title_size*s
             } else {
-                title_top + title_h*0.5
+                title_h*0.5
             };
-            Some((layout, metrics.widthIncludingTrailingWhitespace.min(room), dot_y))
-        } else { None };
+            self.title = Some(TitleLayout { text: title.to_owned(), room, height: title_h,
+                layout, width: metrics.widthIncludingTrailingWhitespace.min(room), dot_offset });
+        }
         self.rt.BeginDraw();
         self.rt.Clear(Some(&rgba(0, 0.0)));
         self.fill(&rounded(rect(0.0, 0.0, w, h), radius), c.bg_color, c.bg_alpha as f32 / 255.0);
@@ -340,11 +370,11 @@ impl Target {
         }
         let artist = media.map_or("等待媒体播放", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
         self.text(artist, &fonts.artist, rect(left,artist_top,right,artist_bottom), c.artist_color,1.0);
-        if let Some((layout, width, dot_y)) = layout {
+        if let Some(title) = &self.title {
             self.ink.SetColor(&rgba(c.title_color,1.0));
-            self.rt.DrawTextLayout(D2D_POINT_2F { x:left, y:title_top }, &layout, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
+            self.rt.DrawTextLayout(D2D_POINT_2F { x:left, y:title_top }, &title.layout, &self.ink, D2D1_DRAW_TEXT_OPTIONS_CLIP);
             if media.is_some() {
-                let point = D2D_POINT_2F { x:left+width+10.0*s, y:dot_y };
+                let point = D2D_POINT_2F { x:left+title.width+10.0*s, y:title_top+title.dot_offset };
                 let k = a.dot.value;
                 let ellipse = |radius| D2D1_ELLIPSE { point, radiusX:radius*s, radiusY:radius*s };
                 self.ink.SetColor(&rgba(c.accent_color,0.14*k));
@@ -421,7 +451,6 @@ pub(crate) struct Renderer {
     fonts: Option<Fonts>,
     icon_family: PCWSTR,
     factory: ID2D1Factory,
-    wic: IWICImagingFactory,
     write: IDWriteFactory,
     _apartment: Apartment,
 }
@@ -430,7 +459,6 @@ impl Renderer {
     pub unsafe fn new() -> Result<Self> {
         let apartment = Apartment::enter()?;
         let factory = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
-        let wic = CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let write = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
         let mut collection = None;
         write.GetSystemFontCollection(&mut collection, false)?;
@@ -441,7 +469,7 @@ impl Renderer {
         }
         let icon_family = if exists.as_bool() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
         let target = Target::new(&factory)?;
-        Ok(Self { animation: Animation::new(), target, dib: None, fonts: None, icon_family, factory, wic, write, _apartment: apartment })
+        Ok(Self { animation: Animation::new(), target, dib: None, fonts: None, icon_family, factory, write, _apartment: apartment })
     }
 
     pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
@@ -453,6 +481,7 @@ impl Renderer {
         }
         let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
         if self.fonts.as_ref().map(|f| (f.dpi, &f.family, f.sizes)) != Some((dpi, &c.font_family, sizes)) {
+            self.target.title = None;
             let name = HSTRING::from(c.font_family.as_str());
             let family = PCWSTR(name.as_ptr());
             self.fonts = Some(Fonts { dpi, family: c.font_family.clone(), sizes,
@@ -468,7 +497,7 @@ impl Renderer {
         let active = self.animation.update(c,media,hovered,pressed);
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
-                .and_then(|_| self.target.update_cover(&self.wic, media))
+                .and_then(|_| self.target.update_cover(media))
                 .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, &self.write));
             match result {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
