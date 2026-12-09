@@ -533,35 +533,116 @@ impl<'a> Surface<'a> {
         }
         let inv_len2 = 1.0 / len2;
         let segs = (stops.len() - 1) as f32;
+        let mut lut_packed = [0u32; 256];
+        let mut lut_sa = [0u8; 256];
+        let mut all_opaque = eff >= 1.0;
+        for idx in 0..256 {
+            let t = idx as f32 / 255.0;
+            let pos = t * segs;
+            let i = (pos.floor() as usize).min(stops.len() - 2);
+            let f = pos - i as f32;
+            let (c0, a0) = stops[i];
+            let (c1, a1) = stops[i + 1];
+            let ch = |shift: u32| -> u32 {
+                let v0 = ((c0 >> shift) & 255) as f32;
+                let v1 = ((c1 >> shift) & 255) as f32;
+                (v0 + (v1 - v0) * f + 0.5) as u32
+            };
+            let sa = ((a0 + (a1 - a0) * f) * eff * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+            if sa < 255 {
+                all_opaque = false;
+            }
+            lut_sa[idx] = sa as u8;
+            lut_packed[idx] = pack_premul(ch(16), ch(8), ch(0), sa);
+        }
         let cx = (q.left + q.right) * 0.5;
         let cy = (q.top + q.bottom) * 0.5;
         let bx = rw * 0.5 - rad;
         let by = rh * 0.5 - rad;
+        let solid_y0 = (q.top + rad + 0.5).ceil() as i32;
+        let solid_y1 = (q.bottom - rad - 0.5).floor() as i32;
+        let flat_x0 = (q.left + 0.5).ceil() as i32;
+        let flat_x1 = (q.right - 0.5).floor() as i32;
+        let mid_x0 = (q.left + rad + 0.5).ceil() as i32;
+        let mid_x1 = (q.right - rad - 0.5).floor() as i32;
+        let flat_y0 = (q.top + 0.5).ceil() as i32;
+        let flat_y1 = (q.bottom - 0.5).floor() as i32;
+        let step_x = dx * inv_len2;
         let stride = self.w as usize;
 
         for py in y0..y1 {
             let fy = py as f32 + 0.5;
+            let base_t = ((x0 as f32 + 0.5 - fx0) * dx + (fy - fy0) * dy) * inv_len2;
             let row = &mut self.pixels[py as usize * stride..][..stride];
-            for px in x0..x1 {
-                let fx = px as f32 + 0.5;
-                let d = rrect_sdf(fx, fy, cx, cy, bx, by, rad);
+            let (sx0, sx1) = if py >= solid_y0 && py < solid_y1 {
+                let a = flat_x0.clamp(x0, x1);
+                let b = flat_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
+            } else if py >= flat_y0 && py < flat_y1 {
+                let a = mid_x0.clamp(x0, x1);
+                let b = mid_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
+            } else {
+                (x1, x1)
+            };
+            let mut t = base_t;
+            for px in x0..sx0 {
+                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov <= 0.0 {
-                    continue;
+                if cov > 0.0 {
+                    let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                    let p = lut_packed[idx];
+                    let sa = lut_sa[idx] as u32;
+                    let k = (cov * 255.0 + 0.5) as u32;
+                    blend_premul_over(
+                        &mut row[px as usize],
+                        div255(sa * k),
+                        div255(((p >> 16) & 255) * k),
+                        div255(((p >> 8) & 255) * k),
+                        div255((p & 255) * k),
+                    );
                 }
-                let t = (((fx - fx0) * dx + (fy - fy0) * dy) * inv_len2).clamp(0.0, 1.0);
-                let pos = t * segs;
-                let i = (pos.floor() as usize).min(stops.len() - 2);
-                let f = pos - i as f32;
-                let (c0, a0) = stops[i];
-                let (c1, a1) = stops[i + 1];
-                let ch = |shift: u32| -> u32 {
-                    let v0 = ((c0 >> shift) & 255) as f32;
-                    let v1 = ((c1 >> shift) & 255) as f32;
-                    (v0 + (v1 - v0) * f + 0.5) as u32
-                };
-                let sa = (a0 + (a1 - a0) * f) * eff * cov;
-                blend_over(&mut row[px as usize], ch(16), ch(8), ch(0), (sa * 255.0 + 0.5) as u32);
+                t += step_x;
+            }
+            if sx0 < sx1 {
+                if all_opaque {
+                    for dst in &mut row[sx0 as usize..sx1 as usize] {
+                        let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                        *dst = lut_packed[idx];
+                        t += step_x;
+                    }
+                } else {
+                    for dst in &mut row[sx0 as usize..sx1 as usize] {
+                        let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                        let p = lut_packed[idx];
+                        blend_premul_over(
+                            dst,
+                            lut_sa[idx] as u32,
+                            (p >> 16) & 255,
+                            (p >> 8) & 255,
+                            p & 255,
+                        );
+                        t += step_x;
+                    }
+                }
+            }
+            for px in sx1..x1 {
+                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                if cov > 0.0 {
+                    let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
+                    let p = lut_packed[idx];
+                    let sa = lut_sa[idx] as u32;
+                    let k = (cov * 255.0 + 0.5) as u32;
+                    blend_premul_over(
+                        &mut row[px as usize],
+                        div255(sa * k),
+                        div255(((p >> 16) & 255) * k),
+                        div255(((p >> 8) & 255) * k),
+                        div255((p & 255) * k),
+                    );
+                }
+                t += step_x;
             }
         }
     }

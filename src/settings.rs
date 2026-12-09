@@ -1093,7 +1093,9 @@ impl Graphics {
         let s = self.canvas.s;
         let clip = shell.physical(s);
         let mut surf = Surface::new(&mut self.dib);
-        surf.clear();
+        if t < 1. {
+            surf.clear();
+        }
         surf.set_clip(clip);
         Self::scene(
             &mut surf,
