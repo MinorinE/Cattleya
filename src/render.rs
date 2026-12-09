@@ -360,9 +360,13 @@ impl<'a> Surface<'a> {
             let fy = py as f32 + 0.5;
             let row = &mut self.pixels[py as usize * stride..][..stride];
             let (sx0, sx1) = if py >= solid_y0 && py < solid_y1 {
-                (flat_x0.clamp(x0, x1), flat_x1.clamp(x0, x1))
+                let a = flat_x0.clamp(x0, x1);
+                let b = flat_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
             } else if py >= flat_y0 && py < flat_y1 {
-                (mid_x0.clamp(x0, x1), mid_x1.clamp(x0, x1))
+                let a = mid_x0.clamp(x0, x1);
+                let b = mid_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
             } else {
                 (x1, x1)
             };
@@ -432,9 +436,13 @@ impl<'a> Surface<'a> {
             let fy = py as f32 + 0.5;
             let row = &mut self.pixels[py as usize * stride..][..stride];
             let (skip0, skip1) = if py >= inner_y0 && py < inner_y1 {
-                (inner_x0.clamp(x0, x1), inner_x1.clamp(x0, x1))
+                let a = inner_x0.clamp(x0, x1);
+                let b = inner_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
             } else if py >= flat_y0 && py < flat_y1 {
-                (mid_x0.clamp(x0, x1), mid_x1.clamp(x0, x1))
+                let a = mid_x0.clamp(x0, x1);
+                let b = mid_x1.clamp(x0, x1);
+                if a < b { (a, b) } else { (x1, x1) }
             } else {
                 (x1, x1)
             };
