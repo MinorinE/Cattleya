@@ -9,7 +9,7 @@ use windows::{
         System::LibraryLoader::GetModuleHandleW,
         UI::{
             Controls::{Dialogs::{ChooseColorW, CHOOSECOLORW, CC_ANYCOLOR, CC_FULLOPEN, CC_RGBINIT},
-                InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES, ICC_STANDARD_CLASSES,
+                InitCommonControlsEx, INITCOMMONCONTROLSEX, ICC_BAR_CLASSES,
                 BST_CHECKED, BST_UNCHECKED, TRACKBAR_CLASSW, TBS_HORZ, TBS_AUTOTICKS, TBS_TOOLTIPS,
                 TBM_SETRANGEMIN, TBM_SETRANGEMAX, TBM_SETPOS, TBM_SETTICFREQ},
             HiDpi::{GetDpiForWindow, AdjustWindowRectExForDpi},
@@ -337,7 +337,7 @@ pub(super) unsafe fn open(main:HWND)->Result<()> {
     let instance=HINSTANCE::from(GetModuleHandleW(None)?);
     if INSTANCE.get().is_none() {
         InitCommonControlsEx(&INITCOMMONCONTROLSEX {dwSize:size_of::<INITCOMMONCONTROLSEX>() as u32,
-            dwICC:ICC_BAR_CLASSES|ICC_STANDARD_CLASSES}).ok()?;
+            dwICC:ICC_BAR_CLASSES}).ok()?;
         let class=WNDCLASSW {lpfnWndProc:Some(proc),hInstance:instance,lpszClassName:CLASS,
             hCursor:LoadCursorW(None,IDC_ARROW)?,hbrBackground:GetSysColorBrush(COLOR_BTNFACE),..Default::default()};
         if RegisterClassW(&class)==0 {return Err(Error::from_win32());}
