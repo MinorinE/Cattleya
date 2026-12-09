@@ -3,6 +3,7 @@
 mod audio;
 mod config;
 mod render;
+mod settings;
 mod smtc;
 
 use std::fs::{File, OpenOptions};
@@ -37,6 +38,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
+const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 const WM_APP_TRAY: u32 = WM_APP + 3;
@@ -335,11 +337,14 @@ impl Drop for FrameTimer {
 }
 
 fn frame_interval(pace: Pace) -> Option<Duration> {
-    match pace {
-        Pace::Idle => None,
-        Pace::Steady => Some(Duration::from_nanos(16_666_667)),
-        Pace::High => Some(Duration::from_nanos(1_000_000_000 / u64::from(REFRESH_HZ.get()))),
-    }
+    use config::FpsMode::*;
+    if pace == Pace::Idle { return None; }
+    let mode = CONFIG.with(|slot| slot.borrow().fps_mode);
+    Some(Duration::from_nanos(match (mode, pace) {
+        (Native, _) | (Adaptive, Pace::High) => 1_000_000_000 / u64::from(REFRESH_HZ.get()),
+        (Fps30, _) => 33_333_333,
+        _ => 16_666_667,
+    }))
 }
 
 // Only the compatibility path and system-owned modal loops use WM_TIMER.
@@ -377,6 +382,7 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
     loop {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT { return Ok(()); }
+            if settings::is_dialog_message(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
@@ -419,10 +425,11 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
         match GetMessageW(&mut msg, None, 0, 0).0 {
             -1 => return Err(Error::from_win32()),
             0 => return Ok(()),
-            _ => {
+            _ if !settings::is_dialog_message(&msg) => {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }
+            _ => (),
         }
     }
 }
@@ -522,11 +529,11 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
             if let Err(err)=FindWindowW(w!("Shell_TrayWnd"),None).and_then(|tray|GetWindowRect(tray,&mut tb)) {
                 log(format_args!("WARN taskbar bounds: {err}")); tb=mi.rcMonitor;
             }
-            (tb.left+px(c.island_offset_x),tb.bottom-px(c.island_offset_y)-size.cy)
+            (tb.left.saturating_add(px(c.island_offset_x)),tb.bottom.saturating_sub(px(c.island_offset_y)).saturating_sub(size.cy))
         }
         DockMode::Floating=>(px(c.x),px(c.y)),
-        mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right-size.cx},
-            px(c.y).clamp(work.top,(work.bottom-size.cy).max(work.top))),
+        mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
+            px(c.y).clamp(work.top,work.bottom.saturating_sub(size.cy).max(work.top))),
     };
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
     REFRESH_HZ.set(refresh_hz(hwnd));
@@ -575,6 +582,7 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
         DockMode::Floating =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
     }
+    settings::sync_external();
     Ok(())
 }
 
@@ -600,7 +608,11 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     let c = config::Config::load();
     clear_pointer(hwnd);
     set_click_through(hwnd, c.click_through)?;
+    if CONFIG.with(|slot| slot.borrow().dock_mode != c.dock_mode) {
+        DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
+    }
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    settings::sync_external();
     sync_audio();
     WORKER.with(|slot| {
         if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
@@ -628,6 +640,8 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini"))];
     let choice = (|| -> Result<i32> {
+        AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
         for (i,(item,label)) in modes.iter().enumerate() {
             AppendMenuW(popup,MF_STRING|if *item==mode {MF_CHECKED} else {MF_UNCHECKED},10+i,*label)?;
@@ -644,6 +658,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(popup)?;
     match choice? {
+        4 => settings::open(hwnd)?,
         id @ 10..=13=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.dock_mode = modes[(id-10) as usize].0;
@@ -682,6 +697,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             clear_pointer(hwnd);
             set_click_through(hwnd, locked)?;
             CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
+            settings::sync_external();
             config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
             redraw(hwnd)?;
         }
@@ -820,6 +836,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_APP_TRAY => {
+            if wparam.0 == 1 && lparam.0 as u32 == WM_LBUTTONDBLCLK { warn("open settings", settings::open(hwnd)); }
             if wparam.0 == 1 && lparam.0 as u32 == WM_RBUTTONUP { warn("tray menu", menu(hwnd)); }
             return LRESULT(0);
         }
@@ -845,6 +862,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             if let Err(err) = reposition_dock(hwnd) { log(format_args!("WARN DPI redraw: {err}")); }
             return LRESULT(0);
         }
+        WM_APP_RELOAD_CONFIG => {
+            let result = reload(hwnd);
+            let applied = result.is_ok();
+            warn("reload settings", result);
+            return LRESULT(applied as isize);
+        }
         WM_APP_MEDIA_UPDATE => {
             sync_audio();
             smtc::log_update(wparam.0 as u64);
@@ -856,6 +879,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            settings::shutdown();
             if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
             if let Some(tray) = TRAY.take() {
                 notify(hwnd, tray, NIM_DELETE);

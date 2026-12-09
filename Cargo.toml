@@ -1,6 +1,6 @@
 [package]
 name = "floatune"
-version = "0.2.0"
+version = "2.0.0"
 edition = "2021"
 
 [dependencies]
@@ -33,5 +33,8 @@ windows = { version = "=0.58.0", features = [
 ] }
 
 [profile.release]
-# M6-M8 CI 迭代阶段显式关闭 LTO 以保证约 1 分钟极速编译；M9 终版再开启 opt-level = "s"、lto = true、codegen-units = 1、strip = true
-lto = false
+# M9 终版发布配置（v2.0.0）：体积优化、跨模块全量 LTO 内联与符号裁剪
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

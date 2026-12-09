@@ -23,6 +23,7 @@ artist_size=12
 # 频谱与进度条开关
 spectrum_enabled=true
 progress_enabled=true
+fps_mode=adaptive
 
 # 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right）
 dock_mode=floating
@@ -50,6 +51,7 @@ impl DockMode {
 
 #[derive(Clone)]
 pub(crate) struct Config {
+    pub fps_mode: FpsMode,
     pub x: i32,
     pub y: i32,
     pub width: i32,
@@ -80,6 +82,7 @@ pub(crate) struct Config {
 impl Default for Config {
     fn default() -> Self {
         Self {
+            fps_mode: FpsMode::Adaptive,
             x: 100,
             y: 100,
             width: 336,
@@ -121,13 +124,45 @@ fn config_text() -> io::Result<String> {
     }
 }
 
-fn color(value: &str) -> Option<u32> {
+pub(crate) fn color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     u32::from_str_radix(hex, 16).ok()
 }
 
 impl Config {
+    pub fn save(&self) -> io::Result<()> {
+        let values = [
+            ("x", self.x.to_string()),
+            ("y", self.y.to_string()),
+            ("width", self.width.to_string()),
+            ("height", self.height.to_string()),
+            ("corner_radius", self.corner_radius.to_string()),
+            ("bg_color", format!("#{:06X}", self.bg_color)),
+            ("bg_alpha", self.bg_alpha.to_string()),
+            ("title_color", format!("#{:06X}", self.title_color)),
+            ("artist_color", format!("#{:06X}", self.artist_color)),
+            ("accent_color", format!("#{:06X}", self.accent_color)),
+            ("font_family", self.font_family.to_string()),
+            ("title_size", self.title_size.to_string()),
+            ("artist_size", self.artist_size.to_string()),
+            ("spectrum_enabled", self.spectrum_enabled.to_string()),
+            ("progress_enabled", self.progress_enabled.to_string()),
+            ("dock_mode", self.dock_mode.as_str().to_owned()),
+            ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
+            ("edge_snap_distance", self.edge_snap_distance.to_string()),
+            ("island_offset_x", self.island_offset_x.to_string()),
+            ("island_offset_y", self.island_offset_y.to_string()),
+            ("peek_on_track_change", self.peek_on_track_change.to_string()),
+            ("peek_duration_sec", self.peek_duration_sec.to_string()),
+            ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
+            ("fallback_any_player", self.fallback_any_player.to_string()),
+            ("click_through", self.click_through.to_string()),
+            ("fps_mode", self.fps_mode.as_str().to_owned()),
+        ];
+        write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
+    }
+
     pub fn load() -> Self {
         let mut config = Self::default();
         let defaults = Self::default();
@@ -155,6 +190,7 @@ impl Config {
                 }
             }
             match key.trim() {
+                "fps_mode" => field!(fps_mode, FpsMode::ALL.into_iter().find(|mode| mode.as_str() == value)),
                 "x" => field!(x, value.parse::<i32>().ok()),
                 "y" => field!(y, value.parse::<i32>().ok()),
                 "width" => field!(width, value.parse::<i32>().ok().filter(|n| *n > 0)),
@@ -187,8 +223,17 @@ impl Config {
     }
 }
 
-pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
-    let save = || -> io::Result<()> {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FpsMode { Adaptive, Native, Fps60, Fps30 }
+
+impl FpsMode {
+    pub const ALL: [Self; 4] = [Self::Adaptive, Self::Native, Self::Fps60, Self::Fps30];
+    pub fn as_str(self) -> &'static str {
+        match self { Self::Adaptive => "adaptive", Self::Native => "native", Self::Fps60 => "60", Self::Fps30 => "30" }
+    }
+}
+
+fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
         let path = std::env::current_exe()?.with_file_name("config.ini");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,
@@ -218,6 +263,8 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
             updated.push_str(&format!("{key}={value}{newline}"));
         }
         fs::write(path, updated)
-    };
-    if let Err(err) = save() { crate::log(format_args!("WARN saving config.ini: {err}")); }
+}
+
+pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
+    if let Err(err) = write_keys(pairs) { crate::log(format_args!("WARN saving config.ini: {err}")); }
 }
