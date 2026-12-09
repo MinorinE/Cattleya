@@ -12,12 +12,6 @@
 *.log
 /release-test/
 
-/design/DESIGN_v2.md
-/design/DESIGN_v3_m3.md
-/design/SETTINGS_LAYOUT.md
-/design/preview_v2.html
-/design/preview_v3_m3.html
-
 # ── Editor / OS noise ────────────────────────────────────────────
 .vscode/
 .idea/

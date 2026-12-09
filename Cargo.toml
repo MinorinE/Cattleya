@@ -4,7 +4,7 @@ version = "1.1.0"
 edition = "2021"
 
 [dependencies]
-# 唯一允许的第三方依赖，严格锁死 0.58.0，按 SPEC.md 2.1 一次性固定 24 项白名单以最大化 CI 缓存命中率
+# 唯一允许的第三方依赖，严格锁死 0.58.0，一次性固定 24 项白名单以最大化 CI 缓存命中率
 windows = { version = "=0.58.0", features = [
     "Foundation",
     "Foundation_Collections",
@@ -33,7 +33,7 @@ windows = { version = "=0.58.0", features = [
 ] }
 
 [profile.release]
-# M9 终版发布配置（v2.0.0）：体积优化、跨模块全量 LTO 内联与符号裁剪
+# 发布配置：体积优化、跨模块全量 LTO 内联与符号裁剪
 opt-level = "s"
 lto = true
 codegen-units = 1
