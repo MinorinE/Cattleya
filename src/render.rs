@@ -408,7 +408,7 @@ impl Target {
         let side=(lerp(d0,72.0*slot.k,q)*s).round();
         let r=(lerp(r0,(slot.radius-12.0*slot.k).min(12.0*slot.k).max(2.0),q)*s).min(side*0.5);
         let tile=rounded(rect(pad,top,pad+side,top+side),r);
-        if let Some((bitmap, brush)) = &self.cover {
+        if let Some((bitmap, brush)) = self.cover.as_ref().filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty())) {
             let source = bitmap.GetSize();
             let inset=((side-side*a.zoom.value)*0.5).round();
             let scaled=side-2.0*inset;
@@ -586,6 +586,10 @@ impl Renderer {
     pub(crate) fn symbols(&self) -> PCWSTR {
         self.icon_family
     }
+    pub(crate) unsafe fn recreate_target(&mut self) -> Result<()> {
+        self.target = Target::new(&self.factory)?;
+        Ok(())
+    }
 
     pub(crate) unsafe fn snapshot(&self, rt: &ID2D1DCRenderTarget) -> Result<ID2D1Bitmap> {
         let dib = self.dib.as_ref().ok_or(E_FAIL)?;
@@ -674,7 +678,7 @@ impl Renderer {
         sample: &MediaSnapshot,
     ) -> Result<()> {
         self.ensure_fonts(c, s)?;
-        let a = &mut self.animation;
+        let mut a = Animation::new();
         a.playing = true;
         a.dot.value = 1.0;
         a.progress = 0.42;
@@ -692,7 +696,7 @@ impl Renderer {
             self.fonts.as_ref().ok_or(E_FAIL)?,
             physical_size(c, s),
             s,
-            a,
+            &a,
             m,
             &self.write,
             Some((x, y)),

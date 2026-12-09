@@ -1090,7 +1090,6 @@ unsafe fn popup(g: &mut Canvas, u: &mut Ui) -> Result<()> {
 struct Graphics {
     canvas: Canvas,
     dib: Dib,
-    card: Renderer,
     sample: MediaSnapshot,
     desktop: Option<ID2D1Bitmap>,
     source: D2D_RECT_F,
@@ -1098,8 +1097,11 @@ struct Graphics {
 }
 impl Graphics {
     unsafe fn new(s: f32) -> Result<Self> {
-        let card = Renderer::new(1.)?;
-        let canvas = Canvas::new(&card, s)?;
+        let canvas = crate::RENDERER.with(|r| {
+            let slot = r.borrow();
+            let card = slot.as_ref().ok_or(E_FAIL)?;
+            Canvas::new(card, s)
+        })?;
         let dib = Dib::new(SIZE {
             cx: (784. * s).round() as i32,
             cy: (560. * s).round() as i32,
@@ -1117,7 +1119,6 @@ impl Graphics {
         Ok(Self {
             canvas,
             dib,
-            card,
             sample,
             desktop: None,
             source: D2D_RECT_F::default(),
@@ -1300,9 +1301,13 @@ impl Graphics {
         let mut c = u.draft.clone();
         if self.font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
             let mut list = None;
-            self.card
-                .writer()
-                .GetSystemFontCollection(&mut list, false)?;
+            crate::RENDERER.with(|r| {
+                r.borrow()
+                    .as_ref()
+                    .ok_or(E_FAIL)?
+                    .writer()
+                    .GetSystemFontCollection(&mut list, false)
+            })?;
             let mut found = BOOL::default();
             let mut index = 0;
             if let Some(list) = list {
@@ -1434,14 +1439,16 @@ impl Graphics {
         // The first and last frames use the main renderer's exact premultiplied pixels.
         let live = 1. - smooth(t / 0.36);
         if live < 1. || self.desktop.is_none() {
-            self.card.preview(
-                &c,
-                g.s * p,
-                m,
-                x * g.s - visible.left as f32,
-                y * g.s - visible.top as f32,
-                &self.sample,
-            )?;
+            crate::RENDERER.with(|r| {
+                r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
+                    &c,
+                    g.s * p,
+                    m,
+                    x * g.s - visible.left as f32,
+                    y * g.s - visible.top as f32,
+                    &self.sample,
+                )
+            })?;
         }
         if let Some(image) = self.desktop.as_ref().filter(|_| live > 0.) {
             let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
@@ -2244,6 +2251,12 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::log(format_args!("WARN settings frame: {e}"));
                 // A lost software target can be rebuilt without invalidating edits.
                 let recovery = (|| -> Result<()> {
+                    crate::RENDERER.with(|r| {
+                        r.borrow_mut()
+                            .as_mut()
+                            .ok_or(E_FAIL)?
+                            .recreate_target()
+                    })?;
                     *p.graphics.borrow_mut() = Graphics::new(p.scale.get())?;
                     p.anchor()?;
                     p.frame(false)
@@ -2330,6 +2343,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_NCDESTROY => {
             PAGE.with(|slot| slot.borrow_mut().take());
+            drop(p);
+            crate::RENDERER.with(|r| {
+                if let Some(card) = r.borrow_mut().as_mut() {
+                    crate::warn("shrink settings target", card.recreate_target());
+                }
+            });
+            crate::trim_memory();
             crate::log(format_args!("Settings closed"));
             return DefWindowProcW(hwnd, msg, w, l);
         }

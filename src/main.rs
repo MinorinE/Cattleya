@@ -26,6 +26,77 @@ use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, T
 #[link(name = "kernel32")]
 extern "system" {
     fn CreateWaitableTimerExW(attrs: *const core::ffi::c_void, name: *const u16, flags: u32, access: u32) -> HANDLE;
+    fn GetCurrentProcess() -> HANDLE;
+    fn GetProcessHeap() -> HANDLE;
+    fn HeapCompact(heap: HANDLE, flags: u32) -> usize;
+    fn SetProcessWorkingSetSize(process: HANDLE, min: usize, max: usize) -> i32;
+}
+
+type WinEventProc = unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(min: u32, max: u32, module: HINSTANCE, proc: WinEventProc, pid: u32, tid: u32, flags: u32) -> HANDLE;
+    fn UnhookWinEvent(hook: HANDLE) -> i32;
+}
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+pub(crate) unsafe fn trim_memory() {
+    let heap = GetProcessHeap();
+    if !heap.is_invalid() {
+        HeapCompact(heap, 0);
+    }
+    SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
+}
+
+struct WinEventHook(HANDLE);
+impl Drop for WinEventHook {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe { UnhookWinEvent(self.0); }
+        }
+    }
+}
+
+unsafe fn raise_above_taskbar(hwnd: HWND) {
+    if settings::holds_main() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    if CONFIG.with(|slot| slot.borrow().dock_mode != DockMode::Island) {
+        return;
+    }
+    let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+        return;
+    };
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+    while let Ok(prev) = cur {
+        if prev.0.is_null() {
+            break;
+        }
+        if prev == tray {
+            let _ = SetWindowPos(
+                hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+            break;
+        }
+        cur = GetWindow(prev, GW_HWNDPREV);
+    }
+}
+
+unsafe extern "system" fn on_win_event(_: HANDLE, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+    if let Some(hwnd) = MAIN_HWND.get() {
+        raise_above_taskbar(hwnd);
+    }
 }
 use windows::Win32::Foundation::{POINT, RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, CreateDIBSection, CreateBitmap, DeleteObject};
@@ -82,6 +153,7 @@ impl DockInteraction {
     }
 }
 thread_local! {
+    static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
     static DRAGGING: Cell<bool> = const {Cell::new(false)};
@@ -284,7 +356,18 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let high_res = timer.as_ref().is_some_and(|t| t.high_res);
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
         hwnd.0, dpi as f64/96.0, bounds.right-bounds.left, bounds.bottom-bounds.top));
+    MAIN_HWND.set(Some(hwnd));
+    let _hook = WinEventHook(SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_CAPTUREEND,
+        HINSTANCE::default(),
+        on_win_event,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    ));
     let _ = ShowWindow(hwnd, SW_SHOW);
+    raise_above_taskbar(hwnd);
     let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
@@ -294,7 +377,9 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
         Err(err) => log(format_args!("WARN audio worker: {err}")),
     }
     sync_audio();
+    trim_memory();
     let result = install_tray(hwnd).and_then(|_| dispatch_messages(hwnd, timer));
+    MAIN_HWND.set(None);
     if let Some(handle) = AUDIO.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     result
