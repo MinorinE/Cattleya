@@ -8,7 +8,7 @@ width=336
 height=96
 corner_radius=18
 
-# 外观配色（高定暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
+# 外观配色（暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
 bg_color=#141416
 bg_alpha=240
 title_color=#FFFFFF

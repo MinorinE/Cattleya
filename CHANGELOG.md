@@ -26,7 +26,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 Feature upgrade sprint (M6–M9). Resident memory and CPU budgets were re-verified after every milestone.
 
 ### Added
-- **M6 — Achromatic album-sleeve redesign.** The card is fully achromatic; album art is the only source of
+- **M6 — Achromatic album-sleeve redesign.** The card is fully monochrome; album art is the only source of
   colour, plus a 4 px status dot next to the title. 2 px progress bar, critically damped spring animation,
   and a 30 fps engine that only exists while something is actually moving.
 - **M7 — Real-time audio spectrum.** WASAPI loopback capture, 50 % overlap Hann window, hand-written
