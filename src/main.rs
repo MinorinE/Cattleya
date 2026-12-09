@@ -9,14 +9,23 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
-use render::ControlButton;
+use render::{ControlButton, Pace};
 use config::DockMode;
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, Error, Result};
+use windows::core::{w, Error, Result, PCWSTR};
+use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
+use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS, DEVMODEW, MONITORINFOEXW};
+use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
+    SetWaitableTimer, CancelWaitableTimer, INFINITE};
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn CreateWaitableTimerExW(attrs: *const core::ffi::c_void, name: *const u16, flags: u32, access: u32) -> HANDLE;
+}
 use windows::Win32::Foundation::{POINT, RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::Graphics::Gdi::{HBRUSH, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, CreateDIBSection, CreateBitmap, DeleteObject};
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture, TrackMouseEvent, TRACKMOUSEEVENT, TME_LEAVE};
@@ -78,7 +87,11 @@ thread_local! {
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
     static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
     static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
-    static ANIMATION_TIMER: Cell<bool> = const { Cell::new(false) };
+    static PACE: Cell<Pace> = const { Cell::new(Pace::Idle) };
+    static REFRESH_HZ: Cell<u32> = const { Cell::new(60) };
+    static MODAL: Cell<bool> = const { Cell::new(false) };
+    static FALLBACK_TIMER: Cell<bool> = const { Cell::new(false) };
+    static WINDOW_TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
     static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -223,13 +236,17 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
         if let Some(renderer) = state.as_mut() {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
             MORPH.set(renderer.morph());
-            let active = (matches!(frame, Ok(true)) || (frame.is_ok() && pending)) && IsWindow(hwnd).as_bool();
-            if active && !ANIMATION_TIMER.get() {
-                if SetTimer(hwnd, 1, 33, None) == 0 { return Err(Error::from_win32()); }
-                ANIMATION_TIMER.set(true);
-            } else if !active && ANIMATION_TIMER.get() {
-                KillTimer(hwnd, 1)?;
-                ANIMATION_TIMER.set(false);
+            let pace = match &frame {
+                Ok(_) if pending => Pace::High,
+                Ok(pace) => *pace,
+                Err(_) => Pace::Idle,
+            };
+            let previous = PACE.replace(pace);
+            if IsWindow(hwnd).as_bool() {
+                sync_window_timer(hwnd)?;
+                if previous == Pace::Idle && pace != Pace::Idle {
+                    PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0))?;
+                }
             }
             frame?;
         }
@@ -255,7 +272,11 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     let mut bounds = RECT::default();
     GetWindowRect(hwnd, &mut bounds)?;
-    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px",
+    let timer = FrameTimer::new();
+    let hz = refresh_hz(hwnd);
+    REFRESH_HZ.set(hz);
+    let high_res = timer.as_ref().is_some_and(|t| t.high_res);
+    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
         hwnd.0, dpi as f64/96.0, bounds.right-bounds.left, bounds.bottom-bounds.top));
     let _ = ShowWindow(hwnd, SW_SHOW);
     let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
@@ -267,7 +288,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
         Err(err) => log(format_args!("WARN audio worker: {err}")),
     }
     sync_audio();
-    let result = install_tray(hwnd).and_then(|_| dispatch_messages());
+    let result = install_tray(hwnd).and_then(|_| dispatch_messages(hwnd, timer));
     if let Some(handle) = AUDIO.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     result
@@ -281,15 +302,122 @@ fn sync_audio() {
     });
 }
 
-unsafe fn dispatch_messages() -> Result<()> {
+unsafe fn refresh_hz(hwnd: HWND) -> u32 {
+    let mut mi = MONITORINFOEXW::default();
+    mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+    let mut dm = DEVMODEW::default();
+    dm.dmSize = std::mem::size_of::<DEVMODEW>() as u16;
+    let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+    let found = GetMonitorInfoW(monitor, (&mut mi as *mut MONITORINFOEXW).cast()).as_bool()
+        && EnumDisplaySettingsW(PCWSTR(mi.szDevice.as_ptr()), ENUM_CURRENT_SETTINGS, &mut dm).as_bool();
+    if !found && !EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
+        return 60;
+    }
+    if dm.dmDisplayFrequency > 1 { dm.dmDisplayFrequency.clamp(60, 360) } else { 60 }
+}
+
+struct FrameTimer { handle: HANDLE, high_res: bool }
+
+impl FrameTimer {
+    unsafe fn new() -> Option<Self> {
+        for flags in [CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, 0] {
+            let handle = CreateWaitableTimerExW(std::ptr::null(), std::ptr::null(), flags, TIMER_ALL_ACCESS.0);
+            if !handle.is_invalid() { return Some(Self { handle, high_res: flags != 0 }); }
+        }
+        None
+    }
+}
+
+impl Drop for FrameTimer {
+    fn drop(&mut self) {
+        unsafe { let _ = CloseHandle(self.handle); }
+    }
+}
+
+fn frame_interval(pace: Pace) -> Option<Duration> {
+    match pace {
+        Pace::Idle => None,
+        Pace::Steady => Some(Duration::from_nanos(16_666_667)),
+        Pace::High => Some(Duration::from_nanos(1_000_000_000 / u64::from(REFRESH_HZ.get()))),
+    }
+}
+
+// Only the compatibility path and system-owned modal loops use WM_TIMER.
+unsafe fn sync_window_timer(hwnd: HWND) -> Result<()> {
+    let ms = match frame_interval(PACE.get()) {
+        Some(_) if MODAL.get() => 15,
+        Some(period) if FALLBACK_TIMER.get() => ((period.as_nanos()+500_000)/1_000_000) as u32,
+        _ => 0,
+    };
+    if WINDOW_TIMER_MS.get() == ms { return Ok(()); }
+    if ms == 0 {
+        KillTimer(hwnd, 1)?;
+    } else if SetTimer(hwnd, 1, ms, None) == 0 {
+        return Err(Error::from_win32());
+    }
+    WINDOW_TIMER_MS.set(ms);
+    Ok(())
+}
+
+unsafe fn modal<T>(hwnd: HWND, run: impl FnOnce() -> T) -> T {
+    let previous = MODAL.replace(true);
+    warn("modal timer", sync_window_timer(hwnd));
+    let result = run();
+    MODAL.set(previous);
+    if IsWindow(hwnd).as_bool() { warn("restore frame timer", sync_window_timer(hwnd)); }
+    result
+}
+
+unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result<()> {
     let mut msg = MSG::default();
+    let mut period = None;
+    let mut next_deadline = Instant::now();
+    let mut armed = false;
+    FALLBACK_TIMER.set(timer.is_none());
     loop {
-        match GetMessageW(&mut msg, None, 0, 0).0 {
-            -1 => {
-                let error = Error::from_win32();
-                log(format_args!("GetMessageW failed: {error}"));
-                return Err(error);
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == WM_QUIT { return Ok(()); }
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        sync_window_timer(hwnd)?;
+        let interval = frame_interval(PACE.get());
+        if let (Some(clock), Some(step)) = (timer.as_ref(), interval) {
+            let now = Instant::now();
+            if period != interval {
+                next_deadline = now + step;
+                period = interval;
+                armed = false;
             }
+            if !armed {
+                let due = -((next_deadline.saturating_duration_since(now).as_nanos() / 100) as i64).max(1);
+                if let Err(err) = SetWaitableTimer(clock.handle, &due, 0, None, None, false) {
+                    log(format_args!("WARN frame timer unavailable: {err}"));
+                    timer = None;
+                    FALLBACK_TIMER.set(true);
+                    continue;
+                }
+                armed = true;
+            }
+            let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
+            if wake == WAIT_OBJECT_0 {
+                armed = false;
+                warn("animation frame", redraw(hwnd));
+                next_deadline += step;
+                let now = Instant::now();
+                if next_deadline <= now { next_deadline = now + step; }
+            } else if wake.0 != WAIT_OBJECT_0.0 + 1 {
+                return Err(Error::from_win32());
+            }
+            continue;
+        }
+        if period.is_some() {
+            if let Some(clock) = &timer { CancelWaitableTimer(clock.handle)?; }
+            armed = false;
+        }
+        period = None;
+        match GetMessageW(&mut msg, None, 0, 0).0 {
+            -1 => return Err(Error::from_win32()),
             0 => return Ok(()),
             _ => {
                 let _ = TranslateMessage(&msg);
@@ -400,7 +528,9 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
         mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right-size.cx},
             px(c.y).clamp(work.top,(work.bottom-size.cy).max(work.top))),
     };
-    SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)
+    SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
+    REFRESH_HZ.set(refresh_hz(hwnd));
+    Ok(())
 }
 
 unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
@@ -508,8 +638,8 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         AppendMenuW(popup, MF_STRING, 3, w!("退出 Floatune"))?;
-        Ok(TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
-            point.x, point.y, 0, hwnd, None).0)
+        Ok(modal(hwnd, || TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, hwnd, None).0))
     })();
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(popup)?;
@@ -594,7 +724,8 @@ unsafe fn drag_card(hwnd: HWND) {
     MINI_PRESS.set(None);
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
     DRAGGING.set(true);
-    SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+    modal(hwnd, || SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0)));
+    REFRESH_HZ.set(refresh_hz(hwnd));
     DRAGGING.set(false);
     if IsWindow(hwnd).as_bool() {
         warn("save position", save_position(hwnd, true));
@@ -612,7 +743,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
     let reason = match message {
         WM_TIMER if wparam.0 == 1 => {
-            if ANIMATION_TIMER.get() { warn("animation frame", redraw(hwnd)); }
+            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
@@ -699,6 +830,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     log(format_args!("WARN DPI reposition: {err}"));
                 }
             }
+            REFRESH_HZ.set(refresh_hz(hwnd));
             // Defer painting until the DPI transition and any synchronous messages finish.
             if let Err(err) = PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0)) {
                 log(format_args!("WARN DPI redraw notification: {err}"));
@@ -706,6 +838,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
         WM_APP_DPI_REDRAW => {
@@ -723,7 +856,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
-            if ANIMATION_TIMER.replace(false) { warn("stop animation", KillTimer(hwnd, 1)); }
+            if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
             if let Some(tray) = TRAY.take() {
                 notify(hwnd, tray, NIM_DELETE);
                 if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }

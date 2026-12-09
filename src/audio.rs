@@ -169,7 +169,7 @@ unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Resu
             fft.silence();
         }
         *warned = false;
-        control.delay(generation, 16);
+        control.delay(generation, 8);
     }
     Ok(())
 }

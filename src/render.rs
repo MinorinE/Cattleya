@@ -178,6 +178,9 @@ impl Spring {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pace { Idle, Steady, High }
+
 struct Animation {
     last_sample: Instant, track: Option<(String,String,String,String,u64)>,
     playing: bool, cover: Spring, zoom: Spring, dot: Spring, glyph: Spring,
@@ -194,7 +197,7 @@ impl Animation {
     }
 
     fn update(&mut self, c: &Config, media: Option<&MediaSnapshot>, hover: Option<ControlButton>,
-        press: Option<ControlButton>) -> bool {
+        press: Option<ControlButton>) -> (bool, bool) {
         let now = Instant::now();
         let playing = media.is_some_and(|m| m.status == "Playing");
         let progress = media.and_then(|m| m.timeline?.progress_at(now, playing));
@@ -217,21 +220,21 @@ impl Animation {
         if playing != self.playing && media.is_some() { self.glyph = Spring::fixed(0.0, now); }
         self.playing = playing;
         let flag = |v: bool| if v { 1.0 } else { 0.0 };
-        let mut active = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
-        active |= self.cover.update(1.0, 24.0, now);
-        active |= self.zoom.update(1.0, 26.0, now);
-        active |= self.dot.update(flag(playing), 22.0, now);
-        active |= self.glyph.update(1.0, 36.0, now);
-        active |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
+        let steady = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
+        let mut tween = self.cover.update(1.0, 24.0, now);
+        tween |= self.zoom.update(1.0, 26.0, now);
+        tween |= self.dot.update(flag(playing), 22.0, now);
+        tween |= self.glyph.update(1.0, 36.0, now);
+        tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
         for (i, button) in [ControlButton::Previous, ControlButton::PlayPause, ControlButton::Next].into_iter().enumerate() {
             let hot = media.is_some() && hover == Some(button);
             let down = hot && press == Some(button);
-            active |= self.hover[i].update(flag(hot), if hot {50.0} else {40.0}, now);
-            active |= self.press[i].update(flag(down), if down {70.0} else {40.0}, now);
+            tween |= self.hover[i].update(flag(hot), if hot {50.0} else {40.0}, now);
+            tween |= self.press[i].update(flag(down), if down {70.0} else {40.0}, now);
         }
         let dt = now.duration_since(self.last_sample).as_secs_f32();
-        let sample = dt >= 0.020;
-        let frames = (dt * 30.0).clamp(0.5, 3.0);
+        let sample = dt >= 0.002;
+        let frames = (dt * 30.0).clamp(0.05, 3.0);
         if sample { self.last_sample = now; }
         let levels = (sample && playing && c.spectrum_enabled).then(crate::audio::levels);
         for (i, band) in self.bands.iter_mut().enumerate() {
@@ -242,10 +245,10 @@ impl Animation {
                     *band = Spring::fixed(band.value + delta * rate, now);
                 }
             } else if c.spectrum_enabled {
-                active |= band.update(2.0, 26.0, now);
+                tween |= band.update(2.0, 26.0, now);
             } else { *band = Spring::fixed(2.0, now); }
         }
-        active
+        (tween, steady)
     }
 }
 
@@ -569,7 +572,7 @@ impl Renderer {
     pub fn morph(&self)->f32 {self.morph.value}
 
     pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
-        expanded:bool, hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<bool> {
+        expanded:bool, hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<Pace> {
         let scale = dpi as f32 / 96.0;
         let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
@@ -594,7 +597,8 @@ impl Renderer {
         let moving=if c.dock_mode==DockMode::Floating {
             self.morph=Spring::fixed(1.0,Instant::now()); false
         } else {self.morph.update(if expanded {1.0} else {0.0},if expanded {24.0} else {18.0},Instant::now())};
-        let active = moving | self.animation.update(c,media,hovered,pressed);
+        let (tween, steady) = self.animation.update(c,media,hovered,pressed);
+        let pace = if moving || tween { Pace::High } else if steady { Pace::Steady } else { Pace::Idle };
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
                 .and_then(|_| self.target.update_cover(media))
@@ -603,7 +607,7 @@ impl Renderer {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.target = Target::new(&self.factory)?;
                 }
-                other => { other?; dib.present(hwnd)?; return Ok(active); }
+                other => { other?; dib.present(hwnd)?; return Ok(pace); }
             }
         }
         Err(Error::from(D2DERR_RECREATE_TARGET))
