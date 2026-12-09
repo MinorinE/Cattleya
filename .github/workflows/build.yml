@@ -28,7 +28,7 @@ jobs:
 
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
+        uses: actions/checkout@v7
 
       - name: Install Rust stable toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -51,7 +51,7 @@ jobs:
           Write-Host "Built $($exe.Name): $($exe.Length) bytes ($mb MB)"
 
       - name: Upload floatune.exe Artifact
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@v7
         with:
           name: floatune-exe
           path: target/x86_64-pc-windows-msvc/release/floatune.exe
