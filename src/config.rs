@@ -42,6 +42,12 @@ click_through=false
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight }
 
+impl DockMode {
+    pub(crate) fn as_str(self)->&'static str {
+        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right"}
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct Config {
     pub x: i32,

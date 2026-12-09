@@ -1,3 +1,4 @@
+use crate::config::DockMode;
 use std::time::Instant;
 use crate::{config::Config, smtc::MediaSnapshot};
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
@@ -99,8 +100,37 @@ fn rounded(rect: D2D_RECT_F, radius: f32) -> D2D1_ROUNDED_RECT {
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ControlButton { Previous, PlayPause, Next }
 
-fn physical_size(c: &Config, scale: f32) -> SIZE {
-    SIZE { cx: (c.width as f32*scale).round() as i32, cy: (c.height as f32*scale).round() as i32 }
+pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
+    SIZE { cx: (c.width.max(176) as f32*scale).round() as i32, cy: (c.height.max(96) as f32*scale).round() as i32 }
+}
+
+fn lerp(a:f32,b:f32,m:f32)->f32 { a+(b-a)*m }
+fn smooth(t:f32)->f32 { let t=t.clamp(0.0,1.0); t*t*(3.0-2.0*t) }
+
+struct Geometry { card:D2D_RECT_F, radius:f32, k:f32, ox:f32, oy:f32 }
+fn geometry(c:&Config,m:f32)->Geometry {
+    use DockMode::*;
+    let (w,h)=(c.width.max(176) as f32,c.height.max(96) as f32);
+    let folded=match c.dock_mode {
+        Island=>rect(0.0,h-36.0,176.0,h),
+        MiniLeft=>rect(0.0,(h-56.0)*0.5,56.0,(h+56.0)*0.5),
+        MiniRight=>rect(w-56.0,(h-56.0)*0.5,w,(h+56.0)*0.5),
+        Floating=>rect(0.0,0.0,w,h),
+    };
+    let card=rect(lerp(folded.left,0.0,m),lerp(folded.top,0.0,m),lerp(folded.right,w,m),lerp(folded.bottom,h,m));
+    let (cw,ch)=(card.right-card.left,card.bottom-card.top);
+    let k=(cw/w).min(ch/h);
+    let ox=if c.dock_mode==MiniRight {card.right-w*k} else {card.left};
+    let oy=if c.dock_mode==Island {card.bottom-h*k} else {(card.top+card.bottom-h*k)*0.5};
+    Geometry {card,radius:c.corner_radius.min(cw*0.5).min(ch*0.5),k,ox,oy}
+}
+pub(crate) fn card_rect(c:&Config,m:f32,s:f32)->RECT {
+    let r=geometry(c,m).card;
+    let px=|v:f32| (v*s).round() as i32;
+    RECT {left:px(r.left),top:px(r.top),right:px(r.right),bottom:px(r.bottom)}
+}
+fn transform(k:f32,x:f32,y:f32)->Matrix3x2 {
+    Matrix3x2 {M11:k,M12:0.0,M21:0.0,M22:k,M31:x,M32:y}
 }
 
 fn buttons(size: SIZE, s: f32) -> [(ControlButton, D2D_RECT_F); 3] {
@@ -113,9 +143,11 @@ fn buttons(size: SIZE, s: f32) -> [(ControlButton, D2D_RECT_F); 3] {
     [(ControlButton::Previous, area(0.0)), (ControlButton::PlayPause, area(1.0)), (ControlButton::Next, area(2.0))]
 }
 
-pub(crate) fn hit_test(c: &Config, dpi: u32, x: i32, y: i32) -> Option<ControlButton> {
+pub(crate) fn hit_test(c: &Config, dpi: u32, m:f32, x: i32, y: i32) -> Option<ControlButton> {
     let scale = dpi as f32 / 96.0;
-    let (x, y) = (x as f32, y as f32);
+    if m<0.90 {return None;}
+    let g=geometry(c,m);
+    let (x,y)=((x as f32-g.ox*scale)/g.k,(y as f32-g.oy*scale)/g.k);
     buttons(physical_size(c, scale), scale).into_iter().find_map(|(button, r)| {
         (x >= r.left-2.0*scale && x < r.right+2.0*scale && y >= r.top-2.0*scale && y < r.bottom+2.0*scale).then_some(button)
     })
@@ -227,6 +259,7 @@ struct TitleLayout {
 }
 
 struct Target {
+    island_title: Option<(String, IDWriteTextLayout)>,
     title: Option<TitleLayout>,
     rt: ID2D1DCRenderTarget,
     ink: ID2D1SolidColorBrush,
@@ -244,7 +277,7 @@ impl Target {
         })?;
         rt.SetTextAntialiasMode(D2D1_TEXT_ANTIALIAS_MODE_GRAYSCALE);
         let ink = rt.CreateSolidColorBrush(&rgba(0, 0.0), None)?;
-        Ok(Self { rt, ink, cover: None, cover_hash: None, title: None })
+        Ok(Self { rt, ink, cover: None, cover_hash: None, island_title:None, title: None })
     }
 
     unsafe fn decode(&self, bytes: &[u8]) -> Result<(ID2D1Bitmap, ID2D1BitmapBrush)> {
@@ -313,9 +346,14 @@ impl Target {
     }
 
     unsafe fn draw(&mut self, c: &Config, media: Option<&MediaSnapshot>, fonts: &Fonts, size: SIZE, s: f32,
-        a: &Animation, write: &IDWriteFactory) -> Result<()> {
+        a: &Animation, m:f32, write: &IDWriteFactory) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
-        let radius = (c.corner_radius * s).min(w.min(h) * 0.5);
+        let g=geometry(c,m);
+        let radius=g.radius*s;
+        let card=card_rect(c,m,s);
+        let (l,t,rr,b)=(card.left as f32,card.top as f32,card.right as f32,card.bottom as f32);
+        let ac=1.0-smooth(m/0.30);
+        let ae=smooth((m-0.60)/0.40);
         let left = 98.0*s;
         let right = w-12.0*s;
         let artist_bottom = h-46.0*s;
@@ -341,33 +379,87 @@ impl Target {
             self.title = Some(TitleLayout { text: title.to_owned(), room, height: title_h,
                 layout, width: metrics.widthIncludingTrailingWhitespace.min(room), dot_offset });
         }
+        if c.dock_mode==DockMode::Island && ac>0.001 && !self.island_title.as_ref().is_some_and(|(old,_)|old==title) {
+            let units:Vec<_>=title.encode_utf16().collect();
+            self.island_title=Some((title.to_owned(),write.CreateTextLayout(&units,&fonts.title,96.0*s,title_h)?));
+        }
         self.rt.BeginDraw();
         self.rt.Clear(Some(&rgba(0, 0.0)));
-        self.fill(&rounded(rect(0.0, 0.0, w, h), radius), c.bg_color, c.bg_alpha as f32 / 255.0);
+        self.fill(&rounded(rect(l,t,rr,b), radius), c.bg_color, c.bg_alpha as f32 / 255.0);
         self.ink.SetColor(&rgba(0xffffff, 0.08));
-        self.rt.DrawRoundedRectangle(&rounded(rect(0.5, 0.5, w-0.5, h-0.5), (radius-0.5).max(0.0)), &self.ink, 1.0, None);
+        self.rt.DrawRoundedRectangle(&rounded(rect(l+0.5,t+0.5,rr-0.5,b-0.5), (radius-0.5).max(0.0)), &self.ink, 1.0, None);
 
-        let pad = 12.0*s;
-        let side = 72.0*s;
-        let r = (c.corner_radius-12.0).clamp(2.0,12.0)*s;
-        let tile = rounded(rect(pad,pad,pad+side,pad+side),r);
+        let slot=geometry(c,m.max(0.60));
+        let lh=c.height.max(96) as f32;
+        let lw=c.width.max(176) as f32;
+        let (x0,y0,d0,r0)=match c.dock_mode {
+            DockMode::Island=>(4.0,lh-32.0,28.0,14.0),
+            DockMode::MiniRight=>(lw-48.0,(lh-40.0)*0.5,40.0,10.0),
+            _=>(8.0,(lh-40.0)*0.5,40.0,10.0),
+        };
+        let q=(m/0.60).clamp(0.0,1.0);
+        let pad=(lerp(x0,slot.ox+12.0*slot.k,q)*s).round();
+        let top=(lerp(y0,slot.oy+12.0*slot.k,q)*s).round();
+        let side=(lerp(d0,72.0*slot.k,q)*s).round();
+        let r=(lerp(r0,(slot.radius-12.0*slot.k).min(12.0*slot.k).max(2.0),q)*s).min(side*0.5);
+        let tile=rounded(rect(pad,top,pad+side,top+side),r);
         if let Some((bitmap, brush)) = &self.cover {
             let source = bitmap.GetSize();
-            let scaled = side*a.zoom.value;
-            let inset = (side-scaled)*0.5;
+            let inset=((side-side*a.zoom.value)*0.5).round();
+            let scaled=side-2.0*inset;
             let zoom = (scaled/source.width).max(scaled/source.height);
             brush.SetTransform(&Matrix3x2 { M11: zoom, M12: 0.0, M21: 0.0, M22: zoom,
-                M31: pad+(side-source.width*zoom)*0.5, M32: pad+(side-source.height*zoom)*0.5 });
+                M31: pad+(side-source.width*zoom)*0.5, M32: top+(side-source.height*zoom)*0.5 });
             brush.SetOpacity(a.cover.value);
             let radius = r*a.zoom.value;
-            self.rt.FillRoundedRectangle(&rounded(rect(pad+inset,pad+inset,pad+side-inset,pad+side-inset),radius), brush);
+            self.rt.FillRoundedRectangle(&rounded(rect(pad+inset,top+inset,pad+side-inset,top+side-inset),radius), brush);
             self.ink.SetColor(&rgba(0xffffff,0.06));
-            self.rt.DrawRoundedRectangle(&rounded(rect(pad+inset+0.5,pad+inset+0.5,pad+side-inset-0.5,pad+side-inset-0.5),
+            self.rt.DrawRoundedRectangle(&rounded(rect(pad+inset+0.5,top+inset+0.5,pad+side-inset-0.5,top+side-inset-0.5),
                 (radius-0.5).max(0.0)), &self.ink, 1.0, None);
         } else {
             self.fill(&tile, 0xffffff, 0.05);
-            self.text("\u{E8D6}", &fonts.note, tile.rect, c.artist_color, 0.55);
+            let z=(side/(72.0*s)).clamp(0.5,1.0);
+            self.rt.SetTransform(&transform(z,pad,top));
+            self.text("\u{E8D6}", &fonts.note, rect(0.0,0.0,side/z,side/z), c.artist_color, 0.55);
         }
+        self.rt.SetTransform(&transform(1.0,0.0,0.0));
+        if ac>0.001 {
+            let island=c.dock_mode==DockMode::Island;
+            let dx=pad+side-32.0*s;
+            let cy=if island {top+side*0.5} else {top+side-8.0*s};
+            if island {
+                if let Some((_,layout))=&self.island_title {
+                    self.ink.SetColor(&rgba(c.title_color,ac));
+                    self.rt.DrawTextLayout(D2D_POINT_2F{x:44.0*s+dx,y:cy-title_h*0.5},layout,&self.ink,D2D1_DRAW_TEXT_OPTIONS_CLIP);
+                }
+            }
+            if media.is_some() {
+                let cx=if island {158.0*s+dx} else {pad+side-8.0*s};
+                let circle=|rad:f32,color,alpha| {
+                    self.ink.SetColor(&rgba(color,alpha*ac));
+                    self.rt.FillEllipse(&D2D1_ELLIPSE{point:D2D_POINT_2F{x:cx,y:cy},radiusX:rad*s,radiusY:rad*s},&self.ink);
+                };
+                let dot=a.dot.value;
+                if island && c.spectrum_enabled {
+                    for (j,bands) in a.bands.chunks_exact(3).enumerate() {
+                        let height=2.0+(bands.iter().map(|b|b.value).fold(2.0,f32::max)-2.0)*0.6;
+                        let x=((151.0+4.0*j as f32)*s+dx).round();
+                        self.fill(&rounded(rect(x,(cy-height*s*0.5).round(),x+(2.0*s).round(),(cy+height*s*0.5).round()),s),c.accent_color,0.62*ac*dot);
+                    }
+                    circle(2.0,c.artist_color,0.45*(1.0-dot));
+                } else {
+                    if !island {circle(5.0,c.bg_color,c.bg_alpha as f32/255.0);}
+                    circle(4.0,c.accent_color,0.14*dot);
+                    let off=rgba(c.artist_color,0.45);
+                    let on=rgba(c.accent_color,0.95);
+                    self.ink.SetColor(&D2D1_COLOR_F{r:lerp(off.r,on.r,dot),g:lerp(off.g,on.g,dot),b:lerp(off.b,on.b,dot),a:ac*lerp(off.a,on.a,dot)});
+                    self.rt.FillEllipse(&D2D1_ELLIPSE{point:D2D_POINT_2F{x:cx,y:cy},radiusX:2.0*s,radiusY:2.0*s},&self.ink);
+                }
+            }
+        }
+        if ae<=0.001 {return self.rt.EndDraw(None,None);}
+        self.rt.SetTransform(&transform(g.k,g.ox*s,g.oy*s));
+        self.ink.SetOpacity(ae);
         let artist = media.map_or("等待媒体播放", |m| if m.artist.is_empty() { &m.app } else { &m.artist });
         self.text(artist, &fonts.artist, rect(left,artist_top,right,artist_bottom), c.artist_color,1.0);
         if let Some(title) = &self.title {
@@ -406,7 +498,7 @@ impl Target {
             let scale = 1.0-0.06*down;
             let cx = (area.left+area.right)*0.5;
             let cy = (area.top+area.bottom)*0.5;
-            self.rt.SetTransform(&Matrix3x2 { M11:scale,M12:0.0,M21:0.0,M22:scale,M31:cx*(1.0-scale),M32:cy*(1.0-scale) });
+            self.rt.SetTransform(&Matrix3x2 { M11:g.k*scale,M12:0.0,M21:0.0,M22:g.k*scale,M31:g.ox*s+g.k*cx*(1.0-scale),M32:g.oy*s+g.k*cy*(1.0-scale) });
             if media.is_some() { self.fill(&rounded(area,8.0*s),0xffffff,0.06*hv+0.04*down); }
             let (glyph,font,alpha) = match button {
                 ControlButton::Previous => ("\u{E892}", &fonts.icon,0.62*(1.0+0.6*hv)),
@@ -416,6 +508,7 @@ impl Target {
             self.text(glyph,font,area,c.accent_color,if media.is_none() {0.22} else {alpha});
         }
         self.rt.SetTransform(&Matrix3x2 { M11:1.0,M12:0.0,M21:0.0,M22:1.0,M31:0.0,M32:0.0 });
+        self.ink.SetOpacity(1.0);
         self.rt.EndDraw(None, None)
     }
 }
@@ -446,6 +539,7 @@ unsafe fn font(factory: &IDWriteFactory, family: PCWSTR, size: f32, weight: DWRI
 
 pub(crate) struct Renderer {
     animation: Animation,
+    morph:Spring,
     target: Target,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
@@ -456,7 +550,7 @@ pub(crate) struct Renderer {
 }
 
 impl Renderer {
-    pub unsafe fn new() -> Result<Self> {
+    pub unsafe fn new(initial:f32) -> Result<Self> {
         let apartment = Apartment::enter()?;
         let factory = D2D1CreateFactory::<ID2D1Factory>(D2D1_FACTORY_TYPE_SINGLE_THREADED, None)?;
         let write = DWriteCreateFactory::<IDWriteFactory>(DWRITE_FACTORY_TYPE_SHARED)?;
@@ -469,11 +563,13 @@ impl Renderer {
         }
         let icon_family = if exists.as_bool() { w!("Segoe Fluent Icons") } else { w!("Segoe MDL2 Assets") };
         let target = Target::new(&factory)?;
-        Ok(Self { animation: Animation::new(), target, dib: None, fonts: None, icon_family, factory, write, _apartment: apartment })
+        Ok(Self { animation: Animation::new(), morph:Spring::fixed(initial,Instant::now()), target, dib: None, fonts: None, icon_family, factory, write, _apartment: apartment })
     }
 
+    pub fn morph(&self)->f32 {self.morph.value}
+
     pub unsafe fn paint(&mut self, hwnd: HWND, c: &Config, dpi: u32, media: Option<&MediaSnapshot>,
-        hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<bool> {
+        expanded:bool, hovered: Option<ControlButton>, pressed: Option<ControlButton>) -> Result<bool> {
         let scale = dpi as f32 / 96.0;
         let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
@@ -482,6 +578,7 @@ impl Renderer {
         let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
         if self.fonts.as_ref().map(|f| (f.dpi, &f.family, f.sizes)) != Some((dpi, &c.font_family, sizes)) {
             self.target.title = None;
+            self.target.island_title=None;
             let name = HSTRING::from(c.font_family.as_str());
             let family = PCWSTR(name.as_ptr());
             self.fonts = Some(Fonts { dpi, family: c.font_family.clone(), sizes,
@@ -494,11 +591,14 @@ impl Renderer {
         }
         let (Some(dib), Some(fonts)) = (&self.dib, &self.fonts) else { return Err(Error::from(E_FAIL)); };
         let bounds = RECT { left: 0, top: 0, right: size.cx, bottom: size.cy };
-        let active = self.animation.update(c,media,hovered,pressed);
+        let moving=if c.dock_mode==DockMode::Floating {
+            self.morph=Spring::fixed(1.0,Instant::now()); false
+        } else {self.morph.update(if expanded {1.0} else {0.0},if expanded {24.0} else {18.0},Instant::now())};
+        let active = moving | self.animation.update(c,media,hovered,pressed);
         for attempt in 0..2 {
             let result = self.target.rt.BindDC(dib.dc, &bounds)
                 .and_then(|_| self.target.update_cover(media))
-                .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, &self.write));
+                .and_then(|_| self.target.draw(c, media, fonts, size, scale, &self.animation, self.morph.value, &self.write));
             match result {
                 Err(err) if err.code() == D2DERR_RECREATE_TARGET && attempt == 0 => {
                     self.target = Target::new(&self.factory)?;

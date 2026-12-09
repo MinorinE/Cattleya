@@ -10,6 +10,9 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
 use render::ControlButton;
+use config::DockMode;
+use std::time::{Instant,Duration};
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -30,7 +33,45 @@ static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
+#[derive(Default)]
+struct DockInteraction {
+    inside:bool, hover_expanded:bool, transition:Option<Instant>,
+    peek:f32, last_tick:Option<Instant>, counting:bool,
+    track:Option<(String,String,String)>, initialized:bool,
+}
+impl DockInteraction {
+    fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,bool) {
+        let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
+        if c.dock_mode == DockMode::Floating {
+            self.inside = false;
+            self.hover_expanded = false;
+            self.transition = None;
+            self.counting = false;
+            self.peek = 0.0;
+            return (true, false);
+        }
+        if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
+        if self.counting && m >= 0.95 {self.peek=(self.peek-elapsed).max(0.0);}
+        if inside!=self.inside {
+            self.inside=inside;
+            self.transition=if inside!=self.hover_expanded {
+                Some(now+Duration::from_millis(if inside {150} else {300}))
+            } else {None};
+            if !inside && self.peek>0.0 {self.peek=self.peek.max(0.30);}
+        }
+        if self.transition.is_some_and(|deadline|now>=deadline) {
+            self.hover_expanded=inside;
+            self.transition=None;
+        }
+        self.counting=self.peek>0.0 && m>=0.95 && !inside;
+        (self.hover_expanded || self.peek>0.0,self.transition.is_some() || (self.peek>0.0 && !inside))
+    }
+}
 thread_local! {
+    static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
+    static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
+    static DRAGGING: Cell<bool> = const {Cell::new(false)};
+    static MORPH: Cell<f32> = const {Cell::new(1.0)};
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
     static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
     static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
@@ -136,7 +177,40 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let config = CONFIG.with(|slot| slot.borrow().clone());
-    let (_, media) = smtc::latest_snapshot();
+    let (generation, media) = smtc::latest_snapshot();
+    let mut cursor=POINT::default();
+    let inside=config.dock_mode!=DockMode::Floating && !config.click_through &&
+        GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
+        contains(&config,dpi,cursor.x,cursor.y);
+    if inside && !DOCK.with(|slot| slot.borrow().inside) {
+        let mut track = TRACKMOUSEEVENT {
+            cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
+            dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default()
+        };
+        let _ = TrackMouseEvent(&mut track);
+    }
+    if config.dock_mode != DockMode::Floating {
+        HOVER.set(if inside && media.is_some() {
+            render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y)
+        } else { None });
+    }
+    let (expanded,pending)=DOCK.with(|slot|{
+        let mut state=slot.borrow_mut();
+        if generation!=0 {
+            if let Some(snapshot)=media.as_ref() {
+                let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
+                if changed {
+                    if state.initialized && config.dock_mode!=DockMode::Floating && config.peek_on_track_change {
+                        state.peek=config.peek_duration_sec;
+                        state.counting=false;
+                    }
+                    state.track=Some((snapshot.app.clone(),snapshot.title.clone(),snapshot.artist.clone()));
+                }
+                state.initialized=true;
+            } else {state.track=None;state.peek=0.0;}
+        }
+        state.advance(&config,inside,MORPH.get(),Instant::now())
+    });
     RENDERER.with(|slot| {
         // WIC/COM and Win32 can dispatch another window message during a frame.
         let Ok(mut state) = slot.try_borrow_mut() else {
@@ -144,8 +218,9 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             return Ok(());
         };
         if let Some(renderer) = state.as_mut() {
-            let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), HOVER.get(), PRESS.get());
-            let active = matches!(frame, Ok(true)) && IsWindow(hwnd).as_bool();
+            let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
+            MORPH.set(renderer.morph());
+            let active = (matches!(frame, Ok(true)) || (frame.is_ok() && pending)) && IsWindow(hwnd).as_bool();
             if active && !ANIMATION_TIMER.get() {
                 if SetTimer(hwnd, 1, 33, None) == 0 { return Err(Error::from_win32()); }
                 ANIMATION_TIMER.set(true);
@@ -165,11 +240,13 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
 unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let scale = dpi as f64 / 96.0;
-    SetWindowPos(hwnd, None, (config.x as f64 * scale).round() as i32,
-        (config.y as f64 * scale).round() as i32, 0, 0,
-        SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
-    let renderer = render::Renderer::new()?;
+    let scale=dpi as f32/96.0;
+    SetWindowPos(hwnd,None,(config.x as f32*scale).round() as i32,(config.y as f32*scale).round() as i32,
+        0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;
+    position(hwnd,config,true)?;
+    let initial=if config.dock_mode==DockMode::Floating {1.0} else {0.0};
+    let renderer = render::Renderer::new(initial)?;
+    MORPH.set(initial);
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     redraw(hwnd)?;
     let dpi = GetDpiForWindow(hwnd);
@@ -290,23 +367,86 @@ unsafe fn install_tray(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-unsafe fn save_position(hwnd: HWND) -> Result<()> {
+unsafe fn monitor_bounds(hwnd:HWND)->Result<MONITORINFO> {
+    let mut mi=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
+    if !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut mi).as_bool() {
+        SystemParametersInfoW(SPI_GETWORKAREA,0,Some((&mut mi.rcWork as *mut RECT).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
+        mi.rcMonitor=mi.rcWork;
+    }
+    Ok(mi)
+}
+
+unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
+    if c.dock_mode==DockMode::Floating && !move_floating {return Ok(());}
+    let dpi=GetDpiForWindow(hwnd);
+    if dpi==0 {return Err(Error::from_win32());}
+    let scale=dpi as f32/96.0;
+    let px=|v:i32|(v as f32*scale).round() as i32;
+    let size=render::physical_size(c,scale);
+    let mi=monitor_bounds(hwnd)?;
+    let work=mi.rcWork;
+    let (x,y)=match c.dock_mode {
+        DockMode::Island=>{
+            let mut tb=RECT::default();
+            if let Err(err)=FindWindowW(w!("Shell_TrayWnd"),None).and_then(|tray|GetWindowRect(tray,&mut tb)) {
+                log(format_args!("WARN taskbar bounds: {err}")); tb=mi.rcMonitor;
+            }
+            (tb.left+px(c.island_offset_x),tb.bottom-px(c.island_offset_y)-size.cy)
+        }
+        DockMode::Floating=>(px(c.x),px(c.y)),
+        mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right-size.cx},
+            px(c.y).clamp(work.top,(work.bottom-size.cy).max(work.top))),
+    };
+    SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)
+}
+
+unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     let mut bounds = RECT::default();
     GetWindowRect(hwnd, &mut bounds)?;
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
-    let (x, y) = (logical(bounds.left), logical(bounds.top));
+    let mut c=CONFIG.with(|slot|slot.borrow().clone());
+    if snap {
+        let work=monitor_bounds(hwnd)?.rcWork;
+        let threshold = (c.edge_snap_distance as f32 * dpi as f32 / 96.0).round() as i32;
+        let near_left = bounds.left <= work.left.saturating_add(threshold);
+        let near_right = bounds.right >= work.right.saturating_sub(threshold);
+        c.dock_mode = if !c.edge_snap_enabled {
+            DockMode::Floating
+        } else {
+            match (near_left, near_right) {
+                (true, true) if bounds.right.abs_diff(work.right) < bounds.left.abs_diff(work.left) => DockMode::MiniRight,
+                (true, _) => DockMode::MiniLeft,
+                (false, true) => DockMode::MiniRight,
+                (false, false) => DockMode::Floating,
+            }
+        };
+        c.y=logical(bounds.top);
+        position(hwnd,&c,false)?;
+        GetWindowRect(hwnd,&mut bounds)?;
+    }
+    let mode = c.dock_mode;
+    let x = logical(bounds.left);
+    let y = logical(bounds.top);
     CONFIG.with(|slot| {
         let mut c = slot.borrow_mut();
-        c.x = x;
-        c.y = y;
+        c.dock_mode = mode;
+        if mode == DockMode::Floating { c.x = x; }
+        if mode != DockMode::Island { c.y = y; }
     });
-    config::update_keys(&[("x", &x.to_string()), ("y", &y.to_string())]);
+    match mode {
+        DockMode::Island => config::update_keys(&[("dock_mode", mode.as_str())]),
+        DockMode::MiniLeft | DockMode::MiniRight =>
+            config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
+        DockMode::Floating =>
+            config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
+    }
     Ok(())
 }
 
 unsafe fn clear_pointer(hwnd: HWND) {
+    MINI_PRESS.set(None);
     HOVER.set(None);
     PRESS.set(None);
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -337,7 +477,10 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 { return Err(Error::from_win32()); }
         let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
-        SetWindowPos(hwnd, None, physical(c.x), physical(c.y), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
+        if c.dock_mode!=DockMode::Island {
+            SetWindowPos(hwnd,None,physical(c.x),physical(c.y),0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER)?;
+        }
+        position(hwnd,&c,true)?;
         if GetDpiForWindow(hwnd) == dpi { break; }
     }
     redraw(hwnd)
@@ -349,7 +492,14 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
     let locked = CONFIG.with(|slot| slot.borrow().click_through);
+    let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
+        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini"))];
     let choice = (|| -> Result<i32> {
+        let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
+        for (i,(item,label)) in modes.iter().enumerate() {
+            AppendMenuW(popup,MF_STRING|if *item==mode {MF_CHECKED} else {MF_UNCHECKED},10+i,*label)?;
+        }
+        AppendMenuW(popup,MF_SEPARATOR,0,None)?;
         AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
         let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
@@ -361,6 +511,38 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(popup)?;
     match choice? {
+        id @ 10..=13=>{
+            let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            c.dock_mode = modes[(id-10) as usize].0;
+            let floating = c.dock_mode == DockMode::Floating;
+            if floating && c.edge_snap_enabled {
+                let dpi = GetDpiForWindow(hwnd);
+                if dpi == 0 { return Err(Error::from_win32()); }
+                let scale = dpi as f32 / 96.0;
+                let size = render::physical_size(&c, scale);
+                let work = monitor_bounds(hwnd)?.rcWork;
+                let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
+                let margin = threshold.saturating_add(8);
+                let min_x = work.left.saturating_add(margin);
+                let max_x = work.right.saturating_sub(size.cx).saturating_sub(margin).max(min_x);
+                let x = ((c.x as f32 * scale).round() as i32).clamp(min_x, max_x);
+                let scale = f64::from(scale);
+                let first = (f64::from(min_x) / scale).ceil();
+                let last = (f64::from(max_x) / scale).floor();
+                let logical = (f64::from(x) / scale).round();
+                c.x = if first <= last { logical.clamp(first, last) } else { logical } as i32;
+            }
+            DOCK.with(|slot| {
+                let mut dock = slot.borrow_mut();
+                dock.hover_expanded = false;
+                dock.transition = None;
+                dock.inside = false;
+            });
+            position(hwnd, &c, floating)?;
+            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            save_position(hwnd, false)?;
+            redraw(hwnd)?;
+        }
         1 => reload(hwnd)?,
         2 => {
             let locked = !locked;
@@ -376,16 +558,50 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
+fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
+    let s = dpi as f32 / 96.0;
+    let r = render::card_rect(c, MORPH.get(), s);
+    if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
+    let rad = c.corner_radius.min((r.right-r.left) as f32 / (2.0*s))
+        .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
+    // Measure from the pixel center to the nearest straight-sided interior.
+    let edge_x = (x-r.left).min(r.right-1-x) as f32 + 0.5;
+    let edge_y = (y-r.top).min(r.bottom-1-y) as f32 + 0.5;
+    let dx = (rad-edge_x).max(0.0);
+    let dy = (rad-edge_y).max(0.0);
+    dx*dx + dy*dy <= rad*rad
+}
+unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
+    CONFIG.with(|s|contains(&s.borrow(),GetDpiForWindow(hwnd),l.0 as i16 as i32,(l.0>>16) as i16 as i32))
+}
+unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
+    let c=CONFIG.with(|slot|slot.borrow().clone());
+    if !DRAGGING.get() {position(hwnd,&c,false)?;}
+    redraw(hwnd)
+}
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
-    if smtc::latest_snapshot().1.is_none() { return None; }
+    if !on_card(hwnd,lparam) || smtc::latest_snapshot().1.is_none() { return None; }
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let dpi = GetDpiForWindow(hwnd);
-    CONFIG.with(|slot| render::hit_test(&slot.borrow(), dpi, x, y))
+    CONFIG.with(|slot| render::hit_test(&slot.borrow(), dpi,MORPH.get(), x, y))
+}
+
+unsafe fn drag_card(hwnd: HWND) {
+    MINI_PRESS.set(None);
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    DRAGGING.set(true);
+    SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
+    DRAGGING.set(false);
+    if IsWindow(hwnd).as_bool() {
+        warn("save position", save_position(hwnd, true));
+        warn("snap redraw", redraw(hwnd));
+    }
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if message != 0 && message == TASKBAR_CREATED.get() {
+        warn("taskbar position",reposition_dock(hwnd));
         if let Some(tray) = TRAY.get() {
             if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray re-registration failed")); }
         }
@@ -397,31 +613,54 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_MOUSEMOVE => {
+            if let Some(origin) = MINI_PRESS.get() {
+                let mut point = POINT::default();
+                if GetCursorPos(&mut point).is_ok() &&
+                    ((point.x-origin.x).abs() >= GetSystemMetrics(SM_CXDRAG).max(1) ||
+                     (point.y-origin.y).abs() >= GetSystemMetrics(SM_CYDRAG).max(1)) {
+                    drag_card(hwnd);
+                    return LRESULT(0);
+                }
+            }
             let mut track = TRACKMOUSEEVENT { cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
                 dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
             let _ = TrackMouseEvent(&mut track);
             let button = button_at(hwnd, lparam);
-            if HOVER.replace(button) != button { warn("hover", redraw(hwnd)); }
+            if HOVER.replace(button) != button || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("hover", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_MOUSELEAVE_MSG => {
-            if HOVER.take().is_some() { warn("mouse leave", redraw(hwnd)); }
+            if HOVER.take().is_some() || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("mouse leave", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
+            if !on_card(hwnd,lparam) {return LRESULT(0);}
+            let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
+            if mode!=DockMode::Floating && MORPH.get()<0.90 {
+                DOCK.with(|slot|{let mut d=slot.borrow_mut();d.hover_expanded=true;d.transition=None;});
+                if matches!(mode, DockMode::MiniLeft | DockMode::MiniRight) {
+                    let mut point = POINT::default();
+                    if GetCursorPos(&mut point).is_ok() {
+                        SetCapture(hwnd);
+                        MINI_PRESS.set(Some(point));
+                    }
+                }
+                warn("expand",redraw(hwnd));return LRESULT(0);
+            }
             if let Some(button) = button_at(hwnd, lparam) {
                 SetCapture(hwnd);
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else {
-                let _ = ReleaseCapture();
-                SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0));
-                if IsWindow(hwnd).as_bool() { warn("save position", save_position(hwnd)); }
+            } else if mode!=DockMode::Island {
+                drag_card(hwnd);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if MINI_PRESS.take().is_some() && GetCapture()==hwnd {
+                let _=ReleaseCapture();
+            }
             if let Some(pressed) = PRESS.take() {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 let hit = button_at(hwnd, lparam);
@@ -441,6 +680,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
+            MINI_PRESS.set(None);
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             return LRESULT(0);
         }
@@ -461,8 +701,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
+        WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            warn("display position",reposition_dock(hwnd));return LRESULT(0);
+        }
         WM_APP_DPI_REDRAW => {
-            if let Err(err) = redraw(hwnd) { log(format_args!("WARN DPI redraw: {err}")); }
+            if let Err(err) = reposition_dock(hwnd) { log(format_args!("WARN DPI redraw: {err}")); }
             return LRESULT(0);
         }
         WM_APP_MEDIA_UPDATE => {
@@ -472,7 +715,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
             return LRESULT(0);
         }
-        WM_RBUTTONUP => { warn("card menu", menu(hwnd)); return LRESULT(0); }
+        WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
