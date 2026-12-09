@@ -1,5 +1,6 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
+mod audio;
 mod config;
 mod render;
 mod smtc;
@@ -30,6 +31,7 @@ const WM_APP_TRAY: u32 = WM_APP + 3;
 const WM_MOUSELEAVE_MSG: u32 = 0x02A3;
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 thread_local! {
+    static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
     static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
     static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
     static ANIMATION_TIMER: Cell<bool> = const { Cell::new(false) };
@@ -180,9 +182,23 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
     WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
+    match audio::start() {
+        Ok(handle) => AUDIO.with(|slot| *slot.borrow_mut() = Some(handle)),
+        Err(err) => log(format_args!("WARN audio worker: {err}")),
+    }
+    sync_audio();
     let result = install_tray(hwnd).and_then(|_| dispatch_messages());
+    if let Some(handle) = AUDIO.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     result
+}
+
+fn sync_audio() {
+    let active = CONFIG.with(|slot| slot.borrow().spectrum_enabled)
+        && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
+    AUDIO.with(|slot| {
+        if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
+    });
 }
 
 unsafe fn dispatch_messages() -> Result<()> {
@@ -312,6 +328,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     clear_pointer(hwnd);
     set_click_through(hwnd, c.click_through)?;
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    sync_audio();
     WORKER.with(|slot| {
         if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
     });
@@ -449,6 +466,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_APP_MEDIA_UPDATE => {
+            sync_audio();
             smtc::log_update(wparam.0 as u64);
             if let Some(tray) = TRAY.get() { notify(hwnd, tray, NIM_MODIFY); }
             if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }

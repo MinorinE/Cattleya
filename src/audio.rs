@@ -1,0 +1,282 @@
+use std::sync::{Arc, Condvar, Mutex, MutexGuard};
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Media::Audio::*;
+use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
+use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
+use windows::Win32::System::Com::*;
+
+const N: usize = 1024;
+const BANDS: usize = 12;
+static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
+
+pub(crate) fn levels() -> [f32; 12] {
+    std::array::from_fn(|i| f32::from_bits(LEVELS[i].load(Ordering::Relaxed)))
+}
+
+fn publish(values: [f32; BANDS]) {
+    for (slot, value) in LEVELS.iter().zip(values) {
+        slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+}
+
+#[derive(Default)]
+struct State { active: bool, quit: bool, generation: u64 }
+
+#[derive(Default)]
+struct Control { state: Mutex<State>, wake: Condvar }
+
+impl Control {
+    fn lock(&self) -> MutexGuard<'_, State> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn delay(&self, generation: u64, ms: u64) {
+        let state = self.lock();
+        if state.generation == generation && !state.quit {
+            drop(self.wake.wait_timeout(state, Duration::from_millis(ms)));
+        }
+    }
+
+    fn running(&self, generation: u64) -> bool {
+        let state = self.lock();
+        !state.quit && state.active && state.generation == generation
+    }
+}
+
+pub(crate) struct Handle { control: Arc<Control>, worker: JoinHandle<()> }
+
+impl Handle {
+    pub(crate) fn set_active(&self, active: bool) {
+        let mut state = self.control.lock();
+        if state.active != active {
+            state.active = active;
+            state.generation = state.generation.wrapping_add(1);
+            self.control.wake.notify_one();
+        }
+    }
+
+    pub(crate) fn shutdown(self) {
+        self.control.lock().quit = true;
+        self.control.wake.notify_one();
+        let _ = self.worker.join();
+    }
+}
+
+pub(crate) fn start() -> std::io::Result<Handle> {
+    let control = Arc::new(Control::default());
+    let shared = control.clone();
+    let worker = thread::Builder::new().name("WASAPI loopback".into()).spawn(move || unsafe {
+        if let Err(err) = CoInitializeEx(None, COINIT_MULTITHREADED).ok() {
+            crate::log(format_args!("WARN audio COM initialization: {err}"));
+            return;
+        }
+        let _apartment = Apartment;
+        let mut warned = false;
+        loop {
+            let mut state = shared.lock();
+            while !state.active && !state.quit {
+                state = shared.wake.wait(state).unwrap_or_else(|e| e.into_inner());
+            }
+            if state.quit { break; }
+            let generation = state.generation;
+            drop(state);
+            let result = capture(&shared, generation, &mut warned);
+            publish([0.0; BANDS]);
+            if let Err(err) = result {
+                if !warned { crate::log(format_args!("WARN loopback capture: {err}")); }
+                warned = true;
+                shared.delay(generation, 500);
+            }
+        }
+    })?;
+    Ok(Handle { control, worker })
+}
+
+struct Apartment;
+impl Drop for Apartment {
+    fn drop(&mut self) { unsafe { CoUninitialize() } }
+}
+
+struct TaskMem<T>(*mut T);
+impl<T> Drop for TaskMem<T> {
+    fn drop(&mut self) { unsafe { CoTaskMemFree(Some(self.0.cast())) } }
+}
+
+struct Started(IAudioClient);
+impl Drop for Started {
+    fn drop(&mut self) { unsafe { let _ = self.0.Stop(); } }
+}
+
+struct Packet<'a> { capture: &'a IAudioCaptureClient, frames: u32 }
+impl Drop for Packet<'_> {
+    fn drop(&mut self) { unsafe { let _ = self.capture.ReleaseBuffer(self.frames); } }
+}
+
+unsafe fn endpoint_id(device: &IMMDevice) -> Result<Vec<u16>> {
+    let id = device.GetId()?;
+    let _memory = TaskMem(id.0);
+    Ok(id.as_wide().to_vec())
+}
+
+unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Result<()> {
+    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let id = endpoint_id(&device)?;
+    let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
+    let mix = TaskMem(client.GetMixFormat()?);
+    let format = Format::parse(mix.0)?;
+    client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 1_000_000,
+        0, mix.0, None)?;
+    let packets: IAudioCaptureClient = client.GetService()?;
+    let mut fft = Spectrum::new(format.rate);
+    if !control.running(generation) { return Ok(()); }
+    client.Start()?;
+    let _started = Started(client);
+    let mut checked = Instant::now();
+    let mut last_audio = checked;
+    while control.running(generation) {
+        if checked.elapsed() >= Duration::from_secs(1) {
+            if endpoint_id(&devices.GetDefaultAudioEndpoint(eRender, eConsole)?)? != id { break; }
+            checked = Instant::now();
+        }
+        while control.running(generation) && packets.GetNextPacketSize()? != 0 {
+            let mut data = std::ptr::null_mut();
+            let (mut frames, mut flags) = (0, 0);
+            packets.GetBuffer(&mut data, &mut frames, &mut flags, None, None)?;
+            let _packet = Packet { capture: &packets, frames };
+            if (flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 {
+                fft.used = 0;
+            } else if frames != 0 && !data.is_null() {
+                let len = (frames as usize).checked_mul(format.stride)
+                    .filter(|n| *n <= isize::MAX as usize).ok_or(E_INVALIDARG)?;
+                let bytes = std::slice::from_raw_parts(data, len);
+                for frame in bytes.chunks_exact(format.stride) {
+                    fft.push(format.mono(frame));
+                }
+                last_audio = Instant::now();
+            }
+        }
+        if last_audio.elapsed() > Duration::from_millis(80) {
+            fft.used = 0;
+            publish(levels().map(|v| if v < 0.002 { 0.0 } else { v * 0.78 }));
+        }
+        *warned = false;
+        control.delay(generation, 16);
+    }
+    Ok(())
+}
+
+struct Format { float: bool, width: usize, channels: usize, stride: usize, rate: u32 }
+
+impl Format {
+    unsafe fn parse(ptr: *const WAVEFORMATEX) -> Result<Self> {
+        let header = ptr.read_unaligned();
+        let mut tag = u32::from(header.wFormatTag);
+        if tag == WAVE_FORMAT_EXTENSIBLE {
+            if header.cbSize < 22 { return Err(E_INVALIDARG.into()); }
+            let subtype = (*ptr.cast::<WAVEFORMATEXTENSIBLE>()).SubFormat;
+            tag = if subtype == KSDATAFORMAT_SUBTYPE_PCM { WAVE_FORMAT_PCM }
+                else if subtype == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT { WAVE_FORMAT_IEEE_FLOAT }
+                else { return Err(E_INVALIDARG.into()); };
+        }
+        let bits = header.wBitsPerSample;
+        let float = match (tag, bits) {
+            (WAVE_FORMAT_PCM, 8 | 16 | 24 | 32) => false,
+            (WAVE_FORMAT_IEEE_FLOAT, 32 | 64) => true,
+            _ => return Err(Error::new(E_INVALIDARG, "Unsupported loopback mix format")),
+        };
+        let width = usize::from(bits / 8);
+        let channels = usize::from(header.nChannels);
+        let stride = usize::from(header.nBlockAlign);
+        let rate = header.nSamplesPerSec;
+        if channels == 0 || stride < width * channels || rate == 0 { return Err(E_INVALIDARG.into()); }
+        Ok(Self { float, width, channels, stride, rate })
+    }
+
+    fn mono(&self, frame: &[u8]) -> f32 {
+        let mut sum = 0.0;
+        for bytes in frame.chunks_exact(self.width).take(self.channels) {
+            let sample = match (self.float, bytes) {
+                (true, &[a,b,c,d]) => f32::from_le_bytes([a,b,c,d]),
+                (true, &[a,b,c,d,e,f,g,h]) => f64::from_le_bytes([a,b,c,d,e,f,g,h]) as f32,
+                (false, &[a]) => (a as f32 - 128.0) / 128.0,
+                (false, &[a,b]) => i16::from_le_bytes([a,b]) as f32 / 32768.0,
+                (false, &[a,b,c]) => i32::from_le_bytes([0,a,b,c]) as f32 / 2147483648.0,
+                (false, &[a,b,c,d]) => i32::from_le_bytes([a,b,c,d]) as f32 / 2147483648.0,
+                _ => 0.0,
+            };
+            if sample.is_finite() { sum += sample.clamp(-1.0, 1.0); }
+        }
+        sum / self.channels as f32
+    }
+}
+
+struct Spectrum {
+    samples: [f32; N],
+    used: usize,
+    window: [f32; N],
+    edges: [usize; BANDS + 1],
+}
+
+impl Spectrum {
+    fn new(rate: u32) -> Self {
+        let window = std::array::from_fn(|i| {
+            0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (N-1) as f32).cos()
+        });
+        let bin = rate as f32 / N as f32;
+        let limit = ((14000.0 / bin).floor() as usize + 1).min(N/2 + 1);
+        let mut edges = [0; BANDS + 1];
+        for i in 0..BANDS {
+            let hz = 40.0 * 350.0_f32.powf(i as f32 / BANDS as f32);
+            let first = if i == 0 { 1 } else { edges[i-1] + 1 };
+            edges[i] = ((hz / bin).ceil() as usize).max(first).min(limit);
+        }
+        edges[BANDS] = limit;
+        Self { samples: [0.0; N], used: 0, window, edges }
+    }
+
+    fn push(&mut self, sample: f32) {
+        self.samples[self.used] = sample;
+        self.used += 1;
+        if self.used != N { return; }
+        self.used = 0;
+        let mean = self.samples.iter().sum::<f32>() / N as f32;
+        let mut re = [0.0; N];
+        let mut im = [0.0; N];
+        for i in 0..N {
+            let reversed = i.reverse_bits() >> (usize::BITS - N.trailing_zeros());
+            re[reversed] = (self.samples[i] - mean) * self.window[i];
+        }
+        let mut span = 2;
+        while span <= N {
+            let half = span / 2;
+            let (sin, cos) = (-std::f32::consts::TAU / span as f32).sin_cos();
+            let (mut wr, mut wi) = (1.0, 0.0);
+            for j in 0..half {
+                for a in (j..N).step_by(span) {
+                    let b = a + half;
+                    let tr = wr * re[b] - wi * im[b];
+                    let ti = wi * re[b] + wr * im[b];
+                    re[b] = re[a] - tr;
+                    im[b] = im[a] - ti;
+                    re[a] += tr;
+                    im[a] += ti;
+                }
+                (wr, wi) = (wr*cos - wi*sin, wi*cos + wr*sin);
+            }
+            span *= 2;
+        }
+        publish(std::array::from_fn(|i| {
+            let peak = (self.edges[i]..self.edges[i+1])
+                .map(|k| re[k]*re[k] + im[k]*im[k]).fold(0.0, f32::max);
+            // Correct Hann coherent gain and use the strongest bin in each band.
+            let amplitude = peak.sqrt() * 4.0 / N as f32;
+            let db = 20.0 * amplitude.max(1e-9).log10() + 0.55 * i as f32;
+            ((db + 56.0) / 42.0).clamp(0.0, 1.0)
+        }));
+    }
+}

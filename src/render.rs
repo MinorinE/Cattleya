@@ -147,7 +147,7 @@ impl Spring {
 }
 
 struct Animation {
-    epoch: Instant, last_sample: Instant, track: Option<(String,String,String,String,u64)>,
+    last_sample: Instant, track: Option<(String,String,String,String,u64)>,
     playing: bool, cover: Spring, zoom: Spring, dot: Spring, glyph: Spring,
     bar: Spring, progress: f32, hover: [Spring;3], press: [Spring;3], bands: [Spring;12],
 }
@@ -156,7 +156,7 @@ impl Animation {
     fn new() -> Self {
         let now = Instant::now();
         let fixed = |v| Spring::fixed(v, now);
-        Self { epoch: now, last_sample: now, track: None, playing: false, cover: fixed(1.0),
+        Self { last_sample: now, track: None, playing: false, cover: fixed(1.0),
             zoom: fixed(1.0), dot: fixed(0.0), glyph: fixed(1.0), bar: fixed(0.0), progress: 0.0,
             hover: [fixed(0.0);3], press: [fixed(0.0);3], bands: [fixed(2.0);12] }
     }
@@ -199,13 +199,11 @@ impl Animation {
         }
         let sample = now.duration_since(self.last_sample).as_millis() >= 33;
         if sample { self.last_sample = now; }
-        let t = now.duration_since(self.epoch).as_secs_f64();
+        let levels = (sample && playing && c.spectrum_enabled).then(crate::audio::levels);
         for (i, band) in self.bands.iter_mut().enumerate() {
             if playing && c.spectrum_enabled {
-                if sample {
-                    let i = i as f64;
-                    let k = 0.30 + 0.70*(t/0.3+i*0.9).sin().abs()*(0.6+0.4*(t/0.8+i*1.7).sin());
-                    let delta = 2.0 + 20.0*k as f32 - band.value;
+                if let Some(levels) = &levels {
+                    let delta = 2.0 + 20.0 * levels[i].clamp(0.0, 1.0) - band.value;
                     *band = Spring::fixed(band.value + delta*if delta > 0.0 {0.30} else {0.10}, now);
                 }
             } else if c.spectrum_enabled {
