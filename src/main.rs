@@ -54,10 +54,13 @@ impl DockInteraction {
         if self.counting && m >= 0.95 {self.peek=(self.peek-elapsed).max(0.0);}
         if inside!=self.inside {
             self.inside=inside;
-            self.transition=if inside!=self.hover_expanded {
-                Some(now+Duration::from_millis(if inside {150} else {300}))
-            } else {None};
+            self.transition=None;
             if !inside && self.peek>0.0 {self.peek=self.peek.max(0.30);}
+        }
+        if inside == self.hover_expanded {
+            self.transition = None;
+        } else if self.transition.is_none() {
+            self.transition = Some(now + Duration::from_millis(if inside { 150 } else { 300 }));
         }
         if self.transition.is_some_and(|deadline|now>=deadline) {
             self.hover_expanded=inside;
@@ -658,8 +661,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
-            if MINI_PRESS.take().is_some() && GetCapture()==hwnd {
-                let _=ReleaseCapture();
+            if MINI_PRESS.take().is_some() {
+                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+                if PRESS.get().is_none() { warn("mini release", redraw(hwnd)); }
             }
             if let Some(pressed) = PRESS.take() {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
