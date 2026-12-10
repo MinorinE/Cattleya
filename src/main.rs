@@ -943,6 +943,7 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
             config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
     }
     settings::sync_external();
+    sync_audio();
     Ok(())
 }
 

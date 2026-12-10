@@ -17,8 +17,8 @@ pub(super) fn size(style: MiniStyle) -> (f32, f32) {
     }
 }
 
-pub(super) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
-pub(super) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
+pub(crate) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
+pub(crate) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
 
 #[derive(Clone, Copy)]
 struct Tween {
