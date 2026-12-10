@@ -124,7 +124,7 @@ struct DockInteraction {
 impl DockInteraction {
     fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,bool) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
-        if c.dock_mode == DockMode::Floating {
+        if c.dock_mode.is_free() {
             self.inside = false;
             self.hover_expanded = false;
             self.transition = None;
@@ -273,7 +273,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = CONFIG.with(|slot| slot.borrow().clone());
     let (generation, media) = smtc::latest_snapshot();
     let mut cursor=POINT::default();
-    let inside=config.dock_mode!=DockMode::Floating && !config.click_through &&
+    let inside=!config.dock_mode.is_free() && !config.click_through &&
         GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
         contains(&config,dpi,cursor.x,cursor.y);
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
@@ -283,7 +283,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         let _ = TrackMouseEvent(&mut track);
     }
-    if config.dock_mode != DockMode::Floating {
+    if !config.dock_mode.is_free() {
         HOVER.set(if inside && media.is_some() {
             match render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y) {
                 Some(ControlHit::Playback(button)) => Some(button),
@@ -297,7 +297,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             if let Some(snapshot)=media.as_ref() {
                 let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
                 if changed {
-                    if state.initialized && config.dock_mode!=DockMode::Floating && config.peek_on_track_change {
+                    if state.initialized && !config.dock_mode.is_free() && config.peek_on_track_change {
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
                     }
@@ -345,7 +345,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     SetWindowPos(hwnd,None,(config.x as f32*scale).round() as i32,(config.y as f32*scale).round() as i32,
         0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;
     position(hwnd,config,true)?;
-    let initial=if config.dock_mode==DockMode::Floating {1.0} else {0.0};
+    let initial=if config.dock_mode.is_free() {1.0} else {0.0};
     let renderer = render::Renderer::new(initial)?;
     MORPH.set(initial);
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
@@ -607,7 +607,7 @@ unsafe fn monitor_bounds(hwnd:HWND)->Result<MONITORINFO> {
 }
 
 unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
-    if c.dock_mode==DockMode::Floating && !move_floating {return Ok(());}
+    if c.dock_mode.is_free() && !move_floating {return Ok(());}
     let dpi=GetDpiForWindow(hwnd);
     if dpi==0 {return Err(Error::from_win32());}
     let scale=dpi as f32/96.0;
@@ -627,7 +627,7 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
             mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size.cx) / 2,
             mi.rcMonitor.top,
         ),
-        DockMode::Floating=>(px(c.x),px(c.y)),
+        DockMode::Floating | DockMode::Portrait=>(px(c.x),px(c.y)),
         mode @ (DockMode::MiniLeft | DockMode::MiniRight)=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
             px(c.y).clamp(work.top,work.bottom.saturating_sub(size.cy).max(work.top))),
     };
@@ -643,7 +643,7 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     if dpi == 0 { return Err(Error::from_win32()); }
     let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
     let mut c=CONFIG.with(|slot|slot.borrow().clone());
-    if snap {
+    if snap && c.dock_mode != DockMode::Portrait {
         let work=monitor_bounds(hwnd)?.rcWork;
         let threshold = (c.edge_snap_distance as f32 * dpi as f32 / 96.0).round() as i32;
         let near_left = bounds.left <= work.left.saturating_add(threshold);
@@ -668,14 +668,14 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     CONFIG.with(|slot| {
         let mut c = slot.borrow_mut();
         c.dock_mode = mode;
-        if mode == DockMode::Floating { c.x = x; }
+        if mode.is_free() { c.x = x; }
         if !matches!(mode, DockMode::Island | DockMode::IslandTop) { c.y = y; }
     });
     match mode {
         DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
-        DockMode::Floating =>
+        DockMode::Floating | DockMode::Portrait =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
     }
     settings::sync_external();
@@ -709,7 +709,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         if settings::holds_main() {
             RENDERER.with(|slot| {
                 if let Some(card) = slot.borrow_mut().as_mut() {
-                    card.reset_morph(c.dock_mode == DockMode::Floating);
+                    card.reset_morph(c.dock_mode.is_free());
                     MORPH.set(card.morph());
                 }
             });
@@ -743,7 +743,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let locked = CONFIG.with(|slot| slot.borrow().click_through);
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
-        (DockMode::IslandTop,w!("顶部灵动岛"))];
+        (DockMode::IslandTop,w!("顶部灵动岛")),(DockMode::Portrait,w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -764,7 +764,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     DestroyMenu(popup)?;
     match choice? {
         4 => settings::open(hwnd)?,
-        id @ 10..=14=>{
+        id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
@@ -791,7 +791,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
                 dock.transition = None;
                 dock.inside = false;
             });
-            position(hwnd, &c, floating)?;
+            position(hwnd, &c, c.dock_mode.is_free())?;
             CONFIG.with(|slot| *slot.borrow_mut() = c);
             save_position(hwnd, false)?;
             redraw(hwnd)?;
@@ -816,7 +816,8 @@ fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
     let s = dpi as f32 / 96.0;
     let r = render::card_rect(c, MORPH.get(), s);
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
-    let rad = c.corner_radius.min((r.right-r.left) as f32 / (2.0*s))
+    let radius = if c.dock_mode == DockMode::Portrait { render::PORTRAIT_RADIUS } else { c.corner_radius };
+    let rad = radius.min((r.right-r.left) as f32 / (2.0*s))
         .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
     // Measure from the pixel center to the nearest straight-sided interior.
     let edge_x = (x-r.left).min(r.right-1-x) as f32 + 0.5;
@@ -890,17 +891,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
             let _ = TrackMouseEvent(&mut track);
             let button = button_at(hwnd, lparam);
-            if HOVER.replace(button) != button || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("hover", redraw(hwnd)); }
+            if HOVER.replace(button) != button || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("hover", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_MOUSELEAVE_MSG => {
-            if HOVER.take().is_some() || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("mouse leave", redraw(hwnd)); }
+            if HOVER.take().is_some() || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("mouse leave", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             if !on_card(hwnd,lparam) {return LRESULT(0);}
             let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
-            if mode!=DockMode::Floating && MORPH.get()<0.90 {
+            if !mode.is_free() && MORPH.get()<0.90 {
                 DOCK.with(|slot|{let mut d=slot.borrow_mut();d.hover_expanded=true;d.transition=None;});
                 if matches!(mode, DockMode::MiniLeft | DockMode::MiniRight) {
                     let mut point = POINT::default();
@@ -923,7 +924,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
+            } else if matches!(mode, DockMode::Floating | DockMode::Portrait | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
             return LRESULT(0);

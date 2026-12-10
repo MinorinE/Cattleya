@@ -1,3 +1,4 @@
+use super::portrait;
 use super::surface::{rect, RectF};
 use crate::config::{Config, DockMode};
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -11,9 +12,14 @@ pub(crate) enum ControlButton {
 }
 
 pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
+    let (w, h) = if c.dock_mode == DockMode::Portrait {
+        (portrait::WIDTH, portrait::HEIGHT)
+    } else {
+        (c.width.max(176) as f32, c.height.max(96) as f32)
+    };
     SIZE {
-        cx: (c.width.max(176) as f32 * scale).round() as i32,
-        cy: (c.height.max(96) as f32 * scale).round() as i32,
+        cx: (w * scale).round() as i32,
+        cy: (h * scale).round() as i32,
     }
 }
 
@@ -42,6 +48,14 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
         MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
         MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
         Floating => rect(0.0, 0.0, w, h),
+        Portrait => return Geometry {
+            card: rect(0.0, 0.0, portrait::WIDTH, portrait::HEIGHT),
+            r_top: portrait::RADIUS,
+            r_bottom: portrait::RADIUS,
+            k: 1.0,
+            ox: 0.0,
+            oy: 0.0,
+        },
     };
     let card = rect(
         lerp(folded.left, 0.0, m),
@@ -54,12 +68,12 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     let ox = match c.dock_mode {
         IslandTop => card.left + (cw - w * k) * 0.5,
         MiniRight => card.right - w * k,
-        Floating | Island | MiniLeft => card.left,
+        Floating | Portrait | Island | MiniLeft => card.left,
     };
     let oy = match c.dock_mode {
         Island => card.bottom - h * k,
         IslandTop => 0.0,
-        Floating | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
+        Floating | Portrait | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
     };
     let radius = c.corner_radius.min(cw * 0.5).min(ch * 0.5);
     Geometry {
@@ -116,6 +130,9 @@ pub(crate) enum ControlHit {
 
 pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlHit> {
     let scale = dpi as f32 / 96.0;
+    if c.dock_mode == DockMode::Portrait {
+        return portrait::hit_test(x as f32 / scale, y as f32 / scale);
+    }
     if m < 0.90 {
         return None;
     }

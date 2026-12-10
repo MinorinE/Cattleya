@@ -1,5 +1,6 @@
 mod animation;
 mod layout;
+mod portrait;
 mod surface;
 mod text;
 
@@ -19,6 +20,7 @@ use self::text::{font, Fonts};
 
 pub(crate) use self::animation::{Pace, Spring};
 pub(crate) use self::layout::{card_rect, hit_test, physical_size, ControlButton, ControlHit};
+pub(crate) use self::portrait::RADIUS as PORTRAIT_RADIUS;
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
 
@@ -42,6 +44,7 @@ impl Drop for Apartment {
 }
 
 struct TitleMask {
+    portrait: bool,
     text: String,
     room: f32,
     height: f32,
@@ -165,6 +168,16 @@ impl Cache {
         write: &IDWriteFactory2,
         origin: Option<(f32, f32)>,
     ) -> Result<()> {
+        let (ox, oy) = origin.unwrap_or_default();
+        if origin.is_none() {
+            surf.clear();
+        }
+        surf.set_opacity(1.0);
+        surf.set_transform(1.0, ox, oy);
+        if c.dock_mode == DockMode::Portrait {
+            return self.draw_portrait(surf, c, media, fonts, s, a, write, (ox, oy));
+        }
+
         let (w, h) = (size.cx as f32, size.cy as f32);
         let g = geometry(c, m);
         let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
@@ -196,7 +209,7 @@ impl Cache {
         } else if !self
             .title
             .as_ref()
-            .is_some_and(|t| t.text == title && t.room == room && t.height == title_h)
+            .is_some_and(|t| !t.portrait && t.text == title && t.room == room && t.height == title_h)
         {
             let text: Vec<_> = title.encode_utf16().collect();
             let layout = write.CreateTextLayout(&text, &fonts.title, room, title_h)?;
@@ -211,6 +224,7 @@ impl Cache {
             };
             let mask = rasterize_layout(write, &layout, room, title_h)?;
             self.title = Some(TitleMask {
+                portrait: false,
                 text: title.to_owned(),
                 room,
                 height: title_h,
@@ -230,12 +244,6 @@ impl Cache {
             self.island_title = Some((title.to_owned(), title_h, mask));
         }
 
-        let (ox, oy) = origin.unwrap_or_default();
-        if origin.is_none() {
-            surf.clear();
-        }
-        surf.set_opacity(1.0);
-        surf.set_transform(1.0, ox, oy);
         let bg_alpha = c.bg_alpha as f32 / 255.0;
         if island_top {
             surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, c.bg_color, bg_alpha);
@@ -252,7 +260,7 @@ impl Cache {
             DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
             DockMode::IslandTop => ((lw - 176.0) * 0.5 + 4.0, 4.0, 28.0, 14.0),
             DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
-            DockMode::Floating | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+            DockMode::Floating | DockMode::Portrait | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
         };
         let q = (m / 0.60).clamp(0.0, 1.0);
         let cover_px = |v: f32| {
@@ -439,64 +447,78 @@ impl Cache {
                 );
             }
         }
-        for (i, (button, area)) in buttons(size, s) {
-            let hv = a.hover[i].value;
-            let down = a.press[i].value;
-            let scale = 1.0 - 0.06 * down;
-            let cx = (area.left + area.right) * 0.5;
-            let cy = (area.top + area.bottom) * 0.5;
-            surf.set_transform(
-                g.k * scale,
-                ox + g.ox * s + g.k * cx * (1.0 - scale),
-                oy + g.oy * s + g.k * cy * (1.0 - scale),
-            );
-            if media.is_some() {
-                surf.fill_rounded_rect(area, 8.0 * s, 0xffffff, 0.06 * hv + 0.04 * down);
-            }
-            let (mask, alpha) = match button {
-                ControlButton::Order => {
-                    let mix = a.order_mix.value.clamp(0.0, 1.0);
-                    let enabled = media.is_some_and(|m| m.order.next().is_some());
-                    for (mode, weight) in [(a.previous_order, 1.0 - mix), (a.order, mix)] {
-                        if weight <= 0.0 { continue; }
-                        let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
-                        let (color, alpha) = if !enabled {
-                            (c.accent_color, 0.22)
-                        } else if mode == Some(Order::Sequential) {
-                            (lerp_rgb(c.artist_color, c.accent_color, hv), 0.45 + 0.55 * hv)
-                        } else {
-                            (c.accent_color, 0.62 + 0.38 * hv)
-                        };
-                        let z = scale * (0.92 + 0.08 * weight);
-                        surf.set_transform(g.k * z, ox + g.ox * s + g.k * cx * (1.0 - z),
-                            oy + g.oy * s + g.k * cy * (1.0 - z));
-                        surf.draw_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight);
-                    }
-                    continue;
-                }
-                ControlButton::Previous => (&fonts.prev_mask, 0.62 * (1.0 + 0.6 * hv)),
-                ControlButton::Next => (&fonts.next_mask, 0.62 * (1.0 + 0.6 * hv)),
-                ControlButton::PlayPause => (
-                    if a.playing {
-                        &fonts.pause_mask
-                    } else {
-                        &fonts.play_mask
-                    },
-                    a.glyph.value,
-                ),
-            };
-            surf.draw_mask(
-                mask,
-                area.left,
-                area.top,
-                area,
-                c.accent_color,
-                if media.is_none() { 0.22 } else { alpha },
-            );
-        }
+        draw_controls(surf, c, media, fonts, s, a, (g.k, ox + g.ox * s, oy + g.oy * s), buttons(size, s));
         surf.reset_transform();
         surf.set_opacity(1.0);
         Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_controls(
+    surf: &mut Surface<'_>,
+    c: &Config,
+    media: Option<&MediaSnapshot>,
+    fonts: &Fonts,
+    s: f32,
+    a: &Animation,
+    (k, ox, oy): (f32, f32, f32),
+    buttons: impl Iterator<Item = (usize, (ControlButton, RectF))>,
+) {
+    for (i, (button, area)) in buttons {
+        let hv = a.hover[i].value;
+        let down = a.press[i].value;
+        let scale = 1.0 - 0.06 * down;
+        let cx = (area.left + area.right) * 0.5;
+        let cy = (area.top + area.bottom) * 0.5;
+        surf.set_transform(
+            k * scale,
+            ox + k * cx * (1.0 - scale),
+            oy + k * cy * (1.0 - scale),
+        );
+        if media.is_some() {
+            surf.fill_rounded_rect(area, 8.0 * s, 0xffffff, 0.06 * hv + 0.04 * down);
+        }
+        let (mask, alpha) = match button {
+            ControlButton::Order => {
+                let mix = a.order_mix.value.clamp(0.0, 1.0);
+                let enabled = media.is_some_and(|m| m.order.next().is_some());
+                for (mode, weight) in [(a.previous_order, 1.0 - mix), (a.order, mix)] {
+                    if weight <= 0.0 { continue; }
+                    let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
+                    let (color, alpha) = if !enabled {
+                        (c.accent_color, 0.22)
+                    } else if mode == Some(Order::Sequential) {
+                        (lerp_rgb(c.artist_color, c.accent_color, hv), 0.45 + 0.55 * hv)
+                    } else {
+                        (c.accent_color, 0.62 + 0.38 * hv)
+                    };
+                    let z = scale * (0.92 + 0.08 * weight);
+                    surf.set_transform(k * z, ox + k * cx * (1.0 - z),
+                        oy + k * cy * (1.0 - z));
+                    surf.draw_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight);
+                }
+                continue;
+            }
+            ControlButton::Previous => (&fonts.prev_mask, 0.62 * (1.0 + 0.6 * hv)),
+            ControlButton::Next => (&fonts.next_mask, 0.62 * (1.0 + 0.6 * hv)),
+            ControlButton::PlayPause => (
+                if a.playing {
+                    &fonts.pause_mask
+                } else {
+                    &fonts.play_mask
+                },
+                a.glyph.value,
+            ),
+        };
+        surf.draw_mask(
+            mask,
+            area.left,
+            area.top,
+            area,
+            c.accent_color,
+            if media.is_none() { 0.22 } else { alpha },
+        );
     }
 }
 
@@ -568,7 +590,12 @@ impl Renderer {
 
     unsafe fn ensure_fonts(&mut self, c: &Config, scale: f32) -> Result<()> {
         let scale_bits = scale.to_bits();
-        let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
+        let (title_size, artist_size) = if c.dock_mode == DockMode::Portrait {
+            (portrait::TITLE_SIZE, portrait::ARTIST_SIZE)
+        } else {
+            (c.title_size, c.artist_size)
+        };
+        let sizes = (title_size.to_bits(), artist_size.to_bits());
         if self
             .fonts
             .as_ref()
@@ -581,14 +608,14 @@ impl Renderer {
             let title = font(
                 &self.write,
                 family,
-                c.title_size * scale,
+                title_size * scale,
                 DWRITE_FONT_WEIGHT_SEMI_BOLD,
                 false,
             )?;
             let artist = font(
                 &self.write,
                 family,
-                c.artist_size * scale,
+                artist_size * scale,
                 DWRITE_FONT_WEIGHT_NORMAL,
                 false,
             )?;
@@ -657,6 +684,7 @@ impl Renderer {
         a.dot.value = 1.0;
         a.progress = 0.42;
         a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
+        a.cover_shade.value = if c.spectrum_enabled { 1.0 } else { 0.0 };
         for (band, height) in a
             .bands
             .iter_mut()
@@ -698,7 +726,7 @@ impl Renderer {
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
-        let moving = if c.dock_mode == DockMode::Floating {
+        let moving = if c.dock_mode.is_free() {
             self.morph = Spring::fixed(1.0, Instant::now());
             false
         } else {

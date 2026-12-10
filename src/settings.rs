@@ -30,14 +30,15 @@ const RAIL: u32 = 0x0a0a0c;
 const WHITE: u32 = 0xffffff;
 const PAGES: [&str; 4] = ["外观", "字体", "位置与停靠", "播放与交互"];
 const PRESETS: [u32; 6] = [0x141416, 0x0b0b0c, 0x3a3a40, 0x8a8a93, 0xf2f2f4, WHITE];
-const MODES: [DockMode; 5] = [
+const MODES: [DockMode; 6] = [
     DockMode::Floating,
     DockMode::Island,
     DockMode::MiniLeft,
     DockMode::MiniRight,
     DockMode::IslandTop,
+    DockMode::Portrait,
 ];
-const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini", "顶部灵动岛"];
+const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini", "顶部灵动岛", "大封面主卡"];
 const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -1236,15 +1237,21 @@ impl Graphics {
         if fallback {
             c.font_family = "Microsoft YaHei UI".into();
         }
-        let width = c.width.max(176) as f32;
-        let height = c.height.max(96) as f32;
+        let size = crate::render::physical_size(&c, 1.);
+        let (width, height) = (size.cx as f32, size.cy as f32);
         let fit = 1f32.min(512. / width).min(96. / height);
         let scale = u.anim(Motion::Scale, fit, 30., fit);
         // While zoom catches up to a growing draft, keep the interpolated canvas in the well.
-        c.width = c.width.min((512. / scale).round() as i32);
-        c.height = c.height.min((96. / scale).round() as i32);
-        let (width, height) = (c.width.max(176) as f32, c.height.max(96) as f32);
-        let expanded = c.dock_mode == DockMode::Floating || u.manual.unwrap_or(u.page != 2);
+        let scale = if c.dock_mode == DockMode::Portrait {
+            scale.min(fit)
+        } else {
+            c.width = c.width.min((512. / scale).round() as i32);
+            c.height = c.height.min((96. / scale).round() as i32);
+            scale
+        };
+        let size = crate::render::physical_size(&c, 1.);
+        let (width, height) = (size.cx as f32, size.cy as f32);
+        let expanded = c.dock_mode.is_free() || u.manual.unwrap_or(u.page != 2);
         let m = u.anim(
             Motion::Stage,
             flag(expanded),
@@ -1258,7 +1265,7 @@ impl Graphics {
             format!("缩放 {}%", (scale * 100.).round())
         };
         g.text(surf, area(216., 56., 110., 20.), &caption, 1, LEFT, WHITE, 0.38);
-        let dim = flag(c.dock_mode == DockMode::Floating);
+        let dim = flag(c.dock_mode.is_free());
         let d = u.anim(Motion::StageDim, dim, 30., dim);
         g.alpha *= 1. - 0.55 * d;
         g.fill(surf, area(664., 56., 88., 20.), 6., WHITE, 0.05);

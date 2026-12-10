@@ -362,6 +362,17 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn stroke_rounded_rect(&mut self, r: RectF, radius: f32, rgb: u32, alpha: f32) {
+        self.stroke_rounded_rect_width(r, radius, rgb, alpha, 1.0);
+    }
+
+    pub(super) fn stroke_rounded_rect_width(
+        &mut self,
+        r: RectF,
+        radius: f32,
+        rgb: u32,
+        alpha: f32,
+        width: f32,
+    ) {
         let eff = (alpha * self.opacity).clamp(0.0, 1.0);
         if eff <= 0.0 {
             return;
@@ -387,14 +398,16 @@ impl<'a> Surface<'a> {
         let cy = (q.top + q.bottom) * 0.5;
         let bx = rw * 0.5 - rad;
         let by = rh * 0.5 - rad;
-        let inner_y0 = (q.top + rad + 2.0).ceil() as i32;
-        let inner_y1 = (q.bottom - rad - 2.0).floor() as i32;
-        let inner_x0 = (q.left + 2.0).ceil() as i32;
-        let inner_x1 = (q.right - 2.0).floor() as i32;
-        let mid_x0 = (q.left + rad + 2.0).ceil() as i32;
-        let mid_x1 = (q.right - rad - 2.0).floor() as i32;
-        let flat_y0 = (q.top + 2.0).ceil() as i32;
-        let flat_y1 = (q.bottom - 2.0).floor() as i32;
+        let skip = width + 1.0;
+        let coverage = |d: f32| (0.5 - d).clamp(0.0, 1.0) - (0.5 - d - width).clamp(0.0, 1.0);
+        let inner_y0 = (q.top + rad + skip).ceil() as i32;
+        let inner_y1 = (q.bottom - rad - skip).floor() as i32;
+        let inner_x0 = (q.left + skip).ceil() as i32;
+        let inner_x1 = (q.right - skip).floor() as i32;
+        let mid_x0 = (q.left + rad + skip).ceil() as i32;
+        let mid_x1 = (q.right - rad - skip).floor() as i32;
+        let flat_y0 = (q.top + skip).ceil() as i32;
+        let flat_y1 = (q.bottom - skip).floor() as i32;
         let stride = self.w as usize;
 
         for py in y0..y1 {
@@ -413,14 +426,14 @@ impl<'a> Surface<'a> {
             };
             for px in x0..skip0 {
                 let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
+                let cov = coverage(d);
                 if cov > 0.0 {
                     blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
                 }
             }
             for px in skip1..x1 {
                 let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (1.0 - (d + 0.5).abs()).clamp(0.0, 1.0);
+                let cov = coverage(d);
                 if cov > 0.0 {
                     blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
                 }

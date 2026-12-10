@@ -1,0 +1,173 @@
+use super::animation::Animation;
+use super::layout::{lerp, ControlButton, ControlHit};
+use super::surface::{lerp_rgb, rect, RectF, Surface};
+use super::text::{rasterize_text, Fonts};
+use super::{draw_controls, ArtistMask, Cache, TitleMask};
+use crate::config::Config;
+use crate::smtc::MediaSnapshot;
+use windows::core::Result;
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
+
+pub(super) const WIDTH: f32 = 192.0;
+pub(super) const HEIGHT: f32 = 296.0;
+pub(crate) const RADIUS: f32 = 18.0;
+pub(super) const TITLE_SIZE: f32 = 16.0;
+pub(super) const ARTIST_SIZE: f32 = 12.0;
+
+fn favorite(s: f32) -> RectF {
+    rect(148.0 * s, 188.0 * s, 180.0 * s, 220.0 * s)
+}
+
+fn buttons(s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
+    [
+        ControlButton::Order,
+        ControlButton::Previous,
+        ControlButton::PlayPause,
+        ControlButton::Next,
+    ]
+    .into_iter()
+    .enumerate()
+    .map(move |(i, button)| {
+        let x = 26.0 + 36.0 * i as f32;
+        (i, (button, rect(x * s, 252.0 * s, (x + 32.0) * s, 284.0 * s)))
+    })
+}
+
+pub(super) fn hit_test(x: f32, y: f32) -> Option<ControlHit> {
+    let contains = |r: RectF| {
+        x >= r.left - 2.0 && x < r.right + 2.0 && y >= r.top - 2.0 && y < r.bottom + 2.0
+    };
+    if contains(favorite(1.0)) {
+        return Some(ControlHit::Favorite);
+    }
+    buttons(1.0).find_map(|(_, (button, area))| {
+        contains(area).then_some(ControlHit::Playback(button))
+    })
+}
+
+impl Cache {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn draw_portrait(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        media: Option<&MediaSnapshot>,
+        fonts: &Fonts,
+        s: f32,
+        a: &Animation,
+        write: &IDWriteFactory2,
+        (ox, oy): (f32, f32),
+    ) -> Result<()> {
+        let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
+        let plate = area(0.0, 0.0, WIDTH, HEIGHT);
+        surf.fill_rounded_rect(plate, RADIUS * s, c.bg_color, c.bg_alpha as f32 / 255.0);
+        surf.stroke_rounded_rect_width(plate, RADIUS * s, 0xffffff, 0.08, s);
+
+        let cover = self.cover.as_ref().filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()));
+        let zoom = cover.map_or(1.0, |_| a.zoom.value);
+        let inset = 84.0 * (1.0 - zoom);
+        let tile = area(12.0 + inset, 12.0 + inset, 180.0 - inset, 180.0 - inset);
+        let radius = 6.0 * s * zoom;
+        if let Some(image) = cover {
+            surf.blit_cover(image, tile, radius, a.cover.value);
+        } else {
+            surf.fill_rounded_rect(tile, radius, 0xffffff, 0.05);
+            surf.draw_mask(&fonts.note_mask, 60.0 * s, 60.0 * s, tile, c.artist_color, 0.55);
+        }
+        let shade_top = tile.bottom - 40.0 * s * zoom;
+        // Start the clip above the transparent stop so only its bottom corners affect the gradient.
+        surf.fill_linear_gradient(
+            rect(tile.left, shade_top - radius, tile.right, tile.bottom),
+            radius,
+            (tile.left, shade_top),
+            (tile.left, tile.bottom),
+            &[(0x000000, 0.0), (0x000000, 0.35)],
+            a.cover_shade.value,
+        );
+        surf.stroke_rounded_rect_width(tile, radius, 0xffffff, 0.06, s);
+
+        if c.spectrum_enabled {
+            for (i, band) in a.bands.iter().enumerate() {
+                let x = 62.0 + i as f32 * 6.0;
+                surf.fill_rounded_rect(
+                    area(x, 172.0 - band.value, x + 3.0, 172.0),
+                    1.5 * s,
+                    c.accent_color,
+                    0.50,
+                );
+            }
+        }
+
+        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let title_box = area(12.0, 192.0, 130.0, 215.0);
+        let (room, title_h) = (118.0 * s, 23.0 * s);
+        if !self.title.as_ref().is_some_and(|t| {
+            t.portrait && t.text == title && t.room == room && t.height == title_h
+        }) {
+            let mask = rasterize_text(write, title, &fonts.title, room, title_h)?;
+            let right = mask.alpha.chunks_exact((mask.w as usize).max(1))
+                .filter_map(|row| row.iter().rposition(|&alpha| alpha != 0))
+                .max()
+                .map_or(0.0, |x| (mask.x as f32 + x as f32 + 1.0).min(room));
+            self.title = Some(TitleMask {
+                portrait: true,
+                text: title.to_owned(),
+                room,
+                height: title_h,
+                width: right,
+                dot_offset: title_h * 0.5,
+                mask,
+            });
+        }
+        if let Some(title) = &self.title {
+            surf.draw_mask(&title.mask, title_box.left, title_box.top, title_box, c.title_color, 1.0);
+            if media.is_some() {
+                let x = title_box.left + title.width + 8.0 * s;
+                let y = title_box.top + title.dot_offset;
+                let dot = a.dot.value;
+                surf.fill_circle(x, y, 4.0 * s, c.accent_color, 0.14 * dot);
+                surf.fill_circle(
+                    x, y, 2.0 * s,
+                    lerp_rgb(c.artist_color, c.accent_color, dot),
+                    lerp(0.45, 0.95, dot),
+                );
+            }
+        }
+
+        let heart = favorite(s);
+        surf.draw_mask(
+            &fonts.favorite_mask, heart.left, heart.top, heart, c.accent_color,
+            if media.is_some() { 0.62 } else { 0.22 },
+        );
+
+        let artist = media.map_or("等待媒体播放", |m| {
+            if m.artist.is_empty() { &m.app } else { &m.artist }
+        });
+        let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
+        if !self.artist.as_ref().is_some_and(|a| {
+            a.text == artist && a.width == artist_w && a.height == artist_h
+        }) {
+            self.artist = Some(ArtistMask {
+                text: artist.to_owned(),
+                width: artist_w,
+                height: artist_h,
+                mask: rasterize_text(write, artist, &fonts.artist, artist_w, artist_h)?,
+            });
+        }
+        if let Some(artist) = &self.artist {
+            let clip = area(12.0, 216.0, 180.0, 234.0);
+            surf.draw_mask(&artist.mask, clip.left, clip.top, clip, c.artist_color, 1.0);
+        }
+
+        surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, c.accent_color, 0.10 * a.bar.value);
+        surf.fill_rounded_rect(
+            area(12.0, 242.0, 12.0 + 168.0 * a.progress, 244.0),
+            s,
+            c.accent_color,
+            0.82 * a.bar.value,
+        );
+        draw_controls(surf, c, media, fonts, s, a, (1.0, ox, oy), buttons(s));
+        surf.reset_transform();
+        Ok(())
+    }
+}

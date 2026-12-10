@@ -1,5 +1,5 @@
 use super::layout::ControlButton;
-use crate::config::Config;
+use crate::config::{Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 
@@ -56,6 +56,7 @@ pub(super) struct Animation {
     pub(super) dot: Spring,
     pub(super) glyph: Spring,
     pub(super) bar: Spring,
+    pub(super) cover_shade: Spring,
     pub(super) progress: f32,
     pub(super) order: Option<Order>,
     pub(super) previous_order: Option<Order>,
@@ -78,6 +79,7 @@ impl Animation {
             dot: fixed(0.0),
             glyph: fixed(1.0),
             bar: fixed(0.0),
+            cover_shade: fixed(0.0),
             progress: 0.0,
             order: None,
             previous_order: None,
@@ -137,6 +139,9 @@ impl Animation {
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
         tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
+        if c.dock_mode == DockMode::Portrait {
+            tween |= self.cover_shade.update(flag(c.spectrum_enabled), 30.0, now);
+        }
         let order = media.and_then(|m| m.order.mode);
         if order != self.order {
             self.previous_order = self.order;
