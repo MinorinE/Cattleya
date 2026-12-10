@@ -623,8 +623,12 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
             }
             (tb.left.saturating_add(px(c.island_offset_x)),tb.bottom.saturating_sub(px(c.island_offset_y)).saturating_sub(size.cy))
         }
+        DockMode::IslandTop=>(
+            mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size.cx) / 2,
+            mi.rcMonitor.top,
+        ),
         DockMode::Floating=>(px(c.x),px(c.y)),
-        mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
+        mode @ (DockMode::MiniLeft | DockMode::MiniRight)=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
             px(c.y).clamp(work.top,work.bottom.saturating_sub(size.cy).max(work.top))),
     };
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
@@ -665,10 +669,10 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
         let mut c = slot.borrow_mut();
         c.dock_mode = mode;
         if mode == DockMode::Floating { c.x = x; }
-        if mode != DockMode::Island { c.y = y; }
+        if !matches!(mode, DockMode::Island | DockMode::IslandTop) { c.y = y; }
     });
     match mode {
-        DockMode::Island => config::update_keys(&[("dock_mode", mode.as_str())]),
+        DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
         DockMode::Floating =>
@@ -722,7 +726,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 { return Err(Error::from_win32()); }
         let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
-        if c.dock_mode!=DockMode::Island {
+        if !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
             SetWindowPos(hwnd,None,physical(c.x),physical(c.y),0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER)?;
         }
         position(hwnd,&c,true)?;
@@ -738,7 +742,8 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let popup = CreatePopupMenu()?;
     let locked = CONFIG.with(|slot| slot.borrow().click_through);
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
-        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini"))];
+        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
+        (DockMode::IslandTop,w!("顶部灵动岛"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -759,7 +764,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     DestroyMenu(popup)?;
     match choice? {
         4 => settings::open(hwnd)?,
-        id @ 10..=13=>{
+        id @ 10..=14=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
@@ -815,7 +820,9 @@ fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
         .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
     // Measure from the pixel center to the nearest straight-sided interior.
     let edge_x = (x-r.left).min(r.right-1-x) as f32 + 0.5;
-    let edge_y = (y-r.top).min(r.bottom-1-y) as f32 + 0.5;
+    let bottom = r.bottom-1-y;
+    let edge_y = if c.dock_mode == DockMode::IslandTop { bottom } else { (y-r.top).min(bottom) };
+    let edge_y = edge_y as f32 + 0.5;
     let dx = (rad-edge_x).max(0.0);
     let dy = (rad-edge_y).max(0.0);
     dx*dx + dy*dy <= rad*rad
@@ -916,7 +923,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if mode != DockMode::Island {
+            } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
             return LRESULT(0);

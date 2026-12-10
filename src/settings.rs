@@ -30,14 +30,15 @@ const RAIL: u32 = 0x0a0a0c;
 const WHITE: u32 = 0xffffff;
 const PAGES: [&str; 4] = ["外观", "字体", "位置与停靠", "播放与交互"];
 const PRESETS: [u32; 6] = [0x141416, 0x0b0b0c, 0x3a3a40, 0x8a8a93, 0xf2f2f4, WHITE];
-const MODES: [DockMode; 4] = [
+const MODES: [DockMode; 5] = [
     DockMode::Floating,
     DockMode::Island,
     DockMode::MiniLeft,
     DockMode::MiniRight,
+    DockMode::IslandTop,
 ];
-const DOCK_NAMES: [&str; 4] = ["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini"];
-const FPS_NAMES: [&str; 4] = ["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
+const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini", "顶部灵动岛"];
+const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
 }
@@ -204,6 +205,10 @@ impl Row {
     }
 }
 impl Key {
+    fn segment_names(self) -> &'static [&'static str] {
+        if self == Dock { DOCK_NAMES } else { FPS_NAMES }
+    }
+
     fn row(self) -> Row {
         ROWS[self as usize]
     }
@@ -518,10 +523,12 @@ impl Ui {
                     out.push((Hit::Field(row.key), row.edit()));
                 }
                 Segments => {
-                    for i in 0..4 {
+                    let count = row.key.segment_names().len();
+                    let width = (r.w - 8.) / count as f32;
+                    for i in 0..count {
                         out.push((
                             Hit::Segment(row.key, i),
-                            area(r.x + 4. + 96. * i as f32, r.y, 96., 28.),
+                            area(r.x + 4. + width * i as f32, r.y, width, 28.),
                         ));
                     }
                 }
@@ -893,23 +900,22 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
             g.stroke(surf, track.inset(-2.), 12., WHITE, 0.55 * f);
         }
         Segments => {
+            let names = k.segment_names();
+            let width = (r.w - 8.) / names.len() as f32;
             let index = v.parse::<usize>().unwrap_or(0);
             let t = u.anim(Motion::Value(k), index as f32, 30., index as f32);
             g.fill(surf, r, 6., WHITE, 0.05);
             g.fill(
                 surf,
-                area(r.x + 4. + 96. * t, r.y + 4., 96., 20.),
+                area(r.x + 4. + width * t, r.y + 4., width, 20.),
                 6.,
                 WHITE,
                 0.92,
             );
-            for (i, name) in (if k == Dock { DOCK_NAMES } else { FPS_NAMES })
-                .iter()
-                .enumerate()
-            {
+            for (i, name) in names.iter().enumerate() {
                 let id = Hit::Segment(k, i);
                 let (h, press, f) = effects(u, id);
-                let seg = area(r.x + 4. + 96. * i as f32, r.y + 4., 96., 20.);
+                let seg = area(r.x + 4. + width * i as f32, r.y + 4., width, 20.);
                 g.fill(
                     surf,
                     seg,
@@ -1909,7 +1915,7 @@ impl Page {
                 let n = if v == 37 {
                     i.saturating_sub(1)
                 } else {
-                    (i + 1).min(3)
+                    (i + 1).min(k.segment_names().len() - 1)
                 };
                 let id = Hit::Segment(k, n);
                 self.ui.borrow_mut().focus = Some(id);

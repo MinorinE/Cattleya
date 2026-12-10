@@ -167,9 +167,11 @@ impl Cache {
     ) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let g = geometry(c, m);
-        let radius = g.radius * s;
+        let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
+        let island_top = c.dock_mode == DockMode::IslandTop;
+        let radius = g.r_bottom * s;
         let card = card_rect(c, m, s);
-        let (l, t, rr, b) = (
+        let plate = rect(
             card.left as f32,
             card.top as f32,
             card.right as f32,
@@ -217,7 +219,7 @@ impl Cache {
                 dot_offset,
             });
         }
-        if c.dock_mode == DockMode::Island
+        if island
             && ac > 0.001
             && !self
                 .island_title
@@ -234,22 +236,33 @@ impl Cache {
         }
         surf.set_opacity(1.0);
         surf.set_transform(1.0, ox, oy);
-        surf.fill_rounded_rect(rect(l, t, rr, b), radius, c.bg_color, c.bg_alpha as f32 / 255.0);
-        surf.stroke_rounded_rect(rect(l, t, rr, b), radius, 0xffffff, 0.08);
+        let bg_alpha = c.bg_alpha as f32 / 255.0;
+        if island_top {
+            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, c.bg_color, bg_alpha);
+            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, 0xffffff, 0.08);
+        } else {
+            surf.fill_rounded_rect(plate, radius, c.bg_color, bg_alpha);
+            surf.stroke_rounded_rect(plate, radius, 0xffffff, 0.08);
+        }
 
         let slot = geometry(c, m.max(0.60));
         let lh = c.height.max(96) as f32;
         let lw = c.width.max(176) as f32;
         let (x0, y0, d0, r0) = match c.dock_mode {
             DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
+            DockMode::IslandTop => ((lw - 176.0) * 0.5 + 4.0, 4.0, 28.0, 14.0),
             DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
-            _ => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+            DockMode::Floating | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
         };
         let q = (m / 0.60).clamp(0.0, 1.0);
-        let pad = (lerp(x0, slot.ox + 12.0 * slot.k, q) * s).round();
-        let top = (lerp(y0, slot.oy + 12.0 * slot.k, q) * s).round();
-        let side = (lerp(d0, 72.0 * slot.k, q) * s).round();
-        let r = (lerp(r0, (slot.radius - 12.0 * slot.k).min(12.0 * slot.k).max(2.0), q) * s)
+        let cover_px = |v: f32| {
+            let px = v * s;
+            if island_top { px } else { px.round() }
+        };
+        let pad = cover_px(lerp(x0, slot.ox + 12.0 * slot.k, q));
+        let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
+        let side = cover_px(lerp(d0, 72.0 * slot.k, q));
+        let r = (lerp(r0, (slot.r_bottom - 12.0 * slot.k).min(12.0 * slot.k).max(2.0), q) * s)
             .min(side * 0.5);
         let tile = rect(pad, top, pad + side, top + side);
         if let Some(cover) = self
@@ -280,8 +293,8 @@ impl Cache {
 
         surf.set_transform(1.0, ox, oy);
         if ac > 0.001 {
-            let island = c.dock_mode == DockMode::Island;
-            let dx = pad + side - 32.0 * s;
+            let dx = pad + side - (x0 + d0) * s;
+            let folded_left = x0 - 4.0;
             let cy = if island {
                 top + side * 0.5
             } else {
@@ -289,7 +302,7 @@ impl Cache {
             };
             if island {
                 if let Some((_, _, mask)) = &self.island_title {
-                    let tx = 44.0 * s + dx;
+                    let tx = (folded_left + 44.0) * s + dx;
                     let ty = cy - title_h * 0.5;
                     surf.draw_mask(
                         mask,
@@ -303,7 +316,7 @@ impl Cache {
             }
             if media.is_some() {
                 let cx = if island {
-                    158.0 * s + dx
+                    (folded_left + 158.0) * s + dx
                 } else {
                     pad + side - 8.0 * s
                 };
@@ -311,7 +324,7 @@ impl Cache {
                 if island && c.spectrum_enabled {
                     for (j, bands) in a.bands.chunks_exact(3).enumerate() {
                         let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
-                        let x = ((151.0 + 4.0 * j as f32) * s + dx).round();
+                        let x = ((folded_left + 151.0 + 4.0 * j as f32) * s + dx).round();
                         surf.fill_rounded_rect(
                             rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
                             s,

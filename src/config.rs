@@ -25,7 +25,7 @@ spectrum_enabled=true
 progress_enabled=true
 fps_mode=adaptive
 
-# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right）
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
 dock_mode=floating
 edge_snap_enabled=true
 edge_snap_distance=24
@@ -41,11 +41,11 @@ click_through=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight }
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
 
 impl DockMode {
     pub(crate) fn as_str(self)->&'static str {
-        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right"}
+        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
     }
 }
 
@@ -206,7 +206,7 @@ impl Config {
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
-                "dock_mode" => field!(dock_mode, match value { "floating" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), _ => None }),
+                "dock_mode" => field!(dock_mode, match value { "floating" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None }),
                 "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
                 "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
                 "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),

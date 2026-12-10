@@ -428,6 +428,35 @@ impl<'a> Surface<'a> {
         }
     }
 
+    pub(super) fn fill_rounded_rect_tb(&mut self, r: RectF, r_top: f32, r_bottom: f32, rgb: u32, alpha: f32) {
+        self.draw_rounded_rect_tb(r, r_top, r_bottom, rgb, alpha, Self::fill_rounded_rect);
+    }
+
+    pub(super) fn stroke_rounded_rect_tb(&mut self, r: RectF, r_top: f32, r_bottom: f32, rgb: u32, alpha: f32) {
+        self.draw_rounded_rect_tb(r, r_top, r_bottom, rgb, alpha, Self::stroke_rounded_rect);
+    }
+
+    fn draw_rounded_rect_tb(
+        &mut self,
+        r: RectF,
+        r_top: f32,
+        r_bottom: f32,
+        rgb: u32,
+        alpha: f32,
+        draw: fn(&mut Self, RectF, f32, u32, f32),
+    ) {
+        let clip = self.clip;
+        let q = self.xform_rect(r);
+        // Each radius is clamped to half the height by the original primitives.
+        // Split the clip by pixel centers so each row is drawn exactly once.
+        let split = ((q.top + q.bottom) * 0.5).round() as i32;
+        self.clip.bottom = clip.bottom.min(split);
+        draw(self, r, r_top, rgb, alpha);
+        self.clip = RECT { top: clip.top.max(split), ..clip };
+        draw(self, r, r_bottom, rgb, alpha);
+        self.clip = clip;
+    }
+
     pub(crate) fn fill_circle(&mut self, cx: f32, cy: f32, radius: f32, rgb: u32, alpha: f32) {
         let eff = (alpha * self.opacity).clamp(0.0, 1.0);
         let rad = radius * self.scale;

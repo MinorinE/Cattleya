@@ -27,7 +27,8 @@ pub(super) fn smooth(t: f32) -> f32 {
 
 pub(super) struct Geometry {
     pub(super) card: RectF,
-    pub(super) radius: f32,
+    pub(super) r_top: f32,
+    pub(super) r_bottom: f32,
     pub(super) k: f32,
     pub(super) ox: f32,
     pub(super) oy: f32,
@@ -37,6 +38,7 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     let (w, h) = (c.width.max(176) as f32, c.height.max(96) as f32);
     let folded = match c.dock_mode {
         Island => rect(0.0, h - 36.0, 176.0, h),
+        IslandTop => rect((w - 176.0) * 0.5, 0.0, (w + 176.0) * 0.5, 36.0),
         MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
         MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
         Floating => rect(0.0, 0.0, w, h),
@@ -49,19 +51,21 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     );
     let (cw, ch) = (card.right - card.left, card.bottom - card.top);
     let k = (cw / w).min(ch / h);
-    let ox = if c.dock_mode == MiniRight {
-        card.right - w * k
-    } else {
-        card.left
+    let ox = match c.dock_mode {
+        IslandTop => card.left + (cw - w * k) * 0.5,
+        MiniRight => card.right - w * k,
+        Floating | Island | MiniLeft => card.left,
     };
-    let oy = if c.dock_mode == Island {
-        card.bottom - h * k
-    } else {
-        (card.top + card.bottom - h * k) * 0.5
+    let oy = match c.dock_mode {
+        Island => card.bottom - h * k,
+        IslandTop => 0.0,
+        Floating | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
     };
+    let radius = c.corner_radius.min(cw * 0.5).min(ch * 0.5);
     Geometry {
         card,
-        radius: c.corner_radius.min(cw * 0.5).min(ch * 0.5),
+        r_top: if c.dock_mode == IslandTop { 0.0 } else { radius },
+        r_bottom: radius,
         k,
         ox,
         oy,
