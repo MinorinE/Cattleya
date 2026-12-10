@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
 use render::{ControlButton, ControlHit, Pace};
-use config::{CardStyle, DockMode};
+use config::{CardStyle, DockMode, MiniStyle};
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
@@ -235,6 +235,7 @@ unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     sync_audio();
     if hidden {
         PACE.set(Pace::Idle);
+        sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
             if let Ok(mut state) = slot.try_borrow_mut() {
                 if let Some(renderer) = state.as_mut() {
@@ -272,6 +273,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
+pub(crate) const WM_APP_AUDIO_ACTIVE: u32 = WM_APP + 6;
 const WM_APP_SYNC_FOREGROUND: u32 = WM_APP + 5;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
 const VK_ESCAPE_KEY: usize = 0x1B;
@@ -286,7 +288,7 @@ struct DockInteraction {
     track:Option<(String,String,String)>, initialized:bool,
 }
 impl DockInteraction {
-    fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,bool) {
+    fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,Option<Instant>) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
         if c.dock_mode.is_free() {
             self.inside = false;
@@ -294,7 +296,7 @@ impl DockInteraction {
             self.transition = None;
             self.counting = false;
             self.peek = 0.0;
-            return (true, false);
+            return (true, None);
         }
         if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
         if self.counting && m >= 0.95 {self.peek=(self.peek-elapsed).max(0.0);}
@@ -313,7 +315,9 @@ impl DockInteraction {
             self.transition=None;
         }
         self.counting=self.peek>0.0 && m>=0.95 && !inside;
-        (self.hover_expanded || self.peek>0.0,self.transition.is_some() || (self.peek>0.0 && !inside))
+        let peek_end = self.counting.then(|| now + Duration::from_secs_f32(self.peek));
+        let deadline = self.transition.into_iter().chain(peek_end).min();
+        (self.hover_expanded || self.peek > 0.0, deadline)
     }
 }
 #[derive(Clone, Copy)]
@@ -341,6 +345,7 @@ thread_local! {
     static MODAL: Cell<bool> = const { Cell::new(false) };
     static FALLBACK_TIMER: Cell<bool> = const { Cell::new(false) };
     static WINDOW_TIMER_MS: Cell<u32> = const { Cell::new(0) };
+    static DOCK_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
     static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
     static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -441,6 +446,7 @@ unsafe fn run() -> Result<()> {
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() || settings::holds_main() {
         PACE.set(Pace::Idle);
+        sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
             if let Ok(mut state) = slot.try_borrow_mut() {
                 if let Some(renderer) = state.as_mut() { renderer.suspend(); }
@@ -471,7 +477,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             }
         } else { None });
     }
-    let (expanded,pending)=DOCK.with(|slot|{
+    let (expanded, deadline) = DOCK.with(|slot| {
         let mut state=slot.borrow_mut();
         if generation!=0 {
             if let Some(snapshot)=media.as_ref() {
@@ -486,8 +492,9 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
                 state.initialized=true;
             } else {state.track=None;state.peek=0.0;}
         }
-        state.advance(&config,inside,MORPH.get(),Instant::now())
+        state.advance(&config, inside, MORPH.get(), Instant::now())
     });
+    sync_dock_timer(hwnd, deadline)?;
     RENDERER.with(|slot| {
         // WIC/COM and Win32 can dispatch another window message during a frame.
         let Ok(mut state) = slot.try_borrow_mut() else {
@@ -496,14 +503,16 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         if let Some(renderer) = state.as_mut() {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
-            MORPH.set(renderer.morph());
+            let previous_morph = MORPH.replace(renderer.morph());
+            if config.dock_mode.is_mini() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
+                sync_audio();
+            }
             let pace = match &frame {
                 _ if FULLSCREEN_HIDDEN.get() || settings::holds_main() => {
                     // A fullscreen notification can arrive while paint holds the renderer.
                     renderer.suspend();
                     Pace::Idle
                 }
-                Ok(_) if pending => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
             };
@@ -568,7 +577,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
     WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
-    match audio::start() {
+    match audio::start(hwnd) {
         Ok(handle) => AUDIO.with(|slot| *slot.borrow_mut() = Some(handle)),
         Err(err) => log(format_args!("WARN audio worker: {err}")),
     }
@@ -584,7 +593,10 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
 pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
         && !settings::holds_main()
-        && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
+        && CONFIG.with(|slot| {
+            let c = slot.borrow();
+            c.spectrum_enabled && (!c.dock_mode.is_mini() || MORPH.get() > 0.0 || c.mini_style == MiniStyle::Capsule)
+        })
         && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
@@ -642,7 +654,12 @@ impl Drop for FrameTimer {
 
 fn frame_interval(pace: Pace) -> Option<Duration> {
     use config::FpsMode::*;
-    if pace == Pace::Idle { return None; }
+    match pace {
+        Pace::Idle => return None,
+        Pace::Mini => return Some(render::MINI_PERIOD),
+        Pace::Progress => return Some(render::PROGRESS_PERIOD),
+        _ => (),
+    }
     let mode = CONFIG.with(|slot| slot.borrow().fps_mode);
     Some(Duration::from_nanos(match (mode, pace) {
         (Native, _) | (Adaptive, Pace::High) => 1_000_000_000 / u64::from(REFRESH_HZ.get()),
@@ -651,10 +668,28 @@ fn frame_interval(pace: Pace) -> Option<Duration> {
     }))
 }
 
-// Only the compatibility path and system-owned modal loops use WM_TIMER.
+unsafe fn sync_dock_timer(hwnd: HWND, deadline: Option<Instant>) -> Result<()> {
+    let previous = DOCK_DEADLINE.get();
+    if previous == deadline { return Ok(()); }
+    if let Some(deadline) = deadline {
+        if previous.is_some_and(|old| old.max(deadline).duration_since(old.min(deadline)) < Duration::from_millis(1)) {
+            return Ok(());
+        }
+        let delay = deadline.saturating_duration_since(Instant::now()).as_nanos().div_ceil(1_000_000);
+        if SetTimer(hwnd, 2, delay.max(1) as u32, None) == 0 { return Err(Error::from_win32()); }
+    } else {
+        KillTimer(hwnd, 2)?;
+    }
+    DOCK_DEADLINE.set(deadline);
+    Ok(())
+}
+
+// Only the compatibility path and system-owned modal loops use WM_TIMER for frames.
 unsafe fn sync_window_timer(hwnd: HWND) -> Result<()> {
     let ms = match frame_interval(PACE.get()) {
-        Some(_) if MODAL.get() => 15,
+        Some(_) if MODAL.get() && !matches!(PACE.get(), Pace::Mini | Pace::Progress) => 15,
+        Some(period) if (MODAL.get() || FALLBACK_TIMER.get()) && matches!(PACE.get(), Pace::Mini | Pace::Progress) =>
+            period.as_nanos().div_ceil(1_000_000) as u32,
         Some(period) if FALLBACK_TIMER.get() => ((period.as_nanos()+500_000)/1_000_000) as u32,
         _ => 0,
     };
@@ -715,7 +750,9 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
                 warn("animation frame", redraw_frame(hwnd));
                 next_deadline += step;
                 let now = Instant::now();
-                if next_deadline <= now { next_deadline = now + step; }
+                if matches!(PACE.get(), Pace::Mini | Pace::Progress) || next_deadline <= now {
+                    next_deadline = now + step;
+                }
             } else if wake.0 != WAIT_OBJECT_0.0 + 1 {
                 return Err(Error::from_win32());
             }
@@ -932,7 +969,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     let c = config::Config::load();
     let keep_monitor = CONFIG.with(|slot| {
         let old = slot.borrow();
-        c.card_style != old.card_style
+        (c.card_style != old.card_style || c.mini_style != old.mini_style)
             && (c.dock_mode, c.x, c.y) == (old.dock_mode, old.x, old.y)
     });
     clear_pointer(hwnd);
@@ -1088,19 +1125,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
 }
 
 fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
-    let r = render::card_rect(c, MORPH.get(), s);
-    if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
-    let radius = render::card_radius(c);
-    let rad = radius.min((r.right-r.left) as f32 / (2.0*s))
-        .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
-    // Measure from the pixel center to the nearest straight-sided interior.
-    let edge_x = (x-r.left).min(r.right-1-x) as f32 + 0.5;
-    let bottom = r.bottom-1-y;
-    let edge_y = if c.dock_mode == DockMode::IslandTop { bottom } else { (y-r.top).min(bottom) };
-    let edge_y = edge_y as f32 + 0.5;
-    let dx = (rad-edge_x).max(0.0);
-    let dy = (rad-edge_y).max(0.0);
-    dx*dx + dy*dy <= rad*rad
+    render::contains(c, MORPH.get(), s, x, y)
 }
 unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
     let dpi = GetDpiForWindow(hwnd);
@@ -1207,6 +1232,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     let reason = match message {
         WM_TIMER if wparam.0 == 1 => {
             if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_frame(hwnd)); }
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == 2 => {
+            if DOCK_DEADLINE.get().is_some() {
+                warn("dock deadline", sync_dock_timer(hwnd, None).and_then(|_| redraw(hwnd)));
+            }
             return LRESULT(0);
         }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
@@ -1373,6 +1404,18 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             warn("reload settings", result);
             return LRESULT(applied as isize);
         }
+        WM_APP_AUDIO_ACTIVE => {
+            if !FULLSCREEN_HIDDEN.get() && !settings::holds_main() && MORPH.get() == 0.0
+                && matches!(PACE.get(), Pace::Idle | Pace::Progress)
+                && CONFIG.with(|slot| {
+                    let c = slot.borrow();
+                    c.dock_mode.is_mini() && c.mini_style == MiniStyle::Capsule && c.spectrum_enabled
+                })
+            {
+                warn("Mini spectrum wake", redraw(hwnd));
+            }
+            return LRESULT(0);
+        }
         WM_APP_MEDIA_UPDATE => {
             sync_audio();
             smtc::log_update(wparam.0 as u64);
@@ -1388,6 +1431,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             finish_resize(hwnd);
             settings::shutdown();
             if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
+            warn("stop dock deadline", sync_dock_timer(hwnd, None));
             if let Some(tray) = TRAY.take() {
                 notify(hwnd, tray, NIM_DELETE);
                 if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }

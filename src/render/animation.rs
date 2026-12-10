@@ -45,6 +45,8 @@ pub(crate) enum Pace {
     Idle,
     Steady,
     High,
+    Mini,
+    Progress,
 }
 
 pub(super) struct Animation {
@@ -53,6 +55,7 @@ pub(super) struct Animation {
     text_start: Option<Instant>,
     pub(super) text_alpha: f32,
     pub(super) playing: bool,
+    pub(super) mini: Option<super::mini::Frame>,
     pub(super) dot: Spring,
     pub(super) glyph: Spring,
     pub(super) bar: Spring,
@@ -82,6 +85,7 @@ impl Animation {
             text_start: None,
             text_alpha: 1.0,
             playing: false,
+            mini: None,
             dot: fixed(0.0),
             glyph: fixed(1.0),
             bar: fixed(0.0),

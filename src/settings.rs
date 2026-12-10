@@ -1,6 +1,6 @@
 use crate::{
     config::{
-        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, Theme, MAX_ARTIST_SIZE,
+        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, Theme, MAX_ARTIST_SIZE,
         MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
         MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH, MIN_ARTIST_SIZE,
         MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_HEIGHT, MIN_ISLAND_WIDTH,
@@ -141,6 +141,7 @@ enum Key {
     Distance,
     DurationSec,
     IslandWidth,
+    Mini,
     Fps,
     App,
     Fallback,
@@ -209,6 +210,7 @@ const ROWS: [Row; 34] = [
     row!(Distance, "吸附距离", 2, 4, 0, Slider(0., 96., 1.)),
     row!(DurationSec, "展开时长", 2, 5, 0, Slider(0., 15., 0.1)),
     row!(IslandWidth, "胶囊宽度", 2, 6, 0, Slider(176., 300., 1.)),
+    row!(Mini, "Mini 形态", 2, 7, 0, Segments),
     row!(Fps, "帧率档位", 3, 0, 0, Segments),
     row!(App, "首选播放器", 3, 1, 0, Text),
     row!(Fallback, "允许回退到其他播放器", 3, 2, 0, Switch),
@@ -223,6 +225,8 @@ impl Row {
     fn boxes(self) -> (Box2, Box2) {
         let (y, h) = if self.page == 0 {
             (238. + 26. * self.line as f32, 25.)
+        } else if self.page == 2 {
+            (240. + 32. * self.line as f32, 28.)
         } else {
             (240. + 36. * self.line as f32, 28.)
         };
@@ -248,6 +252,7 @@ impl Key {
             ThemeKey => &Theme::LABELS,
             FontKey => &FontPreset::LABELS,
             Dock => DOCK_NAMES,
+            Mini => &MiniStyle::LABELS,
             Transition => &CoverTransition::LABELS,
             Style => STYLE_NAMES,
             _ => FPS_NAMES,
@@ -296,6 +301,7 @@ impl Key {
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
             Dock => (c.dock_mode as usize).to_string(),
+            Mini => (c.mini_style as usize).to_string(),
             X => c.x.to_string(),
             Y => c.y.to_string(),
             OffsetX => c.island_offset_x.to_string(),
@@ -360,6 +366,11 @@ impl Key {
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?;
                 c.apply_font_preset(preset);
+            }
+            Mini => {
+                c.mini_style = *MiniStyle::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
             }
             Transition => {
                 c.cover_transition = *CoverTransition::ALL.get(v.parse::<usize>().map_err(|_| bad())?).ok_or_else(bad)?;
@@ -547,6 +558,7 @@ struct Ui {
     base: Config,
     preview_style: CardStyle,
     alternate_cover: bool,
+    preview_mini: bool,
     raw: HashMap<Key, String>,
     error: Option<(Key, String)>,
     notice: String,
@@ -578,6 +590,7 @@ impl Ui {
             base: c.clone(),
             preview_style: c.card_style,
             alternate_cover: false,
+            preview_mini: false,
             draft: c,
             raw: HashMap::new(),
             error: None,
@@ -617,6 +630,7 @@ impl Ui {
             self.old_page = self.page;
             self.page = page;
             self.manual = None;
+            self.preview_mini = false;
             self.springs
                 .insert(Motion::Page, Spring::fixed(0., Instant::now()));
         }
@@ -1463,6 +1477,9 @@ impl Graphics {
         );
         g.stroke(surf, well, 12., WHITE, 0.08);
         let mut c = u.draft.clone();
+        if u.preview_mini && !c.dock_mode.is_mini() {
+            c.dock_mode = DockMode::MiniRight;
+        }
         let desired_style = c.card_style;
         let mut style_alpha = u.anim(Motion::PreviewStyle, flag(u.preview_style == desired_style), 48., 1.);
         if style_alpha == 0. && u.preview_style != desired_style {
@@ -2032,7 +2049,15 @@ impl Page {
     unsafe fn select_segment(&self, key: Key, index: usize) {
         let mut u = self.ui.borrow_mut();
         u.set(key, index.to_string());
-        if key == Transition { u.alternate_cover = !u.alternate_cover; }
+        match key {
+            Transition => u.alternate_cover = !u.alternate_cover,
+            Mini => {
+                u.preview_mini = true;
+                u.manual = Some(false);
+            }
+            Dock => u.preview_mini = false,
+            _ => (),
+        }
         let result = match key {
             ThemeKey => {
                 let (bg, title, artist, accent) = u.draft.theme.preset_colors();
@@ -2308,6 +2333,7 @@ fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         TitleSize => dst.title_size = src.title_size,
         ArtistSize => dst.artist_size = src.artist_size,
         Dock => dst.dock_mode = src.dock_mode,
+        Mini => dst.mini_style = src.mini_style,
         X => dst.x = src.x,
         Y => dst.y = src.y,
         OffsetX => dst.island_offset_x = src.island_offset_x,

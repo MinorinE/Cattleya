@@ -237,6 +237,7 @@ pub(crate) struct Surface<'a> {
     w: i32,
     h: i32,
     clip: RECT,
+    scissor: Option<RECT>,
     scale: f32,
     tx: f32,
     ty: f32,
@@ -252,6 +253,7 @@ impl<'a> Surface<'a> {
             w,
             h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
+            scissor: None,
             scale: 1.0,
             tx: 0.0,
             ty: 0.0,
@@ -263,6 +265,7 @@ impl<'a> Surface<'a> {
         let (w, h) = (image.w as i32, image.h as i32);
         Self { pixels: &mut image.pixels, w, h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
+            scissor: None,
             scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
     }
 
@@ -279,7 +282,19 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pixels.fill(0);
+        if let Some(r) = self.scissor {
+            let stride = self.w as usize;
+            for y in r.top as usize..r.bottom as usize {
+                self.pixels[y * stride + r.left as usize..y * stride + r.right as usize].fill(0);
+            }
+        } else {
+            self.pixels.fill(0);
+        }
+    }
+
+    pub(super) fn restrict_to(&mut self, r: RectF) {
+        self.set_clip(r);
+        self.scissor = Some(self.clip);
     }
 
     pub(crate) fn set_clip(&mut self, r: RectF) {
@@ -289,6 +304,12 @@ impl<'a> Surface<'a> {
             right: (r.right.ceil() as i32).clamp(0, self.w),
             bottom: (r.bottom.ceil() as i32).clamp(0, self.h),
         };
+        if let Some(scissor) = self.scissor {
+            self.clip.left = self.clip.left.max(scissor.left);
+            self.clip.top = self.clip.top.max(scissor.top);
+            self.clip.right = self.clip.right.min(scissor.right);
+            self.clip.bottom = self.clip.bottom.min(scissor.bottom);
+        }
     }
 
     pub(crate) fn set_transform(&mut self, scale: f32, tx: f32, ty: f32) {
@@ -314,6 +335,26 @@ impl<'a> Surface<'a> {
             top: r.top * self.scale + self.ty,
             right: r.right * self.scale + self.tx,
             bottom: r.bottom * self.scale + self.ty,
+        }
+    }
+
+    pub(super) fn shade(&mut self, bounds: RectF, rgb: u32, coverage: impl Fn(f32, f32) -> f32) {
+        let stride = self.w as usize;
+        let x0 = (bounds.left.floor() as i32).max(self.clip.left);
+        let x1 = (bounds.right.ceil() as i32).min(self.clip.right);
+        let opacity = self.opacity;
+        for y in (bounds.top.floor() as i32).max(self.clip.top)..(bounds.bottom.ceil() as i32).min(self.clip.bottom) {
+            let row = &mut self.pixels[y as usize * stride..][..stride];
+            for x in x0..x1 {
+                let alpha = coverage(x as f32 + 0.5, y as f32 + 0.5) * opacity;
+                let a = (alpha * 255.0 + 0.5) as u32;
+                if a != 0 {
+                    let r = div255(((rgb >> 16) & 255) * a);
+                    let g = div255(((rgb >> 8) & 255) * a);
+                    let b = div255((rgb & 255) * a);
+                    blend_premul_over(&mut row[x as usize], a, r, g, b);
+                }
+            }
         }
     }
 

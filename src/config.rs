@@ -53,6 +53,8 @@ fps_mode=adaptive
 
 # 展开后的主卡样式（card_style: horizontal | portrait）
 card_style=horizontal
+# 贴边 Mini 形态（mini_style: capsule | tab | half_disc | vinyl）
+mini_style=capsule
 cover_transition=lens
 
 # 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
@@ -80,6 +82,10 @@ impl DockMode {
         self == Self::Floating
     }
 
+    pub(crate) fn is_mini(self) -> bool {
+        matches!(self, Self::MiniLeft | Self::MiniRight)
+    }
+
     pub(crate) fn as_str(self)->&'static str {
         match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
     }
@@ -95,6 +101,29 @@ impl CardStyle {
         match self {
             Self::Horizontal => "horizontal",
             Self::Portrait => "portrait",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MiniStyle {
+    #[default]
+    Capsule,
+    Tab,
+    HalfDisc,
+    Vinyl,
+}
+
+impl MiniStyle {
+    pub(crate) const ALL: [Self; 4] = [Self::Capsule, Self::Tab, Self::HalfDisc, Self::Vinyl];
+    pub(crate) const LABELS: [&'static str; 4] = ["竖胶囊", "磁吸标签", "半张唱片", "旋转唱片"];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Capsule => "capsule",
+            Self::Tab => "tab",
+            Self::HalfDisc => "half_disc",
+            Self::Vinyl => "vinyl",
         }
     }
 }
@@ -242,6 +271,7 @@ pub(crate) struct Config {
     pub dock_mode: DockMode,
     pub cover_transition: CoverTransition,
     pub card_style: CardStyle,
+    pub mini_style: MiniStyle,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: i32,
     pub island_offset_x: i32,
@@ -281,6 +311,7 @@ impl Default for Config {
             dock_mode: DockMode::Floating,
             cover_transition: CoverTransition::Lens,
             card_style: CardStyle::Horizontal,
+            mini_style: MiniStyle::default(),
             edge_snap_enabled: true,
             edge_snap_distance: 24,
             island_offset_x: 12,
@@ -379,6 +410,7 @@ impl Config {
             ("dock_mode", self.dock_mode.as_str().to_owned()),
             ("cover_transition", self.cover_transition.as_str().to_owned()),
             ("card_style", self.card_style.as_str().to_owned()),
+            ("mini_style", self.mini_style.as_str().to_owned()),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -508,6 +540,7 @@ impl Config {
                     legacy_portrait = value == "portrait";
                     field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
                 }
+                "mini_style" => field!(mini_style, MiniStyle::ALL.into_iter().find(|style| style.as_str() == value)),
                 "cover_transition" => field!(cover_transition, CoverTransition::ALL.into_iter().find(|t| t.as_str() == value)),
                 "card_style" => {
                     has_card_style = true;

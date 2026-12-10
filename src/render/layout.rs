@@ -1,4 +1,4 @@
-use super::portrait;
+use super::{mini, portrait};
 use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES};
 use crate::config::{CardStyle, Config, DockMode, MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_UI_SCALE, MIN_WIDTH, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_UI_SCALE, MAX_WIDTH};
 use windows::Win32::Foundation::{RECT, SIZE};
@@ -49,7 +49,8 @@ pub(super) fn canvas_size(c: &Config) -> (f32, f32) {
     let (w, h) = expanded_size(c);
     match c.dock_mode {
         DockMode::Island | DockMode::IslandTop => (w.max(island_width(c)), h),
-        _ => (w, h),
+        DockMode::MiniLeft | DockMode::MiniRight => (w, h.max(mini::size(c.mini_style).1)),
+        DockMode::Floating => (w, h),
     }
 }
 
@@ -101,15 +102,18 @@ pub(crate) fn card_radius(c: &Config) -> f32 {
 pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     use DockMode::*;
     let (w, h) = expanded_size(c);
-    let (canvas_w, _) = canvas_size(c);
+    let (canvas_w, canvas_h) = canvas_size(c);
     let pill_w = island_width(c);
     let left = if c.dock_mode == IslandTop { (canvas_w - w) * 0.5 } else { 0.0 };
-    let expanded_rect = rect(left, 0.0, left + w, h);
+    let top = (canvas_h - h) * 0.5;
+    let expanded_rect = rect(left, top, left + w, top + h);
+    let (mini_w, mini_h) = mini::size(c.mini_style);
+    let mini_top = (canvas_h - mini_h) * 0.5;
     let folded = match c.dock_mode {
         Island => rect(0.0, h - PILL_HEIGHT, pill_w, h),
         IslandTop => rect((canvas_w - pill_w) * 0.5, 0.0, (canvas_w + pill_w) * 0.5, 36.0),
-        MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
-        MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
+        MiniLeft => rect(0.0, mini_top, mini_w, mini_top + mini_h),
+        MiniRight => rect(w - mini_w, mini_top, w, mini_top + mini_h),
         Floating => rect(0.0, 0.0, w, h),
     };
     let card = rect(
@@ -143,12 +147,35 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
 pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
     let r = geometry(c, m).card;
     let px = |v: f32| (v * s).round() as i32;
+    if c.dock_mode.is_mini() && m == 0.0 {
+        let (w, h) = mini::size(c.mini_style);
+        let left = if c.dock_mode == DockMode::MiniRight { px(r.right) - px(w) } else { 0 };
+        let top = (px(canvas_size(c).1) - px(h)) / 2;
+        return RECT { left, top, right: left + px(w), bottom: top + px(h) };
+    }
     RECT {
         left: px(r.left),
         top: if c.dock_mode == DockMode::Island { px(r.bottom) - px(r.bottom - r.top) } else { px(r.top) },
         right: px(r.right),
         bottom: px(r.bottom),
     }
+}
+
+pub(crate) fn contains(c: &Config, m: f32, s: f32, x: i32, y: i32) -> bool {
+    let r = card_rect(c, m, s);
+    if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
+    let radius = card_radius(c).min((r.right - r.left) as f32 / (2.0 * s))
+        .min((r.bottom - r.top) as f32 / (2.0 * s)) * s;
+    if c.dock_mode.is_mini() && m < 1.0 {
+        let bounds = rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        return mini::Shape::new(c, bounds, s).contains(x as f32 + 0.5, y as f32 + 0.5, radius, m);
+    }
+    let edge_x = (x - r.left).min(r.right - 1 - x) as f32 + 0.5;
+    let bottom = r.bottom - 1 - y;
+    let edge_y = if c.dock_mode == DockMode::IslandTop { bottom } else { (y - r.top).min(bottom) };
+    let dx = (radius - edge_x).max(0.0);
+    let dy = (radius - edge_y as f32 - 0.5).max(0.0);
+    dx * dx + dy * dy <= radius * radius
 }
 
 pub(super) fn buttons(size: SIZE, s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {

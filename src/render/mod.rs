@@ -1,12 +1,13 @@
 mod animation;
 mod layout;
+mod mini;
 mod portrait;
 mod surface;
 mod text;
 mod theme;
 
 use crate::config::{
-    CardStyle, Config, CoverTransition, DockMode, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH, MIN_HEIGHT,
+    CardStyle, Config, CoverTransition, DockMode, MiniStyle, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH, MIN_HEIGHT,
     MIN_ISLAND_WIDTH, MIN_WIDTH,
 };
 use crate::smtc::{MediaSnapshot, Order};
@@ -24,8 +25,9 @@ use self::text::{font, Fonts};
 use self::theme::{extract_ambient, ThemeAnimator};
 
 pub(crate) use self::animation::{Pace, Spring};
+pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
-    card_radius, card_rect, card_size_within_budget, effective_scale, hit_test, in_resize_grip,
+    card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip,
     physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
@@ -93,6 +95,7 @@ struct StaticKey<S> {
     scale_bits: u32,
     dock_mode: DockMode,
     card_style: CardStyle,
+    mini_style: MiniStyle,
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
@@ -123,6 +126,7 @@ impl StaticKey<String> {
             scale_bits: self.scale_bits,
             dock_mode: self.dock_mode,
             card_style: self.card_style,
+            mini_style: self.mini_style,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -155,6 +159,7 @@ impl<'a> StaticKey<&'a str> {
             scale_bits: self.scale_bits,
             dock_mode: self.dock_mode,
             card_style: self.card_style,
+            mini_style: self.mini_style,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -340,12 +345,12 @@ impl CoverFade {
         true
     }
 
-    fn draw(&self, surf: &mut Surface<'_>, new: &Image, tile: RectF, radius: f32) {
+    fn draw(&self, surf: &mut Surface<'_>, new: &Image, tile: RectF, radius: f32, rotation: f32) {
         let p = self.progress;
         let q = 1.0 - p;
         let d = self.direction;
         let mut layer = |img: &Image, scale, angle, shift, alpha, reveal| {
-            surf.blit_cover_layer(img, tile, radius, scale, angle, shift, alpha, reveal);
+            surf.blit_cover_layer(img, tile, radius, scale, angle + rotation, shift, alpha, reveal);
         };
         match self.style {
             CoverTransition::Lens => {
@@ -545,6 +550,7 @@ impl Cache {
             scale_bits: s.to_bits(),
             dock_mode: c.dock_mode,
             card_style: c.card_style,
+            mini_style: c.mini_style,
             corner_radius_bits: c.corner_radius.to_bits(),
             palette: *tokens,
             bg_alpha: c.bg_alpha,
@@ -731,7 +737,10 @@ impl Cache {
         }
 
         let bg_alpha = c.bg_alpha as f32 / 255.0;
-        if island_top {
+        let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, bounds, s));
+        if let Some(shape) = &mini_plate {
+            shape.plate(surf, c, tokens, radius, m);
+        } else if island_top {
             surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, tokens.card, bg_alpha);
             surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, tokens.ln.rgb, tokens.ln.alpha);
         } else {
@@ -750,16 +759,25 @@ impl Cache {
             CardStyle::Horizontal => (slot.r_bottom - 12.0 * slot.k).min(12.0 * slot.k).max(2.0),
             CardStyle::Portrait => portrait::COVER_RADIUS * slot.k,
         };
-        let (x0, y0, d0, r0) = match c.dock_mode {
-            DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
-            DockMode::IslandTop => ((lw - pill_w) * 0.5 + 4.0, 4.0, 28.0, 14.0),
-            DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
-            DockMode::Floating | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+        let folded = card_rect(c, 0.0, s);
+        let folded_bounds = rect(folded.left as f32, folded.top as f32, folded.right as f32, folded.bottom as f32);
+        let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, s));
+        let mini_details = mini_plate.as_ref().map(|_| mini::Shape::new(c,
+            rect(folded_bounds.left + ox, folded_bounds.top + oy, folded_bounds.right + ox, folded_bounds.bottom + oy), s));
+        let (x0, y0, d0, r0) = if let Some(shape) = &mini_cover {
+            let (tile, r) = shape.cover();
+            (tile.left / s, tile.top / s, (tile.right - tile.left) / s, r / s)
+        } else {
+            match c.dock_mode {
+                DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
+                DockMode::IslandTop => ((lw - pill_w) * 0.5 + 4.0, 4.0, 28.0, 14.0),
+                _ => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+            }
         };
         let q = (m / 0.60).clamp(0.0, 1.0);
         let cover_px = |v: f32| {
             let px = v * s;
-            if island_top || portrait { px } else { px.round() }
+            if island_top || portrait || mini_cover.is_some() { px } else { px.round() }
         };
         let pad = cover_px(lerp(x0, slot.ox + 12.0 * slot.k, q));
         let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
@@ -768,19 +786,30 @@ impl Cache {
         let tile = rect(pad, top, pad + side, top + side);
         let stroke_width = if portrait { s * slot.k } else { 1.0 };
         let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
+        if let Some(shape) = &mini_details {
+            if ac > 0.001 { shape.grooves(surf, ac); }
+        }
+        let rotation = if m == 0.0 {
+            mini_cover.as_ref().zip(a.mini).map_or(0.0, |(shape, frame)| shape.cover_angle(frame))
+        } else {
+            0.0
+        };
         if let Some(cover) = &self.cover {
             if let Some(fade) = &self.fade {
-                fade.draw(surf, cover, tile, r);
+                fade.draw(surf, cover, tile, r, rotation);
+            } else if rotation != 0.0 {
+                surf.blit_cover_layer(cover, tile, r, 1.0, rotation, 0.0, 1.0, 1.0);
             } else {
                 surf.blit_cover(cover, tile, r, 1.0);
             }
-            surf.stroke_rounded_rect_width(tile, r, tokens.ln.rgb, cover_line_alpha, stroke_width);
+            let cover_stroke = if mini_cover.is_some() { q } else { 1.0 };
+            surf.stroke_rounded_rect_width(tile, r, tokens.ln.rgb, cover_line_alpha * cover_stroke, stroke_width);
         } else {
             surf.fill_rounded_rect(tile, r, tokens.fg, 0.05);
-            if portrait {
+            if portrait && mini_cover.is_none() {
                 surf.stroke_rounded_rect_width(tile, r, tokens.ln.rgb, cover_line_alpha, stroke_width);
             }
-            let z = (side / (72.0 * s)).clamp(0.5, 1.0);
+            let z = (side / (72.0 * s)).min(1.0);
             let span = side / z;
             let shift = (span - 72.0 * s) * 0.5;
             surf.set_transform(z, ox + pad, oy + top);
@@ -796,13 +825,14 @@ impl Cache {
 
         surf.set_transform(1.0, ox, oy);
         if ac > 0.001 {
+            if let Some((shape, frame)) = mini_details.as_ref().zip(a.mini) {
+                shape.details(surf, c, tokens, frame, ac);
+            }
+        }
+        if ac > 0.001 && island {
             let dx = pad + side - (x0 + d0) * s;
             let folded_left = x0 - 4.0;
-            let cy = if island {
-                top + side * 0.5
-            } else {
-                top + side - 8.0 * s
-            };
+            let cy = top + side * 0.5;
             if island {
                 if let Some((_, _, _, mask)) = &self.island_title {
                     let tx = (folded_left + 44.0) * s + dx;
@@ -820,19 +850,15 @@ impl Cache {
                 }
             }
             if media.is_some() {
-                let cx = if island {
-                    (folded_left + pill_w - 18.0) * s + dx
-                } else {
-                    pad + side - 8.0 * s
-                };
+                let cx = (folded_left + pill_w - 18.0) * s + dx;
                 // The folded indicators can reach the plate edge as the portrait cover grows.
-                let ac = if island && portrait {
+                let ac = if portrait {
                     ac * smooth((plate.right - cx - 8.0 * s) / (8.0 * s))
                 } else {
                     ac
                 };
                 let dot = a.dot.value;
-                if island && c.spectrum_enabled {
+                if c.spectrum_enabled {
                     for (j, bands) in a.bands.chunks_exact(3).enumerate() {
                         let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
                         let x = (cx + (4.0 * j as f32 - 7.0) * s).round();
@@ -845,9 +871,6 @@ impl Cache {
                     }
                     surf.fill_circle(cx, cy, 2.0 * s, tokens.mut_fg, 0.45 * (1.0 - dot) * ac);
                 } else {
-                    if !island {
-                        surf.fill_circle(cx, cy, 5.0 * s, tokens.card, (c.bg_alpha as f32 / 255.0) * ac);
-                    }
                     surf.fill_circle(cx, cy, 4.0 * s, tokens.ac, 0.14 * dot * ac);
                     let rgb = lerp_rgb(tokens.mut_fg, tokens.ac, dot);
                     surf.fill_circle(cx, cy, 2.0 * s, rgb, lerp(0.45, 0.95, dot) * ac);
@@ -891,7 +914,9 @@ impl Cache {
         };
         surf.reset_transform();
         surf.set_opacity(1.0);
-        if apply_mask && (ae > 0.001 || self.fade.is_some()) {
+        if let Some(shape) = &mini_plate {
+            shape.outline(surf, tokens, radius, m);
+        } else if apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(bounds, radius, island_top);
         }
         result
@@ -1149,6 +1174,7 @@ struct PreviewSteadyKey<S> {
     island_width: i32,
     dock_mode: DockMode,
     card_style: CardStyle,
+    mini_style: MiniStyle,
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
@@ -1176,6 +1202,7 @@ impl PreviewSteadyKey<String> {
             island_width: self.island_width,
             dock_mode: self.dock_mode,
             card_style: self.card_style,
+            mini_style: self.mini_style,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -1205,6 +1232,7 @@ impl PreviewSteadyKey<&'_ str> {
             island_width: self.island_width,
             dock_mode: self.dock_mode,
             card_style: self.card_style,
+            mini_style: self.mini_style,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -1343,6 +1371,8 @@ unsafe fn ensure_fonts_for(
 pub(crate) struct Renderer {
     suspended: bool,
     animation: Animation,
+    mini: mini::Motion,
+    mini_stamp: Option<mini::Stamp>,
     morph: Spring,
     theme: ThemeAnimator,
     cache: Cache,
@@ -1373,6 +1403,8 @@ impl Renderer {
         Ok(Self {
             suspended: false,
             animation: Animation::new(),
+            mini: mini::Motion::new(Instant::now()),
+            mini_stamp: None,
             morph: Spring::fixed(initial, Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::new(),
@@ -1521,6 +1553,7 @@ impl Renderer {
             island_width: c.island_width.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH),
             dock_mode: c.dock_mode,
             card_style: c.card_style,
+            mini_style: c.mini_style,
             corner_radius_bits: c.corner_radius.to_bits(),
             palette: tokens,
             bg_alpha: c.bg_alpha,
@@ -1550,6 +1583,7 @@ impl Renderer {
             preview.steady_key = None;
             let mut a = Animation::new();
             a.playing = true;
+            a.mini = c.dock_mode.is_mini().then(|| mini::Frame::sample(c));
             a.dot.value = 1.0;
             a.progress = 0.42;
             a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
@@ -1599,6 +1633,8 @@ impl Renderer {
 
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.mini.stop(Instant::now());
+        self.mini_stamp = None;
         self.cache.fade = None;
         self.cache.previous_click = None;
         self.animation.reset_text();
@@ -1641,14 +1677,22 @@ impl Renderer {
                 now,
             )
         };
-        let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
-        let pace = if moving || tween || theme_moving || cover_moving {
-            Pace::High
-        } else if steady {
-            Pace::Steady
+        let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
+        let pace = if folded {
+            let pace = self.mini.update(c, media, now);
+            if theme_moving || cover_moving { Pace::Mini } else { pace }
         } else {
-            Pace::Idle
+            self.mini.stop(now);
+            let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
+            if moving || tween || theme_moving || cover_moving {
+                Pace::High
+            } else if steady {
+                Pace::Steady
+            } else {
+                Pace::Idle
+            }
         };
+        self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
         let steady_media = media.filter(|_| {
             pace == Pace::Steady
                 && self.animation.playing
@@ -1670,10 +1714,20 @@ impl Renderer {
 
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
+        let stamp = (folded && !cover_moving && !theme_moving).then(|| {
+            mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame())
+        });
+        let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
+            .and_then(|(old, next)| next.damage(&old, c));
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
             let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
             self.clear_static_cache();
             self.dib = Some(next);
+            damage = None;
+        }
+        if damage.is_some_and(|areas| areas.iter().all(Option::is_none)) {
+            self.mini_stamp = stamp;
+            return Ok(pace);
         }
         ensure_fonts_for(
             &self.write,
@@ -1686,7 +1740,14 @@ impl Renderer {
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
-        {
+        if let Some(areas) = damage {
+            for area in areas.into_iter().flatten() {
+                let mut surf = Surface::new(dib);
+                surf.restrict_to(area);
+                self.cache.draw(&mut surf, c, &tokens, media, fonts, scale, &self.animation,
+                    self.morph.value, &self.write, None)?;
+            }
+        } else {
             let mut surf = Surface::new(dib);
             if let Some(media) = steady_media {
                 self.cache.draw_steady(
@@ -1716,6 +1777,7 @@ impl Renderer {
             }
         }
         dib.present_alpha(hwnd, 255)?;
+        self.mini_stamp = stamp;
         Ok(pace)
     }
 }

@@ -1,0 +1,519 @@
+use super::animation::Pace;
+use super::CoverId;
+use super::layout::{lerp, smooth};
+use super::surface::{rect, RectF, Surface};
+use super::theme::ThemePalette;
+use crate::config::{Config, DockMode, MiniStyle};
+use crate::smtc::MediaSnapshot;
+use std::f32::consts::{FRAC_PI_2, TAU};
+use std::time::{Duration, Instant};
+
+pub(super) fn size(style: MiniStyle) -> (f32, f32) {
+    match style {
+        MiniStyle::Capsule => (28.0, 100.0),
+        MiniStyle::Tab => (40.0, 64.0),
+        MiniStyle::HalfDisc => (30.0, 60.0),
+        MiniStyle::Vinyl => (46.0, 64.0),
+    }
+}
+
+pub(super) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
+pub(super) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
+
+#[derive(Clone, Copy)]
+struct Tween {
+    from: f32,
+    to: f32,
+    start: Instant,
+}
+
+impl Tween {
+    fn fixed(value: f32, now: Instant) -> Self {
+        Self { from: value, to: value, start: now }
+    }
+
+    fn value(self, now: Instant, seconds: f32) -> f32 {
+        let x = (now.duration_since(self.start).as_secs_f32() / seconds).clamp(0.0, 1.0);
+        if seconds == 0.4 {
+            lerp(self.from, self.to, arm_ease(x))
+        } else {
+            lerp(self.from, self.to, smooth(x))
+        }
+    }
+
+    fn update(&mut self, target: f32, now: Instant, seconds: f32) -> f32 {
+        let value = self.value(now, seconds);
+        if self.to != target {
+            *self = Self { from: value, to: target, start: now };
+        }
+        value
+    }
+
+    fn moving(self, now: Instant, seconds: f32) -> bool {
+        self.from != self.to && now.duration_since(self.start).as_secs_f32() < seconds
+    }
+}
+
+fn arm_ease(x: f32) -> f32 {
+    if x == 0.0 || x == 1.0 { return x; }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..16 {
+        let t = (lo + hi) * 0.5;
+        let s = 1.0 - t;
+        let bx = 0.9 * s * s * t + 1.2 * s * t * t + t * t * t;
+        if bx < x { lo = t; } else { hi = t; }
+    }
+    1.0 - (1.0 - (lo + hi) * 0.5).powi(3)
+}
+
+pub(super) struct Motion {
+    angle: f32,
+    last_spin: Option<Instant>,
+    arm: Tween,
+    ring: Tween,
+    style: Option<MiniStyle>,
+    last_progress: Option<Instant>,
+    last_visual: Option<Instant>,
+    playing: bool,
+    frame: Frame,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct Frame {
+    pub(super) angle: f32,
+    arm: f32,
+    ring_alpha: f32,
+    progress: Option<f32>,
+    dots: [u8; 3],
+}
+
+impl Frame {
+    pub(super) fn sample(c: &Config) -> Self {
+        Self {
+            angle: 0.0,
+            arm: 14.0,
+            ring_alpha: 1.0,
+            progress: c.progress_enabled.then_some(0.42),
+            dots: if c.spectrum_enabled { [2, 4, 3] } else { [0; 3] },
+        }
+    }
+}
+
+impl Motion {
+    pub(super) fn new(now: Instant) -> Self {
+        Self {
+            angle: 0.0,
+            last_spin: None,
+            arm: Tween::fixed(30.0, now),
+            ring: Tween::fixed(0.4, now),
+            style: None,
+            last_progress: None,
+            last_visual: None,
+            playing: false,
+            frame: Frame { angle: 0.0, arm: 30.0, ring_alpha: 0.4, progress: None, dots: [0; 3] },
+        }
+    }
+
+    pub(super) fn stop(&mut self, now: Instant) {
+        self.spin(false, now);
+        self.style = None;
+    }
+
+    pub(super) fn frame(&self) -> Frame { self.frame }
+
+    fn spin(&mut self, spinning: bool, now: Instant) {
+        if let Some(last) = self.last_spin {
+            self.angle = (self.angle + now.duration_since(last).as_secs_f32() * (TAU / 10.0)) % TAU;
+        }
+        self.last_spin = spinning.then_some(now);
+    }
+
+    pub(super) fn update(&mut self, c: &Config, media: Option<&MediaSnapshot>, now: Instant) -> Pace {
+        let playing = media.is_some_and(|m| m.status == "Playing");
+        let spinning = playing && matches!(c.mini_style, MiniStyle::HalfDisc | MiniStyle::Vinyl);
+        self.spin(spinning, now);
+        let entered = self.style.replace(c.mini_style) != Some(c.mini_style);
+        let arm = if playing { 14.0 } else { 30.0 };
+        let ring = if playing { 1.0 } else { 0.4 };
+        if entered {
+            self.arm = Tween::fixed(arm, now);
+            self.ring = Tween::fixed(ring, now);
+            self.last_progress = None;
+        }
+        let playback_changed = self.playing != playing;
+        self.playing = playing;
+        let sample = entered || playback_changed
+            || self.last_visual.is_none_or(|t| now.duration_since(t) >= FRAME_PERIOD);
+        if sample {
+            self.last_visual = Some(now);
+            self.frame.angle = self.angle;
+        }
+        match c.mini_style {
+            MiniStyle::Capsule => {
+                let progress = if c.progress_enabled {
+                    media.and_then(|m| m.timeline?.progress_at(now, playing))
+                } else {
+                    None
+                };
+                let dimming = self.ring.to != ring;
+                if dimming || progress.is_none() || !playing || self.frame.progress.is_none()
+                    || self.last_progress.is_none_or(|t| now.duration_since(t) >= PROGRESS_PERIOD)
+                {
+                    self.frame.progress = progress;
+                    self.last_progress = Some(now);
+                }
+                let ring_alpha = self.ring.update(ring, now, 0.3);
+                if !playing || !c.spectrum_enabled {
+                    self.frame.dots = [0; 3];
+                } else if sample {
+                    self.frame.dots = dots(crate::audio::levels());
+                }
+                if sample || !self.ring.moving(now, 0.3) { self.frame.ring_alpha = ring_alpha; }
+                let meter_active = playing && c.spectrum_enabled
+                    && (self.frame.dots != [0; 3] || crate::audio::has_signal());
+                if meter_active || (progress.is_some() && self.ring.moving(now, 0.3)) {
+                    Pace::Mini
+                } else if playing && progress.is_some() {
+                    Pace::Progress
+                } else {
+                    Pace::Idle
+                }
+            }
+            MiniStyle::Vinyl => {
+                let angle = self.arm.update(arm, now, 0.4);
+                if sample || !self.arm.moving(now, 0.4) { self.frame.arm = angle; }
+                if spinning || self.arm.moving(now, 0.4) { Pace::Mini } else { Pace::Idle }
+            }
+            MiniStyle::HalfDisc if spinning => Pace::Mini,
+            _ => Pace::Idle,
+        }
+    }
+}
+
+fn dots(levels: [f32; 12]) -> [u8; 3] {
+    std::array::from_fn(|i| {
+        let peak = levels[i * 4..i * 4 + 4].iter().copied().fold(0.0, f32::max);
+        (peak.clamp(0.0, 1.0) * 4.0).round() as u8
+    })
+}
+
+pub(crate) fn audible(levels: &[f32; 12]) -> bool {
+    levels.iter().any(|&level| level >= 0.125)
+}
+
+#[derive(PartialEq)]
+struct Appearance {
+    style: MiniStyle,
+    dock: DockMode,
+    bounds: (i32, i32, i32, i32),
+    scale: f32,
+    palette: ThemePalette,
+    bg_alpha: u8,
+    spectrum: bool,
+    progress: bool,
+    cover: Option<CoverId>,
+}
+
+pub(super) struct Stamp {
+    appearance: Appearance,
+    frame: Frame,
+}
+
+impl Stamp {
+    pub(super) fn new(c: &Config, s: f32, tokens: ThemePalette, cover: Option<CoverId>, frame: Frame) -> Self {
+        let r = super::layout::card_rect(c, 0.0, s);
+        let appearance = Appearance {
+            style: c.mini_style, dock: c.dock_mode, bounds: (r.left, r.top, r.right, r.bottom),
+            scale: s, palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
+            progress: c.progress_enabled, cover,
+        };
+        Self { appearance, frame }
+    }
+
+    // None requests a full repaint. An empty pair means the displayed pixels are unchanged.
+    pub(super) fn damage(&self, old: &Self, c: &Config) -> Option<[Option<RectF>; 2]> {
+        if self.appearance != old.appearance { return None; }
+        let (left, top, right, bottom) = self.appearance.bounds;
+        let bounds = rect(left as f32, top as f32, right as f32, bottom as f32);
+        let shape = Shape::new(c, bounds, self.appearance.scale);
+        let frame = self.frame;
+        let previous = old.frame;
+        let spun = self.appearance.cover.is_some() && frame.angle != previous.angle;
+        let cover = || {
+            let (r, _) = shape.cover();
+            rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0)
+        };
+        Some(match c.mini_style {
+            MiniStyle::Capsule => [
+                (frame.progress != previous.progress
+                    || (frame.progress.is_some() && frame.ring_alpha != previous.ring_alpha))
+                    .then(|| shape.damage_rect(0.0, 0.0, 28.0, 28.0)),
+                (frame.dots != previous.dots).then(|| shape.damage_rect(7.0, 69.0, 24.0, 89.0)),
+            ],
+            MiniStyle::Tab => [None, None],
+            MiniStyle::HalfDisc => [spun.then(cover), None],
+            MiniStyle::Vinyl => [spun.then(cover), (frame.arm != previous.arm)
+                .then(|| shape.damage_rect(16.0, 4.0, 32.0, 32.0))],
+        })
+    }
+}
+
+// Define all coordinates in right-docked space, including the clipped side of a tile.
+pub(super) struct Shape {
+    bounds: RectF,
+    s: f32,
+    left_dock: bool,
+    style: MiniStyle,
+}
+
+impl Shape {
+    pub(super) fn new(c: &Config, bounds: RectF, s: f32) -> Self {
+        Self { bounds, s, left_dock: c.dock_mode == DockMode::MiniLeft, style: c.mini_style }
+    }
+
+    fn x(&self, x: f32) -> f32 {
+        if self.left_dock { self.bounds.right - x * self.s } else { self.bounds.left + x * self.s }
+    }
+
+    fn y(&self, y: f32) -> f32 { self.bounds.top + y * self.s }
+
+    fn outer_x(&self, x: f32) -> f32 {
+        if self.left_dock { self.bounds.right - x } else { x - self.bounds.left }
+    }
+
+    fn direction(&self) -> f32 { if self.left_dock { -1.0 } else { 1.0 } }
+
+    fn tile(&self, x: f32, y: f32, d: f32) -> RectF {
+        let (a, b) = (self.x(x), self.x(x + d));
+        rect(a.min(b), self.y(y), a.max(b), self.y(y + d))
+    }
+
+    fn damage_rect(&self, x0: f32, y0: f32, x1: f32, y1: f32) -> RectF {
+        let (a, b) = (self.x(x0), self.x(x1));
+        rect(a.min(b) - 1.0, self.y(y0) - 1.0, a.max(b) + 1.0, self.y(y1) + 1.0)
+    }
+
+    pub(super) fn cover(&self) -> (RectF, f32) {
+        let (x, y, d, r) = match self.style {
+            MiniStyle::Capsule => (6.0, 6.0, 16.0, 8.0),
+            MiniStyle::Tab => (6.0, 6.0, 52.0, 7.0),
+            MiniStyle::HalfDisc => (5.0, 5.0, 50.0, 25.0),
+            MiniStyle::Vinyl => {
+                let inset = 48.0 * 0.31;
+                let radius = 24.0 - inset;
+                (6.0 + inset, 8.0 + inset, 2.0 * radius, radius)
+            }
+        };
+        (self.tile(x, y, d), r * self.s)
+    }
+
+    pub(super) fn cover_angle(&self, frame: Frame) -> f32 {
+        if matches!(self.style, MiniStyle::HalfDisc | MiniStyle::Vinyl) {
+            frame.angle * self.direction()
+        } else {
+            0.0
+        }
+    }
+
+    fn radii(&self, expanded_radius: f32, morph: f32) -> (f32, f32) {
+        let folded = match self.style {
+            MiniStyle::Capsule => 14.0,
+            MiniStyle::Tab => 10.0,
+            MiniStyle::HalfDisc => 30.0,
+            MiniStyle::Vinyl => 12.0,
+        } * self.s;
+        let max = (self.bounds.right - self.bounds.left).min((self.bounds.bottom - self.bounds.top) * 0.5);
+        (lerp(folded, expanded_radius, morph).min(max), lerp(0.0, expanded_radius, morph).min(max))
+    }
+
+    fn distance(&self, x: f32, y: f32, radii: (f32, f32)) -> f32 {
+        let u = self.outer_x(x);
+        let width = self.bounds.right - self.bounds.left;
+        let half = (self.bounds.bottom - self.bounds.top) * 0.5;
+        let v = (y - self.bounds.top - half).abs() - half;
+        let side = |edge: f32, r: f32| {
+            let dx = r - edge;
+            let dy = v + r;
+            f32::hypot(f32::max(dx, 0.0), dy.max(0.0)) + f32::max(dx, dy).min(0.0) - r
+        };
+        side(u, radii.0).max(side(width - u, radii.1))
+    }
+
+    pub(super) fn contains(&self, x: f32, y: f32, radius: f32, morph: f32) -> bool {
+        self.distance(x, y, self.radii(radius, morph)) <= 0.0
+    }
+
+    pub(super) fn plate(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, radius: f32, m: f32) {
+        let radii = self.radii(radius, m);
+        surf.shade(self.bounds, tokens.card, |x, y| {
+            (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0) * f32::from(c.bg_alpha) / 255.0
+        });
+    }
+
+    pub(super) fn outline(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, radius: f32, m: f32) {
+        let radii = self.radii(radius, m);
+        let stroke = |x, y| {
+            let d = self.distance(x, y, radii);
+            (0.5 - d).clamp(0.0, 1.0) - (-0.5 - d).clamp(0.0, 1.0)
+        };
+        let accent = |x| {
+            if self.style == MiniStyle::Tab {
+                (radii.0 + 0.5 - self.outer_x(x)).clamp(0.0, 1.0) * (1.0 - smooth(m / 0.30))
+            } else {
+                0.0
+            }
+        };
+        surf.shade(self.bounds, tokens.ln.rgb, |x, y| stroke(x, y) * (1.0 - accent(x)) * tokens.ln.alpha);
+        if self.style == MiniStyle::Tab {
+            surf.shade(self.bounds, tokens.ac, |x, y| stroke(x, y) * accent(x));
+        }
+    }
+
+    pub(super) fn grooves(&self, surf: &mut Surface<'_>, alpha: f32) {
+        if self.style != MiniStyle::Vinyl { return; }
+        let tile = self.tile(6.0, 8.0, 48.0);
+        let (cx, cy) = (self.x(30.0), self.y(32.0));
+        let radius = 24.0 * self.s;
+        surf.fill_circle(cx, cy, radius, 0x0c0c0c, alpha);
+        surf.shade(tile, 0x1a1a1a, |x, y| {
+            let r = (x - cx).hypot(y - cy);
+            let stripe = (0.5 * self.s + 0.5 - (r.rem_euclid(2.0 * self.s) - 1.5 * self.s).abs())
+                .clamp(0.0, 1.0);
+            stripe * (radius - r + 0.5).clamp(0.0, 1.0) * alpha
+        });
+    }
+
+    pub(super) fn details(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, frame: Frame, alpha: f32) {
+        match self.style {
+            MiniStyle::Capsule => {
+                if c.progress_enabled { self.progress(surf, tokens, frame, alpha); }
+                if c.spectrum_enabled { self.meter(surf, tokens.ac, frame.dots, alpha); }
+            }
+            MiniStyle::HalfDisc => self.hole(surf, tokens, 30.0, 30.0, alpha),
+            MiniStyle::Vinyl => {
+                self.hole(surf, tokens, 30.0, 32.0, alpha);
+                self.arm(surf, tokens.ac, frame.arm, alpha);
+            }
+            MiniStyle::Tab => (),
+        }
+    }
+
+    fn meter(&self, surf: &mut Surface<'_>, color: u32, dots: [u8; 3], alpha: f32) {
+        for (col, count) in dots.into_iter().enumerate() {
+            let x = self.x(9.5 + 6.0 * col as f32);
+            for row in 0..4 {
+                let y = self.y(86.5 - 6.0 * f32::from(row));
+                let brightness = if row >= count { 0.12 } else if row == 3 { 0.95 } else { 0.6 };
+                surf.fill_circle(x, y, 1.5 * self.s, color, brightness * alpha);
+            }
+        }
+    }
+
+    fn hole(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, x: f32, y: f32, alpha: f32) {
+        let tile = self.tile(x - 3.0, y - 3.0, 6.0);
+        surf.fill_rounded_rect(tile, 3.0 * self.s, tokens.card, alpha);
+        surf.stroke_rounded_rect(tile, 3.0 * self.s, tokens.ln.rgb, tokens.ln.alpha * alpha);
+    }
+
+    fn arm(&self, surf: &mut Surface<'_>, color: u32, angle: f32, alpha: f32) {
+        let (sin, cos) = angle.to_radians().sin_cos();
+        let (cx, cy) = (self.x(30.0), self.y(5.0));
+        let (dx, dy) = (-sin * self.direction(), cos);
+        let length = 26.0 * self.s;
+        let width = 0.5 * self.s;
+        let (ex, ey) = (cx + dx * length, cy + dy * length);
+        let bounds = rect(cx.min(ex) - width, cy - width, cx.max(ex) + width, ey + width);
+        surf.shade(bounds, color, |x, y| {
+            let (x, y) = (x - cx, y - cy);
+            let u = x * dx + y * dy;
+            let v = (x * dy - y * dx).abs();
+            (0.5 + u.min(length - u).min(width - v)).clamp(0.0, 1.0) * 0.75 * alpha
+        });
+    }
+
+    fn progress(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, frame: Frame, alpha: f32) {
+        let (cx, cy) = (self.x(14.0), self.y(14.0));
+        let r = 12.0 * self.s;
+        let extent = r + 1.25;
+        let bounds = rect(cx - extent, cy - extent, cx + extent, cy + extent);
+        let ring = |x: f32, y: f32| (1.25 - ((x - cx).hypot(y - cy) - r).abs()).clamp(0.0, 1.0);
+        surf.shade(bounds, tokens.ln.rgb, |x, y| ring(x, y) * tokens.ln.alpha * alpha);
+        let Some(progress) = frame.progress.filter(|p| *p > 0.0) else { return; };
+        let end = progress * TAU;
+        let (sin, cos) = end.sin_cos();
+        let direction = self.direction();
+        surf.shade(bounds, tokens.ac, |x, y| {
+            let dx = (x - cx) * direction;
+            let dy = y - cy;
+            let angle = (dy.atan2(dx) + FRAC_PI_2).rem_euclid(TAU);
+            let cov = if angle <= end {
+                ring(x, y)
+            } else {
+                let cap = dx.hypot(dy + r).min((dx - r * sin).hypot(dy + r * cos));
+                (1.25 - cap).clamp(0.0, 1.0)
+            };
+            cov * frame.ring_alpha * alpha
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::render::layout::{card_rect, contains, physical_size};
+
+    #[test]
+    fn folded_dimensions_and_hit_regions_are_mirrored_at_fractional_scales() {
+        for (style, (width, height)) in MiniStyle::ALL.into_iter().zip([
+            (28.0_f32, 100.0_f32), (40.0, 64.0), (30.0, 60.0), (46.0, 64.0),
+        ]) {
+            for scale in [0.75, 1.0, 1.25, 1.5, 2.4] {
+                let mut right = Config { mini_style: style, dock_mode: DockMode::MiniRight, ..Config::default() };
+                right.height = 96;
+                let left = Config { dock_mode: DockMode::MiniLeft, ..right.clone() };
+                let r = card_rect(&right, 0.0, scale);
+                let l = card_rect(&left, 0.0, scale);
+                let canvas = physical_size(&right, scale);
+                assert_eq!(r.right, canvas.cx);
+                assert_eq!(l.left, 0);
+                assert_eq!(r.right - r.left, (width * scale).round() as i32);
+                assert_eq!(r.bottom - r.top, (height * scale).round() as i32);
+                assert!(r.top >= 0 && r.bottom <= canvas.cy);
+                assert!(contains(&right, 0.0, scale, r.right - 1, r.top));
+                assert!(!contains(&right, 0.0, scale, r.left, r.top));
+                for y in r.top - 1..=r.bottom {
+                    for x in l.left - 1..=l.right {
+                        assert_eq!(contains(&left, 0.0, scale, x, y),
+                            contains(&right, 0.0, scale, canvas.cx - 1 - x, y));
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rotation_accumulates_only_during_playback() {
+        let start = Instant::now();
+        let mut motion = Motion::new(start);
+        motion.spin(true, start);
+        motion.spin(false, start + Duration::from_secs(2));
+        let paused = motion.angle;
+        assert!((paused - TAU * 0.2).abs() < 1e-6);
+        motion.spin(true, start + Duration::from_secs(8));
+        assert_eq!(motion.angle, paused);
+        motion.spin(true, start + Duration::from_secs(12));
+        assert!((motion.angle - TAU * 0.6).abs() < 1e-6);
+    }
+
+    #[test]
+    fn meter_wake_matches_the_first_visible_dot() {
+        let mut levels = [0.0; 12];
+        levels[5] = 0.124;
+        assert!(!audible(&levels));
+        assert_eq!(dots(levels), [0, 0, 0]);
+        levels[5] = 0.125;
+        levels[11] = 1.0;
+        assert!(audible(&levels));
+        assert_eq!(dots(levels), [0, 1, 4]);
+    }
+}
