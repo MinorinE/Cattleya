@@ -126,6 +126,10 @@ enum Key {
     Spectrum,
     Progress,
     Through,
+    UiScale,
+    IslandWidth,
+    AlwaysOnTop,
+    HideOnFullscreen,
 }
 use Key::*;
 #[derive(Clone, Copy)]
@@ -159,7 +163,7 @@ macro_rules! row {
         }
     };
 }
-const ROWS: [Row; 27] = [
+const ROWS: [Row; 31] = [
     row!(Width, "画布宽度", 0, 0, 1, Number),
     row!(Height, "画布高度", 0, 0, 2, Number),
     row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),
@@ -177,16 +181,20 @@ const ROWS: [Row; 27] = [
     row!(Y, "位置 Y", 2, 1, 2, Number),
     row!(OffsetX, "岛偏移 X", 2, 2, 1, Number),
     row!(OffsetY, "岛偏移 Y", 2, 2, 2, Number),
-    row!(Snap, "启用边缘吸附", 2, 3, 0, Switch),
+    row!(Snap, "边缘吸附", 2, 3, 1, Switch),
     row!(Distance, "吸附距离", 2, 4, 0, Slider(0., 96., 1.)),
-    row!(Peek, "切歌时自动展开", 2, 5, 0, Switch),
-    row!(DurationSec, "展开时长", 2, 6, 0, Slider(0., 15., 0.1)),
+    row!(Peek, "切歌展开", 2, 3, 2, Switch),
+    row!(DurationSec, "展开时长", 2, 5, 0, Slider(0., 15., 0.1)),
     row!(Fps, "帧率档位", 3, 0, 0, Segments),
     row!(App, "首选播放器", 3, 1, 0, Text),
     row!(Fallback, "允许回退到其他播放器", 3, 2, 0, Switch),
     row!(Spectrum, "显示频谱", 3, 3, 1, Switch),
     row!(Progress, "显示进度条", 3, 3, 2, Switch),
     row!(Through, "鼠标穿透", 3, 4, 0, Switch),
+    row!(UiScale, "整体缩放", 0, 6, 0, Slider(0.75, 1.60, 0.01)),
+    row!(IslandWidth, "胶囊宽度", 2, 6, 0, Slider(176., 300., 1.)),
+    row!(AlwaysOnTop, "窗口置顶", 3, 5, 0, Switch),
+    row!(HideOnFullscreen, "全屏时隐藏", 3, 6, 0, Switch),
 ];
 impl Row {
     fn boxes(self) -> (Box2, Box2) {
@@ -248,6 +256,10 @@ impl Key {
             Spectrum => c.spectrum_enabled.to_string(),
             Progress => c.progress_enabled.to_string(),
             Through => c.click_through.to_string(),
+            UiScale => format!("{:.2}", c.ui_scale),
+            IslandWidth => c.island_width.to_string(),
+            AlwaysOnTop => c.always_on_top.to_string(),
+            HideOnFullscreen => c.hide_on_fullscreen.to_string(),
         }
     }
     fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
@@ -315,11 +327,31 @@ impl Key {
             Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
             Through => c.click_through = v.parse().map_err(|_| bad())?,
+            UiScale => {
+                c.ui_scale = v.parse::<f32>().ok().filter(|n| (0.75..=1.60).contains(n))
+                    .ok_or("整体缩放必须在 0.75 到 1.60 之间。")?;
+            }
+            IslandWidth => {
+                c.island_width = v.parse::<i32>().ok().filter(|n| (176..=300).contains(n))
+                    .ok_or("胶囊宽度必须在 176 到 300 之间。")?;
+            }
+            AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
+            HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
         }
         Ok(())
     }
+    fn live_ini_key(self) -> Option<&'static str> {
+        match self {
+            UiScale => Some("ui_scale"),
+            IslandWidth => Some("island_width"),
+            AlwaysOnTop => Some("always_on_top"),
+            HideOnFullscreen => Some("hide_on_fullscreen"),
+            _ => None,
+        }
+    }
     fn dim(self, c: &Config) -> bool {
         match self {
+            IslandWidth => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
@@ -401,12 +433,15 @@ enum Motion {
     Popup,
     Stage,
     Scale,
+    Preview,
+    PreviewStyle,
     StageDim,
 }
 
 struct Ui {
     draft: Config,
     base: Config,
+    preview_style: CardStyle,
     raw: HashMap<Key, String>,
     error: Option<(Key, String)>,
     notice: String,
@@ -436,6 +471,7 @@ impl Ui {
         let now = Instant::now();
         Self {
             base: c.clone(),
+            preview_style: c.card_style,
             draft: c,
             raw: HashMap::new(),
             error: None,
@@ -486,9 +522,18 @@ impl Ui {
             .cloned()
             .unwrap_or_else(|| k.value(&self.draft))
     }
+    fn restart_preview(&mut self) {
+        self.springs.insert(Motion::Preview, Spring::fixed(0., Instant::now()));
+    }
     fn set(&mut self, k: Key, v: String) {
+        let previous = k.value(&self.draft);
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
+            if matches!(k, Radius | Alpha | Bg | TitleColor | ArtistColor | Accent | Family | TitleSize | ArtistSize | Spectrum | Progress)
+                && k.value(&self.draft) != previous
+            {
+                self.restart_preview();
+            }
         } else {
             self.raw.insert(k, v);
         }
@@ -592,7 +637,7 @@ impl Ui {
                 if let Slider(min, max, step) = k.row().kind {
                     let fraction = ((x - 368.) / 320.).clamp(0., 1.);
                     let value = min + ((max - min) * fraction / step).round() * step;
-                    self.set(k, ((value * 10.).round() / 10.).to_string());
+                    self.set(k, ((value * 100.).round() / 100.).to_string());
                 }
             }
             Hit::Sv | Hit::Hue => {
@@ -1231,6 +1276,14 @@ impl Graphics {
         );
         g.stroke(surf, well, 12., WHITE, 0.08);
         let mut c = u.draft.clone();
+        let desired_style = c.card_style;
+        let mut style_alpha = u.anim(Motion::PreviewStyle, flag(u.preview_style == desired_style), 48., 1.);
+        if style_alpha == 0. && u.preview_style != desired_style {
+            u.preview_style = desired_style;
+            style_alpha = u.anim(Motion::PreviewStyle, 1., 48., 0.);
+        }
+        c.card_style = u.preview_style;
+        let preview = u.anim(Motion::Preview, 1., 32., 1.);
         if font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
             let mut list = None;
             g.write.GetSystemFontCollection(&mut list, false)?;
@@ -1249,20 +1302,6 @@ impl Graphics {
         if fallback {
             c.font_family = "Microsoft YaHei UI".into();
         }
-        let size = crate::render::physical_size(&c, 1.);
-        let (width, height) = (size.cx as f32, size.cy as f32);
-        let fit = 1f32.min(512. / width).min(96. / height);
-        let scale = u.anim(Motion::Scale, fit, 30., fit);
-        // While zoom catches up to a growing draft, keep the interpolated canvas in the well.
-        let scale = if c.card_style == CardStyle::Portrait {
-            scale.min(fit)
-        } else {
-            c.width = c.width.min((512. / scale).round() as i32);
-            c.height = c.height.min((96. / scale).round() as i32);
-            scale
-        };
-        let size = crate::render::physical_size(&c, 1.);
-        let (width, height) = (size.cx as f32, size.cy as f32);
         let expanded = c.dock_mode.is_free() || u.manual.unwrap_or(u.page != 2);
         let m = u.anim(
             Motion::Stage,
@@ -1270,8 +1309,19 @@ impl Graphics {
             if expanded { 24. } else { 18. },
             1.,
         );
+        // Leave the preview header clear and fit the visible card rather than the full canvas.
+        let preview_area = area(well.x + 12., well.y + 28., well.w - 24., well.h - 36.);
+        let fit = |m| {
+            let card = card_rect(&c, m, 1.);
+            (preview_area.w / (card.right - card.left) as f32)
+                .min(preview_area.h / (card.bottom - card.top) as f32)
+        };
+        let preferred = c.ui_scale * if u.page == 2 && !expanded { 1.65 } else { 1. };
+        let goal = preferred.min(fit(flag(expanded)));
+        let scale = u.anim(Motion::Scale, goal, 30., goal).min(fit(m))
+            * mix(0.94, 1., style_alpha * preview);
         g.layer(smooth((t - 0.68) / 0.26), 0., 0.);
-        let caption = if fit >= 1. {
+        let caption = if goal >= 1. {
             "实时预览".to_string()
         } else {
             format!("缩放 {}%", (scale * 100.).round())
@@ -1349,21 +1399,15 @@ impl Graphics {
             );
         }
         g.layer(1., 0., 0.);
-        // Position the visible sub-card, including the right/bottom inset of collapsed modes.
-        let m = mix(u.m0, m, t);
-        let p = mix(1., scale, t);
-        let visible = card_rect(&c, m, g.s * p);
+        let origin_card = card_rect(&c, u.m0, 1.);
+        let origin_scale = (u.origin.w / (origin_card.right - origin_card.left) as f32)
+            .min(u.origin.h / (origin_card.bottom - origin_card.top) as f32);
+        let p = mix(origin_scale, scale, t);
         let end = card_rect(&c, m, g.s * scale);
-        let x = mix(
-            u.origin.x,
-            480. - width * scale / 2. + end.left as f32 / g.s,
-            t,
-        );
-        let y = mix(
-            u.origin.y,
-            124. - height * scale / 2. + end.top as f32 / g.s,
-            t,
-        );
+        let m = mix(u.m0, m, t);
+        let visible = card_rect(&c, m, g.s * p);
+        let x = mix(u.origin.x, preview_area.x + (preview_area.w - (end.right - end.left) as f32 / g.s) / 2., t);
+        let y = mix(u.origin.y, preview_area.y + (preview_area.h - (end.bottom - end.top) as f32 / g.s) / 2., t);
         let dest = area(
             x,
             y,
@@ -1372,8 +1416,9 @@ impl Graphics {
         );
         // The first and last frames use the main renderer's exact premultiplied pixels.
         let live = 1. - smooth(t / 0.36);
-        if live < 1. || desktop.is_none() {
-            crate::RENDERER.with(|r| {
+        if (live < 1. || desktop.is_none()) && style_alpha > 0. {
+            surf.set_opacity(mix(1., style_alpha, t));
+            let result = crate::RENDERER.with(|r| {
                 r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
                     surf,
                     &c,
@@ -1383,7 +1428,9 @@ impl Graphics {
                     y * g.s - visible.top as f32,
                     sample,
                 )
-            })?;
+            });
+            surf.set_opacity(1.);
+            result?;
         }
         if let Some(image) = desktop.as_ref().filter(|_| live > 0.) {
             let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
@@ -1433,8 +1480,12 @@ unsafe fn desktop(main: HWND) -> Result<(RECT, RECT, f32)> {
     let mut bounds = RECT::default();
     GetWindowRect(main, &mut bounds)?;
     let m = crate::MORPH.get();
-    let s = GetDpiForWindow(main) as f32 / 96.;
-    let local = crate::CONFIG.with(|c| card_rect(&c.borrow(), m, s));
+    let dpi = GetDpiForWindow(main);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let local = crate::CONFIG.with(|c| {
+        let c = c.borrow();
+        card_rect(&c, m, crate::render::effective_scale(&c, dpi))
+    });
     let screen = RECT {
         left: bounds.left.saturating_add(local.left),
         right: bounds.left.saturating_add(local.right),
@@ -1748,6 +1799,23 @@ impl Page {
             self.request()
         }
     }
+    unsafe fn commit_live(&self, key: Key) {
+        let Some(name) = key.live_ini_key() else { return };
+        let value = {
+            let u = self.ui.borrow();
+            let value = key.value(&u.draft);
+            if value == key.value(&u.base) { return; }
+            value
+        };
+        if let Err(err) = crate::config::write_keys(&[(name, &value)]) {
+            self.ui.borrow_mut().error = Some((key, format!("无法写入 config.ini：{err}")));
+            return;
+        }
+        let _ = key.assign(&mut self.ui.borrow_mut().base, &value);
+        if SendMessageW(self.main, crate::WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0)).0 == 0 {
+            self.ui.borrow_mut().notice = "配置已保存，主卡重载失败。".into();
+        }
+    }
     unsafe fn activate(&self, id: Hit) {
         match id {
             Hit::Close | Hit::Button(3) => self.close(),
@@ -1772,9 +1840,12 @@ impl Page {
             Hit::Field(k) => match k.row().kind {
                 Color | Text | Number => crate::warn("edit field", self.show_edit(k, false)),
                 Switch => {
-                    let mut u = self.ui.borrow_mut();
-                    let on = k.value(&u.draft) != "true";
-                    u.set(k, on.to_string());
+                    {
+                        let mut u = self.ui.borrow_mut();
+                        let on = k.value(&u.draft) != "true";
+                        u.set(k, on.to_string());
+                    }
+                    self.commit_live(k);
                 }
                 _ => (),
             },
@@ -1848,8 +1919,10 @@ impl Page {
                 if GetCapture() == self.hwnd {
                     let _ = ReleaseCapture();
                 }
-                if let Some(id) = pressed.filter(|p| Some(*p) == hit) {
-                    self.activate(id);
+                match pressed {
+                    Some(Hit::Field(k)) if matches!(k.row().kind, Slider(..)) => self.commit_live(k),
+                    Some(id) if Some(id) == hit => self.activate(id),
+                    _ => (),
                 }
             }
             _ => (),
@@ -1951,8 +2024,10 @@ impl Page {
                         37 => (n - by).max(lo),
                         _ => (n + by).min(hi),
                     };
-                    let v = (v * 10.).round() / 10.;
+                    let v = (v * 100.).round() / 100.;
                     u.set(k, v.to_string());
+                    drop(u);
+                    self.commit_live(k);
                 } else {
                     return false;
                 }
@@ -1974,17 +2049,20 @@ pub(super) unsafe fn sync_external() {
     let mut replace_edit = None;
     {
         let mut u = p.ui.borrow_mut();
-        for k in [Dock, Style, X, Y, Through] {
+        for k in [Dock, Style, X, Y, Through, UiScale, IslandWidth, AlwaysOnTop, HideOnFullscreen] {
             let value = k.value(&c);
-            if u.value(k) == value && k.value(&u.base) == value {
+            if k.value(&u.base) == value && (k.live_ini_key().is_some() || u.value(k) == value) {
                 continue;
+            }
+            if k == Style && u.value(k) != value {
+                u.restart_preview();
             }
             u.raw.remove(&k);
             let _ = k.assign(&mut u.base, &value);
             let _ = k.assign(&mut u.draft, &value);
             let now = Instant::now();
             u.pulses.insert(k, now + Duration::from_millis(200));
-            if !matches!(k, Style | Through) && u.page != 2 {
+            if matches!(k, Dock | X | Y | IslandWidth) && u.page != 2 {
                 u.hint = Some(now + Duration::from_millis(1200));
             }
             if u.editing == Some((k, false)) {

@@ -130,6 +130,13 @@ unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     sync_audio();
     if hidden {
         PACE.set(Pace::Idle);
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() {
+                    renderer.clear_static_cache();
+                }
+            }
+        });
         let _ = ShowWindow(hwnd, SW_HIDE);
         sync_window_timer(hwnd)
     } else {
@@ -381,7 +388,11 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
             MORPH.set(renderer.morph());
             let pace = match &frame {
-                _ if FULLSCREEN_HIDDEN.get() => Pace::Idle,
+                _ if FULLSCREEN_HIDDEN.get() => {
+                    // A fullscreen notification can arrive while paint holds the renderer.
+                    renderer.clear_static_cache();
+                    Pace::Idle
+                }
                 Ok(_) if pending => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
@@ -929,10 +940,12 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             apply_topmost(hwnd, !topmost)?;
             CONFIG.with(|slot| slot.borrow_mut().always_on_top = !topmost);
             config::update_keys(&[("always_on_top", if topmost { "false" } else { "true" })]);
+            settings::sync_external();
         }
         6 => {
             CONFIG.with(|slot| slot.borrow_mut().hide_on_fullscreen = !hide);
             config::update_keys(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
+            settings::sync_external();
             sync_fullscreen(hwnd)?;
         }
         3 => DestroyWindow(hwnd)?,

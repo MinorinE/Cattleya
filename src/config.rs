@@ -167,15 +167,6 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 
 impl Config {
     pub fn save(&self) -> io::Result<()> {
-        // The settings draft can predate a tray toggle while its window is open.
-        let (always_on_top, hide_on_fullscreen) = if crate::settings::holds_main() {
-            crate::CONFIG.with(|slot| {
-                let live = slot.borrow();
-                (live.always_on_top, live.hide_on_fullscreen)
-            })
-        } else {
-            (self.always_on_top, self.hide_on_fullscreen)
-        };
         let values = [
             ("x", self.x.to_string()),
             ("y", self.y.to_string()),
@@ -205,8 +196,8 @@ impl Config {
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
-            ("always_on_top", always_on_top.to_string()),
-            ("hide_on_fullscreen", hide_on_fullscreen.to_string()),
+            ("always_on_top", self.always_on_top.to_string()),
+            ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
         ];
         write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
@@ -301,7 +292,7 @@ impl FpsMode {
     }
 }
 
-fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
+pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
         let path = std::env::current_exe()?.with_file_name("config.ini");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,

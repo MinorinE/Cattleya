@@ -59,12 +59,251 @@ struct ArtistMask {
     mask: GlyphMask,
 }
 
+#[derive(PartialEq, Eq)]
+struct StaticKey<S> {
+    dib_w: i32,
+    dib_h: i32,
+    width: i32,
+    height: i32,
+    island_width: i32,
+    scale_bits: u32,
+    dock_mode: DockMode,
+    card_style: CardStyle,
+    corner_radius_bits: u32,
+    bg_color: u32,
+    bg_alpha: u8,
+    title_color: u32,
+    artist_color: u32,
+    accent_color: u32,
+    font_family: S,
+    title_size_bits: u32,
+    artist_size_bits: u32,
+    spectrum_enabled: bool,
+    progress_enabled: bool,
+    playing: bool,
+    title: S,
+    artist: S,
+    app: S,
+    has_cover: bool,
+    cover_hash: u64,
+    order_mode: Option<Order>,
+    order_enabled: bool,
+}
+
+impl StaticKey<String> {
+    fn as_borrowed(&self) -> StaticKey<&'_ str> {
+        StaticKey {
+            dib_w: self.dib_w,
+            dib_h: self.dib_h,
+            width: self.width,
+            height: self.height,
+            island_width: self.island_width,
+            scale_bits: self.scale_bits,
+            dock_mode: self.dock_mode,
+            card_style: self.card_style,
+            corner_radius_bits: self.corner_radius_bits,
+            bg_color: self.bg_color,
+            bg_alpha: self.bg_alpha,
+            title_color: self.title_color,
+            artist_color: self.artist_color,
+            accent_color: self.accent_color,
+            font_family: self.font_family.as_str(),
+            title_size_bits: self.title_size_bits,
+            artist_size_bits: self.artist_size_bits,
+            spectrum_enabled: self.spectrum_enabled,
+            progress_enabled: self.progress_enabled,
+            playing: self.playing,
+            title: self.title.as_str(),
+            artist: self.artist.as_str(),
+            app: self.app.as_str(),
+            has_cover: self.has_cover,
+            cover_hash: self.cover_hash,
+            order_mode: self.order_mode,
+            order_enabled: self.order_enabled,
+        }
+    }
+}
+
+impl<'a> StaticKey<&'a str> {
+    fn into_owned(self) -> StaticKey<String> {
+        StaticKey {
+            dib_w: self.dib_w,
+            dib_h: self.dib_h,
+            width: self.width,
+            height: self.height,
+            island_width: self.island_width,
+            scale_bits: self.scale_bits,
+            dock_mode: self.dock_mode,
+            card_style: self.card_style,
+            corner_radius_bits: self.corner_radius_bits,
+            bg_color: self.bg_color,
+            bg_alpha: self.bg_alpha,
+            title_color: self.title_color,
+            artist_color: self.artist_color,
+            accent_color: self.accent_color,
+            font_family: self.font_family.to_owned(),
+            title_size_bits: self.title_size_bits,
+            artist_size_bits: self.artist_size_bits,
+            spectrum_enabled: self.spectrum_enabled,
+            progress_enabled: self.progress_enabled,
+            playing: self.playing,
+            title: self.title.to_owned(),
+            artist: self.artist.to_owned(),
+            app: self.app.to_owned(),
+            has_cover: self.has_cover,
+            cover_hash: self.cover_hash,
+            order_mode: self.order_mode,
+            order_enabled: self.order_enabled,
+        }
+    }
+}
+
+struct StaticBase {
+    key: StaticKey<String>,
+    pixels: Vec<u32>,
+    controls_dynamic: bool,
+    masked: bool,
+}
+
+fn horizontal_progress_bounds(c: &Config, size: SIZE, s: f32) -> (f32, f32) {
+    let (w, h) = (size.cx as f32, size.cy as f32);
+    let left = 98.0 * s;
+    let right = w - 12.0 * s;
+    let rad = (c.corner_radius * s).min(w.min(h) * 0.5);
+    let dy = 7.0 * s;
+    let inset = (rad - (rad * rad - (rad - dy).max(0.0).powi(2)).max(0.0).sqrt()).max(0.0);
+    let bar_right = right.min(w - inset - 4.0 * s);
+    let bar_left = left.max(inset + 4.0 * s);
+    (bar_left, bar_right)
+}
+
+fn horizontal_controls_dynamic(c: &Config, size: SIZE, s: f32) -> bool {
+    if !c.spectrum_enabled {
+        return false;
+    }
+    let spectrum_right = (98.0 + 11.0 * 6.0 + 3.0) * s;
+    buttons(size, s).any(|(_, (_, area))| area.left < spectrum_right + 1.0)
+}
+
+fn rrect_sdf_at(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
+    let qx = (x - cx).abs() - bx;
+    let qy = (y - cy).abs() - by;
+    let ox = qx.max(0.0);
+    let oy = qy.max(0.0);
+    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
+}
+
+fn rect_clears_card_corners(
+    r: RectF,
+    bounds: RectF,
+    radius: f32,
+    bottom_only: bool,
+    (k, tx, ty): (f32, f32, f32),
+) -> bool {
+    let rw = bounds.right - bounds.left;
+    let rh = bounds.bottom - bounds.top;
+    let rad = radius.clamp(0.0, rw.min(rh) * 0.5);
+    if rad <= 0.0 {
+        return true;
+    }
+    let clip_l = bounds.left.floor() as i32;
+    let clip_t = bounds.top.floor() as i32;
+    let clip_r = bounds.right.ceil() as i32;
+    let clip_b = bounds.bottom.ceil() as i32;
+    let x0 = ((r.left * k + tx).floor() as i32).max(clip_l);
+    let y0 = ((r.top * k + ty).floor() as i32).max(clip_t);
+    let x1 = ((r.right * k + tx).ceil() as i32).min(clip_r);
+    let y1 = ((r.bottom * k + ty).ceil() as i32).min(clip_b);
+    if x0 >= x1 || y0 >= y1 {
+        return true;
+    }
+    let span = rad.ceil() as i32 + 1;
+    let b = bounds.bottom as i32;
+    let check_y0 = if bottom_only { y0.max(b - span) } else { y0 };
+    if check_y0 >= y1 {
+        return true;
+    }
+    let cx = (bounds.left + bounds.right) * 0.5;
+    let cy = (bounds.top + bounds.bottom) * 0.5;
+    let bx = rw * 0.5 - rad;
+    let by = rh * 0.5 - rad;
+    let xs = [x0 as f32 + 0.5, (x1 - 1) as f32 + 0.5];
+    let ys = [check_y0 as f32 + 0.5, (y1 - 1) as f32 + 0.5];
+    ys.into_iter().all(|fy| {
+        xs.into_iter()
+            .all(|fx| rrect_sdf_at(fx, fy, cx, cy, bx, by, rad) <= -0.501)
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+fn dynamic_clears_corners(
+    c: &Config,
+    size: SIZE,
+    s: f32,
+    bounds: RectF,
+    radius: f32,
+    island_top: bool,
+    transform: (f32, f32, f32),
+    controls_dynamic: bool,
+) -> bool {
+    match c.card_style {
+        CardStyle::Portrait => {
+            let area = |l: f32, t: f32, r: f32, b: f32| rect(l * s, t * s, r * s, b * s);
+            let spectrum_ok = !c.spectrum_enabled
+                || rect_clears_card_corners(
+                    area(62.0, 150.0, 131.0, 172.0),
+                    bounds,
+                    radius,
+                    island_top,
+                    transform,
+                );
+            let bar_ok = !c.progress_enabled
+                || rect_clears_card_corners(
+                    area(12.0, 242.0, 180.0, 244.0),
+                    bounds,
+                    radius,
+                    island_top,
+                    transform,
+                );
+            spectrum_ok && bar_ok
+        }
+        CardStyle::Horizontal => {
+            let h = size.cy as f32;
+            let left = 98.0 * s;
+            let spectrum_ok = !c.spectrum_enabled
+                || rect_clears_card_corners(
+                    rect(left, h - 34.0 * s, left + 69.0 * s, h - 12.0 * s),
+                    bounds,
+                    radius,
+                    island_top,
+                    transform,
+                );
+            let (bar_left, bar_right) = horizontal_progress_bounds(c, size, s);
+            let bar_ok = !c.progress_enabled
+                || bar_right <= bar_left
+                || rect_clears_card_corners(
+                    rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
+                    bounds,
+                    radius,
+                    island_top,
+                    transform,
+                );
+            let controls_ok = !controls_dynamic
+                || buttons(size, s).all(|(_, (_, area))| {
+                    rect_clears_card_corners(area, bounds, radius, island_top, transform)
+                });
+            spectrum_ok && bar_ok && controls_ok
+        }
+    }
+}
+
 struct Cache {
     island_title: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
     cover_hash: Option<u64>,
     cover: Option<Image>,
+    static_base: Option<StaticBase>,
 }
 
 impl Cache {
@@ -75,6 +314,7 @@ impl Cache {
             artist: None,
             cover_hash: None,
             cover: None,
+            static_base: None,
         }
     }
 
@@ -82,6 +322,10 @@ impl Cache {
         self.title = None;
         self.island_title = None;
         self.artist = None;
+    }
+
+    fn clear_static_base(&mut self) {
+        self.static_base = None;
     }
 
     unsafe fn decode(bytes: &[u8]) -> Result<Image> {
@@ -165,6 +409,168 @@ impl Cache {
         m: f32,
         write: &IDWriteFactory2,
         origin: Option<(f32, f32)>,
+    ) -> Result<()> {
+        self.draw_inner(surf, c, media, fonts, s, a, m, write, origin, true, true, true)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_steady(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        media: &MediaSnapshot,
+        fonts: &Fonts,
+        dib_size: SIZE,
+        s: f32,
+        a: &Animation,
+        write: &IDWriteFactory2,
+    ) -> Result<()> {
+        let has_cover = self.cover.is_some() && !media.cover_bytes.is_empty();
+        let key = StaticKey {
+            dib_w: dib_size.cx,
+            dib_h: dib_size.cy,
+            width: c.width.max(176),
+            height: c.height.max(96),
+            island_width: c.island_width.clamp(176, 300),
+            scale_bits: s.to_bits(),
+            dock_mode: c.dock_mode,
+            card_style: c.card_style,
+            corner_radius_bits: c.corner_radius.to_bits(),
+            bg_color: c.bg_color,
+            bg_alpha: c.bg_alpha,
+            title_color: c.title_color,
+            artist_color: c.artist_color,
+            accent_color: c.accent_color,
+            font_family: c.font_family.as_str(),
+            title_size_bits: c.title_size.to_bits(),
+            artist_size_bits: c.artist_size.to_bits(),
+            spectrum_enabled: c.spectrum_enabled,
+            progress_enabled: c.progress_enabled,
+            playing: a.playing,
+            title: media.title.as_str(),
+            artist: media.artist.as_str(),
+            app: media.app.as_str(),
+            has_cover,
+            cover_hash: if has_cover { media.cover_hash } else { 0 },
+            order_mode: a.order,
+            order_enabled: media.order.next().is_some(),
+        };
+
+        let g = geometry(c, 1.0);
+        let island_top = c.dock_mode == DockMode::IslandTop;
+        let radius = g.r_bottom * s;
+        let card = card_rect(c, 1.0, s);
+        let bounds = rect(
+            card.left as f32,
+            card.top as f32,
+            card.right as f32,
+            card.bottom as f32,
+        );
+        let transform = (g.k, g.ox * s, g.oy * s);
+        let expanded = scaled_size(expanded_size(c), s);
+
+        let hit = self
+            .static_base
+            .as_ref()
+            .filter(|base| base.key.as_borrowed() == key)
+            .and_then(|base| {
+                surf.copy_from(&base.pixels)
+                    .then_some((base.controls_dynamic, base.masked))
+            });
+
+        let (controls_dynamic, masked) = if let Some(flags) = hit {
+            flags
+        } else {
+            let controls_dynamic = c.card_style == CardStyle::Horizontal
+                && horizontal_controls_dynamic(c, expanded, s);
+            let masked = dynamic_clears_corners(
+                c,
+                expanded,
+                s,
+                bounds,
+                radius,
+                island_top,
+                transform,
+                controls_dynamic,
+            );
+            self.draw_inner(
+                surf,
+                c,
+                Some(media),
+                fonts,
+                s,
+                a,
+                1.0,
+                write,
+                None,
+                false,
+                !controls_dynamic,
+                masked,
+            )?;
+            let src = surf.pixels();
+            let mut pixels = self
+                .static_base
+                .take()
+                .map(|b| b.pixels)
+                .unwrap_or_default();
+            if pixels.len() == src.len() {
+                pixels.copy_from_slice(src);
+            } else {
+                pixels = src.to_vec();
+            }
+            self.static_base = Some(StaticBase {
+                key: key.into_owned(),
+                pixels,
+                controls_dynamic,
+                masked,
+            });
+            (controls_dynamic, masked)
+        };
+
+        surf.set_opacity(1.0);
+        surf.set_clip(bounds);
+        surf.set_transform(transform.0, transform.1, transform.2);
+        match c.card_style {
+            CardStyle::Horizontal => {
+                draw_horizontal_dynamic(
+                    surf,
+                    c,
+                    Some(media),
+                    fonts,
+                    expanded,
+                    s,
+                    a,
+                    transform,
+                    controls_dynamic,
+                );
+            }
+            CardStyle::Portrait => {
+                portrait::draw_dynamic(surf, c, s, a);
+            }
+        }
+        surf.reset_transform();
+        surf.set_opacity(1.0);
+        if !masked {
+            surf.mask_card_corners(bounds, radius, island_top);
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_inner(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        media: Option<&MediaSnapshot>,
+        fonts: &Fonts,
+        s: f32,
+        a: &Animation,
+        m: f32,
+        write: &IDWriteFactory2,
+        origin: Option<(f32, f32)>,
+        include_dynamic: bool,
+        include_controls: bool,
+        apply_mask: bool,
     ) -> Result<()> {
         let (ox, oy) = origin.unwrap_or_default();
         if origin.is_none() {
@@ -333,15 +739,38 @@ impl Cache {
             surf.set_transform(transform.0, transform.1, transform.2);
             surf.set_opacity(ae);
             match c.card_style {
-                CardStyle::Horizontal => self.draw_horizontal(surf, c, media, fonts, scaled_size(expanded_size(c), s), s, a, write, transform),
-                CardStyle::Portrait => self.draw_portrait(surf, c, media, fonts, s, a, write, transform, zoom),
+                CardStyle::Horizontal => self.draw_horizontal(
+                    surf,
+                    c,
+                    media,
+                    fonts,
+                    scaled_size(expanded_size(c), s),
+                    s,
+                    a,
+                    write,
+                    transform,
+                    include_dynamic,
+                    include_controls,
+                ),
+                CardStyle::Portrait => self.draw_portrait(
+                    surf,
+                    c,
+                    media,
+                    fonts,
+                    s,
+                    a,
+                    write,
+                    transform,
+                    zoom,
+                    include_dynamic,
+                ),
             }
         } else {
             Ok(())
         };
         surf.reset_transform();
         surf.set_opacity(1.0);
-        if ae > 0.001 {
+        if ae > 0.001 && apply_mask {
             surf.mask_card_corners(bounds, radius, island_top);
         }
         result
@@ -359,6 +788,8 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
         transform: (f32, f32, f32),
+        include_dynamic: bool,
+        include_controls: bool,
     ) -> Result<()> {
         let (w, h) = (size.cx as f32, size.cy as f32);
         let left = 98.0 * s;
@@ -462,41 +893,61 @@ impl Cache {
                 if media.is_some() { 0.62 } else { 0.22 },
             );
         }
-        if c.spectrum_enabled {
-            for (i, band) in a.bands.iter().enumerate() {
-                let x = left + i as f32 * 6.0 * s;
-                surf.fill_rounded_rect(
-                    rect(x, h - (12.0 + band.value) * s, x + 3.0 * s, h - 12.0 * s),
-                    1.5 * s,
-                    c.accent_color,
-                    0.50,
-                );
-            }
+        if include_dynamic {
+            draw_horizontal_dynamic(surf, c, media, fonts, size, s, a, transform, false);
         }
-        let rad = (c.corner_radius * s).min(w.min(h) * 0.5);
-        let dy = 7.0 * s;
-        let inset = (rad - (rad * rad - (rad - dy).max(0.0).powi(2)).max(0.0).sqrt()).max(0.0);
-        let bar_right = right.min(w - inset - 4.0 * s);
-        let bar_left = left.max(inset + 4.0 * s);
-        if bar_right > bar_left && a.bar.value > 0.0 {
+        if include_controls {
+            draw_controls(surf, c, media, fonts, s, a, transform, buttons(size, s));
+        }
+        Ok(())
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_horizontal_dynamic(
+    surf: &mut Surface<'_>,
+    c: &Config,
+    media: Option<&MediaSnapshot>,
+    fonts: &Fonts,
+    size: SIZE,
+    s: f32,
+    a: &Animation,
+    transform: (f32, f32, f32),
+    include_controls: bool,
+) {
+    let h = size.cy as f32;
+    let left = 98.0 * s;
+    if c.spectrum_enabled {
+        for (i, band) in a.bands.iter().enumerate() {
+            let x = left + i as f32 * 6.0 * s;
             surf.fill_rounded_rect(
-                rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
+                rect(x, h - (12.0 + band.value) * s, x + 3.0 * s, h - 12.0 * s),
+                1.5 * s,
+                c.accent_color,
+                0.50,
+            );
+        }
+    }
+    let (bar_left, bar_right) = horizontal_progress_bounds(c, size, s);
+    if bar_right > bar_left && a.bar.value > 0.0 {
+        surf.fill_rounded_rect(
+            rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
+            s,
+            c.accent_color,
+            0.10 * a.bar.value,
+        );
+        let played = (bar_right - bar_left) * a.progress;
+        if played.round() > 0.0 {
+            surf.fill_rounded_rect(
+                rect(bar_left, h - 8.0 * s, (bar_left + played.max(2.0 * s)).min(bar_right), h - 6.0 * s),
                 s,
                 c.accent_color,
-                0.10 * a.bar.value,
+                0.82 * a.bar.value,
             );
-            let played = (bar_right - bar_left) * a.progress;
-            if played.round() > 0.0 {
-                surf.fill_rounded_rect(
-                    rect(bar_left, h - 8.0 * s, (bar_left + played.max(2.0 * s)).min(bar_right), h - 6.0 * s),
-                    s,
-                    c.accent_color,
-                    0.82 * a.bar.value,
-                );
-            }
         }
+    }
+    if include_controls {
         draw_controls(surf, c, media, fonts, s, a, transform, buttons(size, s));
-        Ok(())
     }
 }
 
@@ -615,6 +1066,7 @@ impl Renderer {
 
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+        self.cache.clear_static_base();
     }
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
@@ -650,6 +1102,7 @@ impl Renderer {
             != Some((scale_bits, &c.font_family, sizes))
         {
             self.cache.clear_text();
+            self.cache.clear_static_base();
             let name = HSTRING::from(c.font_family.as_str());
             let family = PCWSTR(name.as_ptr());
             let title = font(
@@ -725,6 +1178,7 @@ impl Renderer {
         y: f32,
         sample: &MediaSnapshot,
     ) -> Result<()> {
+        self.cache.clear_static_base();
         self.ensure_fonts(c, s)?;
         let mut a = Animation::new();
         a.playing = true;
@@ -768,6 +1222,10 @@ impl Renderer {
         Ok(())
     }
 
+    pub fn clear_static_cache(&mut self) {
+        self.cache.clear_static_base();
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn paint(
         &mut self,
@@ -779,15 +1237,6 @@ impl Renderer {
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
-        let scale = layout::effective_scale(c, dpi);
-        let size = physical_size(c, scale);
-        if self.dib.as_ref().map(|d| d.size) != Some(size) {
-            self.dib = Some(Dib::new(size)?);
-        }
-        self.ensure_fonts(c, scale)?;
-        let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
-            return Err(Error::from(E_FAIL));
-        };
         let moving = if c.dock_mode.is_free() {
             self.morph = Spring::fixed(1.0, Instant::now());
             false
@@ -806,20 +1255,64 @@ impl Renderer {
         } else {
             Pace::Idle
         };
+        let steady_media = media.filter(|_| {
+            pace == Pace::Steady
+                && self.animation.playing
+                && hovered.is_none()
+                && pressed.is_none()
+                && self.morph.value == 1.0
+                && self.animation.cover.value == 1.0
+                && self.animation.zoom.value == 1.0
+                && self.animation.dot.value == 1.0
+                && self.animation.glyph.value == 1.0
+                && self.animation.order_mix.value == 1.0
+                && self.animation.hover.iter().all(|sp| sp.value == 0.0)
+                && self.animation.press.iter().all(|sp| sp.value == 0.0)
+                && (c.card_style != CardStyle::Portrait
+                    || self.animation.cover_shade.value
+                        == if c.spectrum_enabled { 1.0 } else { 0.0 })
+        });
+        if steady_media.is_none() {
+            self.clear_static_cache();
+        }
+
+        let scale = layout::effective_scale(c, dpi);
+        let size = physical_size(c, scale);
+        if self.dib.as_ref().map(|d| d.size) != Some(size) {
+            self.clear_static_cache();
+            self.dib = Some(Dib::new(size)?);
+        }
+        self.ensure_fonts(c, scale)?;
+        let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
+            return Err(Error::from(E_FAIL));
+        };
         self.cache.update_cover(media);
         {
             let mut surf = Surface::new(dib);
-            self.cache.draw(
-                &mut surf,
-                c,
-                media,
-                fonts,
-                scale,
-                &self.animation,
-                self.morph.value,
-                &self.write,
-                None,
-            )?;
+            if let Some(media) = steady_media {
+                self.cache.draw_steady(
+                    &mut surf,
+                    c,
+                    media,
+                    fonts,
+                    size,
+                    scale,
+                    &self.animation,
+                    &self.write,
+                )?;
+            } else {
+                self.cache.draw(
+                    &mut surf,
+                    c,
+                    media,
+                    fonts,
+                    scale,
+                    &self.animation,
+                    self.morph.value,
+                    &self.write,
+                    None,
+                )?;
+            }
         }
         dib.present_alpha(hwnd, 255)?;
         Ok(pace)

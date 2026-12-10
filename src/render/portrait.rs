@@ -47,6 +47,41 @@ pub(super) fn hit_test(x: f32, y: f32) -> Option<ControlHit> {
     })
 }
 
+fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
+    if !c.spectrum_enabled {
+        return;
+    }
+    let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
+    for (i, band) in a.bands.iter().enumerate() {
+        let x = 62.0 + i as f32 * 6.0;
+        surf.fill_rounded_rect(
+            area(x, 172.0 - band.value, x + 3.0, 172.0),
+            1.5 * s,
+            c.accent_color,
+            0.50,
+        );
+    }
+}
+
+fn draw_progress(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
+    if a.bar.value <= 0.0 {
+        return;
+    }
+    let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
+    surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, c.accent_color, 0.10 * a.bar.value);
+    surf.fill_rounded_rect(
+        area(12.0, 242.0, 12.0 + 168.0 * a.progress, 244.0),
+        s,
+        c.accent_color,
+        0.82 * a.bar.value,
+    );
+}
+
+pub(super) fn draw_dynamic(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
+    draw_spectrum(surf, c, s, a);
+    draw_progress(surf, c, s, a);
+}
+
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_portrait(
@@ -60,6 +95,7 @@ impl Cache {
         write: &IDWriteFactory2,
         transform: (f32, f32, f32),
         cover_zoom: f32,
+        include_dynamic: bool,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
         let inset = COVER_SIZE * (1.0 - cover_zoom) * 0.5;
@@ -77,16 +113,8 @@ impl Cache {
             a.cover_shade.value,
         );
 
-        if c.spectrum_enabled {
-            for (i, band) in a.bands.iter().enumerate() {
-                let x = 62.0 + i as f32 * 6.0;
-                surf.fill_rounded_rect(
-                    area(x, 172.0 - band.value, x + 3.0, 172.0),
-                    1.5 * s,
-                    c.accent_color,
-                    0.50,
-                );
-            }
+        if include_dynamic {
+            draw_spectrum(surf, c, s, a);
         }
 
         let title = media.map_or("Floatune", |m| m.title.as_str());
@@ -150,13 +178,9 @@ impl Cache {
             surf.draw_mask(&artist.mask, clip.left, clip.top, clip, c.artist_color, 1.0);
         }
 
-        surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, c.accent_color, 0.10 * a.bar.value);
-        surf.fill_rounded_rect(
-            area(12.0, 242.0, 12.0 + 168.0 * a.progress, 244.0),
-            s,
-            c.accent_color,
-            0.82 * a.bar.value,
-        );
+        if include_dynamic {
+            draw_progress(surf, c, s, a);
+        }
         draw_controls(surf, c, media, fonts, s, a, transform, buttons(s));
         Ok(())
     }

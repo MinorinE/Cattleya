@@ -247,6 +247,18 @@ impl<'a> Surface<'a> {
 
     pub(super) fn bounds(&self) -> RECT { self.clip }
 
+    pub(super) fn pixels(&self) -> &[u32] {
+        self.pixels
+    }
+
+    pub(super) fn copy_from(&mut self, src: &[u32]) -> bool {
+        if self.pixels.len() != src.len() {
+            return false;
+        }
+        self.pixels.copy_from_slice(src);
+        true
+    }
+
     pub(crate) fn clear(&mut self) {
         self.pixels.fill(0);
     }
