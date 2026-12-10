@@ -238,6 +238,15 @@ impl<'a> Surface<'a> {
         }
     }
 
+    pub(super) fn from_image(image: &'a mut Image) -> Self {
+        let (w, h) = (image.w as i32, image.h as i32);
+        Self { pixels: &mut image.pixels, w, h,
+            clip: RECT { left: 0, top: 0, right: w, bottom: h },
+            scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
+    }
+
+    pub(super) fn bounds(&self) -> RECT { self.clip }
+
     pub(crate) fn clear(&mut self) {
         self.pixels.fill(0);
     }
@@ -859,6 +868,10 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn mask_rounded_corners(&mut self, clip_rect: RectF, radius: f32) {
+        self.mask_card_corners(clip_rect, radius, false);
+    }
+
+    pub(super) fn mask_card_corners(&mut self, clip_rect: RectF, radius: f32, bottom_only: bool) {
         let rw = clip_rect.right - clip_rect.left;
         let rh = clip_rect.bottom - clip_rect.top;
         let rad = radius.clamp(0.0, rw.min(rh) * 0.5);
@@ -877,7 +890,7 @@ impl<'a> Surface<'a> {
         let stride = self.w as usize;
         for j in 0..span {
             for i in 0..span {
-                for y in [t + j, b - 1 - j] {
+                for y in [t + j, b - 1 - j].into_iter().skip(usize::from(bottom_only)) {
                     if y < 0 || y >= self.h {
                         continue;
                     }

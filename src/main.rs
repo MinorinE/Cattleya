@@ -63,10 +63,10 @@ impl Drop for WinEventHook {
 }
 
 unsafe fn raise_above_taskbar(hwnd: HWND) {
-    if settings::holds_main() || !IsWindow(hwnd).as_bool() {
+    if FULLSCREEN_HIDDEN.get() || settings::holds_main() || !IsWindow(hwnd).as_bool() {
         return;
     }
-    if CONFIG.with(|slot| slot.borrow().dock_mode != DockMode::Island) {
+    if CONFIG.with(|slot| { let c = slot.borrow(); !c.always_on_top || c.dock_mode != DockMode::Island }) {
         return;
     }
     let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
@@ -93,9 +93,60 @@ unsafe fn raise_above_taskbar(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn on_win_event(_: HANDLE, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe fn apply_topmost(hwnd: HWND, enabled: bool) -> Result<()> {
+    let order = if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    SetWindowPos(hwnd, order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+unsafe fn foreground_fullscreen(main: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || fg == main || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let len = GetClassNameW(fg, &mut name) as usize;
+    if ["FloatuneSettingsClass", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter().any(|class| name[..len].iter().copied().eq(class.encode_utf16())) {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetWindowRect(fg, &mut bounds).is_err()
+        || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+        return false;
+    }
+    let screen = info.rcMonitor;
+    bounds.left <= screen.left && bounds.top <= screen.top
+        && bounds.right >= screen.right && bounds.bottom >= screen.bottom
+}
+
+unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
+    let (enabled, topmost) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.hide_on_fullscreen, c.always_on_top)
+    });
+    let hidden = enabled && foreground_fullscreen(hwnd);
+    if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
+    sync_audio();
+    if hidden {
+        PACE.set(Pace::Idle);
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        sync_window_timer(hwnd)
+    } else {
+        if !settings::holds_main() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if topmost { apply_topmost(hwnd, true)?; }
+        }
+        redraw(hwnd)
+    }
+}
+
+unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && (object != 0 || child != 0 || target != GetForegroundWindow()) {
+        return;
+    }
     if let Some(hwnd) = MAIN_HWND.get() {
-        raise_above_taskbar(hwnd);
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(0), LPARAM(0));
     }
 }
 use windows::Win32::Foundation::{POINT, RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -109,6 +160,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
+const WM_APP_SYNC_FOREGROUND: u32 = WM_APP + 5;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
@@ -163,6 +215,7 @@ struct ResizeDrag {
 
 thread_local! {
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
+    static FULLSCREEN_HIDDEN: Cell<bool> = const { Cell::new(false) };
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
@@ -256,7 +309,7 @@ unsafe fn run() -> Result<()> {
         return Err(error);
     }
 
-    let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    let mut style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     if config.click_through { style |= WS_EX_TRANSPARENT; }
     let result = CreateWindowExW(
         style, class_name, w!("Floatune"), WS_POPUP,
@@ -274,7 +327,7 @@ unsafe fn run() -> Result<()> {
 }
 
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
-    if settings::holds_main() {
+    if FULLSCREEN_HIDDEN.get() || settings::holds_main() {
         PACE.set(Pace::Idle);
         return sync_window_timer(hwnd);
     }
@@ -328,6 +381,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
             MORPH.set(renderer.morph());
             let pace = match &frame {
+                _ if FULLSCREEN_HIDDEN.get() => Pace::Idle,
                 Ok(_) if pending => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
@@ -359,7 +413,26 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let renderer = render::Renderer::new(initial)?;
     MORPH.set(initial);
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
-    redraw(hwnd)?;
+    MAIN_HWND.set(Some(hwnd));
+    let _hook = WinEventHook(SetWinEventHook(
+        EVENT_SYSTEM_FOREGROUND,
+        EVENT_SYSTEM_CAPTUREEND,
+        HINSTANCE::default(),
+        on_win_event,
+        0,
+        0,
+        WINEVENT_OUTOFCONTEXT,
+    ));
+    let _location_hook = WinEventHook(SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, HINSTANCE::default(),
+        on_win_event, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    ));
+    apply_topmost(hwnd, config.always_on_top)?;
+    sync_fullscreen(hwnd)?;
+    if !FULLSCREEN_HIDDEN.get() {
+        redraw(hwnd)?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
     let dpi = GetDpiForWindow(hwnd);
     let mut bounds = RECT::default();
     GetWindowRect(hwnd, &mut bounds)?;
@@ -369,17 +442,6 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let high_res = timer.as_ref().is_some_and(|t| t.high_res);
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
         hwnd.0, render::effective_scale(config, dpi), bounds.right-bounds.left, bounds.bottom-bounds.top));
-    MAIN_HWND.set(Some(hwnd));
-    let _hook = WinEventHook(SetWinEventHook(
-        EVENT_SYSTEM_FOREGROUND,
-        EVENT_SYSTEM_CAPTUREEND,
-        HINSTANCE::default(),
-        on_win_event,
-        0,
-        0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
-    ));
-    let _ = ShowWindow(hwnd, SW_SHOW);
     raise_above_taskbar(hwnd);
     let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
@@ -399,7 +461,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
 }
 
 fn sync_audio() {
-    let active = CONFIG.with(|slot| slot.borrow().spectrum_enabled)
+    let active = !FULLSCREEN_HIDDEN.get() && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
         && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
@@ -622,16 +684,27 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
     if dpi==0 {return Err(Error::from_win32());}
     let scale=dpi as f32/96.0;
     let px=|v:i32|(v as f32*scale).round() as i32;
-    let size=render::physical_size(c, render::effective_scale(c, dpi));
+    let size = render::physical_size(c, render::effective_scale(c, dpi));
     let mi=monitor_bounds(hwnd)?;
     let work=mi.rcWork;
     let (x,y)=match c.dock_mode {
         DockMode::Island=>{
             let mut tb=RECT::default();
             if let Err(err)=FindWindowW(w!("Shell_TrayWnd"),None).and_then(|tray|GetWindowRect(tray,&mut tb)) {
-                log(format_args!("WARN taskbar bounds: {err}")); tb=mi.rcMonitor;
+                log(format_args!("WARN taskbar bounds: {err}"));
+                tb = mi.rcMonitor;
+                tb.top = if work.bottom < tb.bottom { work.bottom } else { tb.bottom - px(48) };
             }
-            (tb.left.saturating_add(px(c.island_offset_x)),tb.bottom.saturating_sub(px(c.island_offset_y)).saturating_sub(size.cy))
+            let tb_h = (tb.bottom - tb.top).max(1);
+            render::TASKBAR_HEIGHT.set(tb_h);
+            let pill_h = (render::PILL_HEIGHT * render::effective_scale(c, dpi)).round() as i32;
+            let slack = tb_h - pill_h;
+            // The legacy default of six logical pixels is the centered position.
+            let offset = px(c.island_offset_y.saturating_sub(6));
+            let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
+            let pill_bottom = tb.top + margin + pill_h;
+            let size = render::physical_size(c, render::effective_scale(c, dpi));
+            (tb.left.saturating_add(px(c.island_offset_x)), pill_bottom - size.cy)
         }
         DockMode::IslandTop=>(
             mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size.cx) / 2,
@@ -733,6 +806,8 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     }
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
     settings::sync_external();
+    apply_topmost(hwnd, c.always_on_top)?;
+    sync_fullscreen(hwnd)?;
     sync_audio();
     WORKER.with(|slot| {
         if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
@@ -756,7 +831,10 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let locked = CONFIG.with(|slot| slot.borrow().click_through);
+    let (locked, topmost, hide) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen)
+    });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
         (DockMode::IslandTop,w!("顶部灵动岛"))];
@@ -780,6 +858,9 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         }
         AppendMenuW(popup,MF_SEPARATOR,0,None)?;
         AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
+        for (id, label, enabled) in [(5, w!("窗口置顶"), topmost), (6, w!("全屏时自动隐藏"), hide)] {
+            AppendMenuW(popup, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED }, id, label)?;
+        }
         let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -844,6 +925,16 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
             redraw(hwnd)?;
         }
+        5 => {
+            apply_topmost(hwnd, !topmost)?;
+            CONFIG.with(|slot| slot.borrow_mut().always_on_top = !topmost);
+            config::update_keys(&[("always_on_top", if topmost { "false" } else { "true" })]);
+        }
+        6 => {
+            CONFIG.with(|slot| slot.borrow_mut().hide_on_fullscreen = !hide);
+            config::update_keys(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
+            sync_fullscreen(hwnd)?;
+        }
         3 => DestroyWindow(hwnd)?,
         _ => (),
     }
@@ -874,6 +965,7 @@ unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
 }
 unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
     let c=CONFIG.with(|slot|slot.borrow().clone());
+    sync_fullscreen(hwnd)?;
     if !DRAGGING.get() {position(hwnd,&c,false)?;}
     redraw(hwnd)
 }
@@ -1078,6 +1170,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             MINI_PRESS.set(None);
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             return LRESULT(0);
+        }
+        WM_APP_SYNC_FOREGROUND => {
+            warn("fullscreen visibility", sync_fullscreen(hwnd));
+            raise_above_taskbar(hwnd);
+            return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGING if FULLSCREEN_HIDDEN.get() => {
+            if let Some(pos) = (lparam.0 as *mut WINDOWPOS).as_mut() {
+                pos.flags &= !SWP_SHOWWINDOW;
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_APP_TRAY => {
             if wparam.0 == 1 && lparam.0 as u32 == WM_LBUTTONDBLCLK { warn("open settings", settings::open(hwnd)); }

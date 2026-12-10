@@ -11,12 +11,24 @@ pub(crate) enum ControlButton {
     Next,
 }
 
+pub(crate) const PILL_HEIGHT: f32 = 36.0;
+
+// Refreshed when the dock is positioned, including display and taskbar changes.
+thread_local! {
+    pub(crate) static TASKBAR_HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MAX) };
+}
+
 pub(crate) fn effective_scale(c: &Config, dpi: u32) -> f32 {
     let user = match c.dock_mode {
         DockMode::Island => c.ui_scale.clamp(0.75, 1.25),
         _ => c.ui_scale.clamp(0.75, 1.60),
     };
-    (dpi as f32 / 96.0) * user
+    let scale = (dpi as f32 / 96.0) * user;
+    if c.dock_mode == DockMode::Island {
+        scale.min(TASKBAR_HEIGHT.get() as f32 / PILL_HEIGHT)
+    } else {
+        scale
+    }
 }
 
 pub(super) fn island_width(c: &Config) -> f32 {
@@ -80,7 +92,7 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     let left = if c.dock_mode == IslandTop { (canvas_w - w) * 0.5 } else { 0.0 };
     let expanded_rect = rect(left, 0.0, left + w, h);
     let folded = match c.dock_mode {
-        Island => rect(0.0, h - 36.0, pill_w, h),
+        Island => rect(0.0, h - PILL_HEIGHT, pill_w, h),
         IslandTop => rect((canvas_w - pill_w) * 0.5, 0.0, (canvas_w + pill_w) * 0.5, 36.0),
         MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
         MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
@@ -119,7 +131,7 @@ pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
     let px = |v: f32| (v * s).round() as i32;
     RECT {
         left: px(r.left),
-        top: px(r.top),
+        top: if c.dock_mode == DockMode::Island { px(r.bottom) - px(r.bottom - r.top) } else { px(r.top) },
         right: px(r.right),
         bottom: px(r.bottom),
     }

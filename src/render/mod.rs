@@ -19,7 +19,7 @@ use self::surface::lerp_rgb;
 use self::text::{font, Fonts};
 
 pub(crate) use self::animation::{Pace, Spring};
-pub(crate) use self::layout::{card_radius, card_rect, effective_scale, hit_test, in_resize_grip, physical_size, ControlButton, ControlHit};
+pub(crate) use self::layout::{card_radius, card_rect, effective_scale, hit_test, in_resize_grip, physical_size, PILL_HEIGHT, TASKBAR_HEIGHT, ControlButton, ControlHit};
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
 
@@ -183,6 +183,8 @@ impl Cache {
             card.right as f32,
             card.bottom as f32,
         );
+        let bounds = rect(plate.left + ox, plate.top + oy, plate.right + ox, plate.bottom + oy);
+        surf.set_clip(bounds);
         let ac = 1.0 - smooth(m / 0.30);
         let ae = smooth((m - 0.60) / 0.40);
         let portrait = c.card_style == CardStyle::Portrait;
@@ -339,6 +341,9 @@ impl Cache {
         };
         surf.reset_transform();
         surf.set_opacity(1.0);
+        if ae > 0.001 {
+            surf.mask_card_corners(bounds, radius, island_top);
+        }
         result
     }
 
@@ -468,17 +473,22 @@ impl Cache {
                 );
             }
         }
-        if right > left && a.bar.value > 0.0 {
+        let rad = (c.corner_radius * s).min(w.min(h) * 0.5);
+        let dy = 7.0 * s;
+        let inset = (rad - (rad * rad - (rad - dy).max(0.0).powi(2)).max(0.0).sqrt()).max(0.0);
+        let bar_right = right.min(w - inset - 4.0 * s);
+        let bar_left = left.max(inset + 4.0 * s);
+        if bar_right > bar_left && a.bar.value > 0.0 {
             surf.fill_rounded_rect(
-                rect(left, h - 8.0 * s, right, h - 6.0 * s),
+                rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
                 s,
                 c.accent_color,
                 0.10 * a.bar.value,
             );
-            let played = (right - left) * a.progress;
+            let played = (bar_right - bar_left) * a.progress;
             if played.round() > 0.0 {
                 surf.fill_rounded_rect(
-                    rect(left, h - 8.0 * s, (left + played.max(2.0 * s)).min(right), h - 6.0 * s),
+                    rect(bar_left, h - 8.0 * s, (bar_left + played.max(2.0 * s)).min(bar_right), h - 6.0 * s),
                     s,
                     c.accent_color,
                     0.82 * a.bar.value,
@@ -564,6 +574,7 @@ pub(crate) struct Renderer {
     cache: Cache,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
+    preview_layer: Image,
     icon_family: PCWSTR,
     write: IDWriteFactory2,
     _apartment: Apartment,
@@ -591,6 +602,7 @@ impl Renderer {
             cache: Cache::new(),
             dib: None,
             fonts: None,
+            preview_layer: Image { w: 0, h: 0, pixels: Vec::new() },
             icon_family,
             write,
             _apartment: apartment,
@@ -727,8 +739,21 @@ impl Renderer {
         {
             band.value = height;
         }
+        // Mask the preview on transparent pixels before compositing over the settings page.
+        let card = card_rect(c, m, s);
+        let clip = surf.bounds();
+        let left = ((x + card.left as f32).floor() as i32).max(clip.left);
+        let top = ((y + card.top as f32).floor() as i32).max(clip.top);
+        let right = ((x + card.right as f32).ceil() as i32).min(clip.right);
+        let bottom = ((y + card.bottom as f32).ceil() as i32).min(clip.bottom);
+        if left >= right || top >= bottom { return Ok(()); }
+        let layer = &mut self.preview_layer;
+        layer.w = (right - left) as u32;
+        layer.h = (bottom - top) as u32;
+        layer.pixels.resize(layer.w as usize * layer.h as usize, 0);
+        layer.pixels.fill(0);
         self.cache.draw(
-            surf,
+            &mut Surface::from_image(layer),
             c,
             Some(sample),
             self.fonts.as_ref().ok_or(E_FAIL)?,
@@ -736,8 +761,11 @@ impl Renderer {
             &a,
             m,
             &self.write,
-            Some((x, y)),
-        )
+            Some((x - left as f32, y - top as f32)),
+        )?;
+        let source = rect(0.0, 0.0, layer.w as f32, layer.h as f32);
+        surf.blit_image_rect(layer, source, rect(left as f32, top as f32, right as f32, bottom as f32), 1.0);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]

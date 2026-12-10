@@ -43,6 +43,8 @@ peek_duration_sec=3.5
 preferred_app=
 fallback_any_player=true
 click_through=false
+always_on_top=true
+hide_on_fullscreen=true
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -103,6 +105,8 @@ pub(crate) struct Config {
     pub preferred_app: Option<String>,
     pub fallback_any_player: bool,
     pub click_through: bool,
+    pub always_on_top: bool,
+    pub hide_on_fullscreen: bool,
 }
 
 impl Default for Config {
@@ -137,6 +141,8 @@ impl Default for Config {
             preferred_app: None,
             fallback_any_player: true,
             click_through: false,
+            always_on_top: true,
+            hide_on_fullscreen: true,
         }
     }
 }
@@ -161,6 +167,15 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 
 impl Config {
     pub fn save(&self) -> io::Result<()> {
+        // The settings draft can predate a tray toggle while its window is open.
+        let (always_on_top, hide_on_fullscreen) = if crate::settings::holds_main() {
+            crate::CONFIG.with(|slot| {
+                let live = slot.borrow();
+                (live.always_on_top, live.hide_on_fullscreen)
+            })
+        } else {
+            (self.always_on_top, self.hide_on_fullscreen)
+        };
         let values = [
             ("x", self.x.to_string()),
             ("y", self.y.to_string()),
@@ -190,6 +205,8 @@ impl Config {
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
+            ("always_on_top", always_on_top.to_string()),
+            ("hide_on_fullscreen", hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
         ];
         write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
@@ -259,6 +276,8 @@ impl Config {
                 "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
+                "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
+                "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
                 _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
         }

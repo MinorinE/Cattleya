@@ -179,6 +179,10 @@ peek_duration_sec=3.5
 preferred_app=
 fallback_any_player=true
 click_through=false
+# 窗口置顶，与全屏自动隐藏独立生效
+always_on_top=true
+# 前台应用全屏时隐藏主窗口，暂停绘制与频谱采集；退出全屏后恢复
+hide_on_fullscreen=true
 ```
 
 ---
