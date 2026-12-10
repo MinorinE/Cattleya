@@ -11,15 +11,38 @@ pub(crate) enum ControlButton {
     Next,
 }
 
-pub(super) fn logical_size(c: &Config) -> (f32, f32) {
+pub(crate) fn effective_scale(c: &Config, dpi: u32) -> f32 {
+    let user = match c.dock_mode {
+        DockMode::Island => c.ui_scale.clamp(0.75, 1.25),
+        _ => c.ui_scale.clamp(0.75, 1.60),
+    };
+    (dpi as f32 / 96.0) * user
+}
+
+pub(super) fn island_width(c: &Config) -> f32 {
+    c.island_width.clamp(176, 300) as f32
+}
+
+pub(super) fn expanded_size(c: &Config) -> (f32, f32) {
     match c.card_style {
         CardStyle::Horizontal => (c.width.max(176) as f32, c.height.max(96) as f32),
         CardStyle::Portrait => (portrait::WIDTH, portrait::HEIGHT),
     }
 }
 
+pub(super) fn canvas_size(c: &Config) -> (f32, f32) {
+    let (w, h) = expanded_size(c);
+    match c.dock_mode {
+        DockMode::Island | DockMode::IslandTop => (w.max(island_width(c)), h),
+        _ => (w, h),
+    }
+}
+
 pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
-    let (w, h) = logical_size(c);
+    scaled_size(canvas_size(c), scale)
+}
+
+pub(super) fn scaled_size((w, h): (f32, f32), scale: f32) -> SIZE {
     SIZE {
         cx: (w * scale).round() as i32,
         cy: (h * scale).round() as i32,
@@ -51,19 +74,23 @@ pub(crate) fn card_radius(c: &Config) -> f32 {
 
 pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     use DockMode::*;
-    let (w, h) = logical_size(c);
+    let (w, h) = expanded_size(c);
+    let (canvas_w, _) = canvas_size(c);
+    let pill_w = island_width(c);
+    let left = if c.dock_mode == IslandTop { (canvas_w - w) * 0.5 } else { 0.0 };
+    let expanded_rect = rect(left, 0.0, left + w, h);
     let folded = match c.dock_mode {
-        Island => rect(0.0, h - 36.0, 176.0, h),
-        IslandTop => rect((w - 176.0) * 0.5, 0.0, (w + 176.0) * 0.5, 36.0),
+        Island => rect(0.0, h - 36.0, pill_w, h),
+        IslandTop => rect((canvas_w - pill_w) * 0.5, 0.0, (canvas_w + pill_w) * 0.5, 36.0),
         MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
         MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
         Floating => rect(0.0, 0.0, w, h),
     };
     let card = rect(
-        lerp(folded.left, 0.0, m),
-        lerp(folded.top, 0.0, m),
-        lerp(folded.right, w, m),
-        lerp(folded.bottom, h, m),
+        lerp(folded.left, expanded_rect.left, m),
+        lerp(folded.top, expanded_rect.top, m),
+        lerp(folded.right, expanded_rect.right, m),
+        lerp(folded.bottom, expanded_rect.bottom, m),
     );
     let (cw, ch) = (card.right - card.left, card.bottom - card.top);
     let k = (cw / w).min(ch / h);
@@ -134,13 +161,23 @@ pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<C
     if m < 0.90 {
         return None;
     }
-    let scale = dpi as f32 / 96.0;
+    let scale = effective_scale(c, dpi);
     let g = geometry(c, m);
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
     match c.card_style {
-        CardStyle::Horizontal => hit_horizontal(physical_size(c, scale), scale, x, y),
+        CardStyle::Horizontal => hit_horizontal(scaled_size(expanded_size(c), scale), scale, x, y),
         CardStyle::Portrait => portrait::hit_test(x / scale, y / scale),
     }
+}
+
+pub(crate) fn in_resize_grip(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> bool {
+    if c.dock_mode != DockMode::Floating || m < 0.99 { return false; }
+    let s = effective_scale(c, dpi);
+    let card = card_rect(c, m, s);
+    x < card.right && y < card.bottom
+        && x as f32 >= card.right as f32 - 12.0 * s
+        && y as f32 >= card.bottom as f32 - 12.0 * s
+        && hit_test(c, dpi, m, x, y).is_none()
 }
 
 fn hit_horizontal(size: SIZE, scale: f32, x: f32, y: f32) -> Option<ControlHit> {

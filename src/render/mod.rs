@@ -14,12 +14,12 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use self::animation::Animation;
-use self::layout::{buttons, favorite_rect, geometry, lerp, logical_size, smooth};
+use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, scaled_size, smooth};
 use self::surface::lerp_rgb;
 use self::text::{font, Fonts};
 
 pub(crate) use self::animation::{Pace, Spring};
-pub(crate) use self::layout::{card_radius, card_rect, hit_test, physical_size, ControlButton, ControlHit};
+pub(crate) use self::layout::{card_radius, card_rect, effective_scale, hit_test, in_resize_grip, physical_size, ControlButton, ControlHit};
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
 
@@ -60,7 +60,7 @@ struct ArtistMask {
 }
 
 struct Cache {
-    island_title: Option<(String, f32, GlyphMask)>,
+    island_title: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
     cover_hash: Option<u64>,
@@ -160,7 +160,6 @@ impl Cache {
         c: &Config,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
-        size: SIZE,
         s: f32,
         a: &Animation,
         m: f32,
@@ -189,15 +188,17 @@ impl Cache {
         let portrait = c.card_style == CardStyle::Portrait;
         let title_h = ((if portrait { portrait::TITLE_SIZE } else { c.title_size }) * 1.4).ceil() * s;
         let title = media.map_or("Floatune", |m| m.title.as_str());
+        let pill_w = island_width(c);
+        let title_w = (pill_w - 80.0).max(60.0) * s;
         if island
             && ac > 0.001
             && !self
                 .island_title
                 .as_ref()
-                .is_some_and(|(old, old_h, _)| old == title && *old_h == title_h)
+                .is_some_and(|(old, old_h, old_w, _)| old == title && *old_h == title_h && *old_w == title_w)
         {
-            let mask = rasterize_text(write, title, &fonts.title, 96.0 * s, title_h)?;
-            self.island_title = Some((title.to_owned(), title_h, mask));
+            let mask = rasterize_text(write, title, &fonts.title, title_w, title_h)?;
+            self.island_title = Some((title.to_owned(), title_h, title_w, mask));
         }
 
         let bg_alpha = c.bg_alpha as f32 / 255.0;
@@ -211,7 +212,7 @@ impl Cache {
         }
 
         let slot = geometry(c, m.max(0.60));
-        let (lw, lh) = logical_size(c);
+        let (lw, lh) = canvas_size(c);
         let expanded_cover = match c.card_style {
             CardStyle::Horizontal => 72.0,
             CardStyle::Portrait => portrait::COVER_SIZE,
@@ -222,7 +223,7 @@ impl Cache {
         };
         let (x0, y0, d0, r0) = match c.dock_mode {
             DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
-            DockMode::IslandTop => ((lw - 176.0) * 0.5 + 4.0, 4.0, 28.0, 14.0),
+            DockMode::IslandTop => ((lw - pill_w) * 0.5 + 4.0, 4.0, 28.0, 14.0),
             DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
             DockMode::Floating | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
         };
@@ -275,10 +276,10 @@ impl Cache {
                 top + side - 8.0 * s
             };
             if island {
-                if let Some((_, _, mask)) = &self.island_title {
+                if let Some((_, _, _, mask)) = &self.island_title {
                     let tx = (folded_left + 44.0) * s + dx;
                     let ty = cy - title_h * 0.5;
-                    let right = tx + 96.0 * s;
+                    let right = tx + title_w;
                     let right = if portrait { right.min(plate.right - 8.0 * s) } else { right };
                     surf.draw_mask(
                         mask,
@@ -292,7 +293,7 @@ impl Cache {
             }
             if media.is_some() {
                 let cx = if island {
-                    (folded_left + 158.0) * s + dx
+                    (folded_left + pill_w - 18.0) * s + dx
                 } else {
                     pad + side - 8.0 * s
                 };
@@ -306,7 +307,7 @@ impl Cache {
                 if island && c.spectrum_enabled {
                     for (j, bands) in a.bands.chunks_exact(3).enumerate() {
                         let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
-                        let x = ((folded_left + 151.0 + 4.0 * j as f32) * s + dx).round();
+                        let x = (cx + (4.0 * j as f32 - 7.0) * s).round();
                         surf.fill_rounded_rect(
                             rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
                             s,
@@ -330,7 +331,7 @@ impl Cache {
             surf.set_transform(transform.0, transform.1, transform.2);
             surf.set_opacity(ae);
             match c.card_style {
-                CardStyle::Horizontal => self.draw_horizontal(surf, c, media, fonts, size, s, a, write, transform),
+                CardStyle::Horizontal => self.draw_horizontal(surf, c, media, fonts, scaled_size(expanded_size(c), s), s, a, write, transform),
                 CardStyle::Portrait => self.draw_portrait(surf, c, media, fonts, s, a, write, transform, zoom),
             }
         } else {
@@ -731,7 +732,6 @@ impl Renderer {
             c,
             Some(sample),
             self.fonts.as_ref().ok_or(E_FAIL)?,
-            physical_size(c, s),
             s,
             &a,
             m,
@@ -751,7 +751,7 @@ impl Renderer {
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
-        let scale = dpi as f32 / 96.0;
+        let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
             self.dib = Some(Dib::new(size)?);
@@ -786,7 +786,6 @@ impl Renderer {
                 c,
                 media,
                 fonts,
-                size,
                 scale,
                 &self.animation,
                 self.morph.value,

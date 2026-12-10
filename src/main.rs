@@ -152,7 +152,17 @@ impl DockInteraction {
         (self.hover_expanded || self.peek>0.0,self.transition.is_some() || (self.peek>0.0 && !inside))
     }
 }
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    origin: POINT,
+    start_scale: f32,
+    base_w: f32,
+    base_h: f32,
+    last_frame: Instant,
+}
+
 thread_local! {
+    static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
@@ -275,7 +285,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let mut cursor=POINT::default();
     let inside=!config.dock_mode.is_free() && !config.click_through &&
         GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
-        contains(&config,dpi,cursor.x,cursor.y);
+        contains(&config,render::effective_scale(&config, dpi),cursor.x,cursor.y);
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
         let mut track = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -358,7 +368,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     REFRESH_HZ.set(hz);
     let high_res = timer.as_ref().is_some_and(|t| t.high_res);
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
-        hwnd.0, dpi as f64/96.0, bounds.right-bounds.left, bounds.bottom-bounds.top));
+        hwnd.0, render::effective_scale(config, dpi), bounds.right-bounds.left, bounds.bottom-bounds.top));
     MAIN_HWND.set(Some(hwnd));
     let _hook = WinEventHook(SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -500,7 +510,7 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
             let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
             if wake == WAIT_OBJECT_0 {
                 armed = false;
-                warn("animation frame", redraw(hwnd));
+                warn("animation frame", redraw_frame(hwnd));
                 next_deadline += step;
                 let now = Instant::now();
                 if next_deadline <= now { next_deadline = now + step; }
@@ -612,7 +622,7 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
     if dpi==0 {return Err(Error::from_win32());}
     let scale=dpi as f32/96.0;
     let px=|v:i32|(v as f32*scale).round() as i32;
-    let size=render::physical_size(c,scale);
+    let size=render::physical_size(c, render::effective_scale(c, dpi));
     let mi=monitor_bounds(hwnd)?;
     let work=mi.rcWork;
     let (x,y)=match c.dock_mode {
@@ -701,6 +711,7 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
+    finish_resize(hwnd);
     let c = config::Config::load();
     let keep_monitor = CONFIG.with(|slot| {
         let old = slot.borrow();
@@ -788,7 +799,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let dpi = GetDpiForWindow(hwnd);
                 if dpi == 0 { return Err(Error::from_win32()); }
                 let scale = dpi as f32 / 96.0;
-                let size = render::physical_size(&c, scale);
+                let size = render::physical_size(&c, render::effective_scale(&c, dpi));
                 let work = monitor_bounds(hwnd)?.rcWork;
                 let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
                 let margin = threshold.saturating_add(8);
@@ -839,8 +850,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     Ok(())
 }
 
-fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
-    let s = dpi as f32 / 96.0;
+fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
     let r = render::card_rect(c, MORPH.get(), s);
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
     let radius = render::card_radius(c);
@@ -856,7 +866,11 @@ fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
     dx*dx + dy*dy <= rad*rad
 }
 unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
-    CONFIG.with(|s|contains(&s.borrow(),GetDpiForWindow(hwnd),l.0 as i16 as i32,(l.0>>16) as i16 as i32))
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        contains(&c, render::effective_scale(&c, dpi), l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+    })
 }
 unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
     let c=CONFIG.with(|slot|slot.borrow().clone());
@@ -876,6 +890,59 @@ unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
         Some(ControlHit::Playback(button)) if smtc::latest_snapshot().1.is_some() => Some(button),
         _ => None,
     }
+}
+
+unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> bool {
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| render::in_resize_grip(&slot.borrow(), dpi, MORPH.get(), x, y))
+}
+
+unsafe fn resize_origin(hwnd: HWND) -> Option<ResizeDrag> {
+    let mut origin = POINT::default();
+    GetCursorPos(&mut origin).ok()?;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return None; }
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        let size = render::physical_size(&c, render::effective_scale(&c, dpi));
+        Some(ResizeDrag {
+            origin, start_scale: c.ui_scale,
+            base_w: size.cx as f32 / c.ui_scale,
+            base_h: size.cy as f32 / c.ui_scale,
+            last_frame: Instant::now(),
+        })
+    })
+}
+
+unsafe fn update_resize(drag: ResizeDrag) -> Result<()> {
+    let mut point = POINT::default();
+    GetCursorPos(&mut point)?;
+    let dx = point.x as f32 - drag.origin.x as f32;
+    let dy = point.y as f32 - drag.origin.y as f32;
+    let delta = (dx * drag.base_w + dy * drag.base_h)
+        / (drag.base_w * drag.base_w + drag.base_h * drag.base_h);
+    let scale = ((drag.start_scale + delta).clamp(0.75, 1.60) * 100.0).round() / 100.0;
+    CONFIG.with(|slot| slot.borrow_mut().ui_scale = scale);
+    Ok(())
+}
+
+unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
+    if let Some(mut drag) = RESIZING.get() {
+        let now = Instant::now();
+        if now.duration_since(drag.last_frame) < Duration::from_millis(16) { return Ok(()); }
+        drag.last_frame = now;
+        RESIZING.set(Some(drag));
+    }
+    redraw(hwnd)
+}
+
+unsafe fn finish_resize(hwnd: HWND) {
+    if RESIZING.take().is_none() { return; }
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    let scale = CONFIG.with(|slot| slot.borrow().ui_scale);
+    config::update_keys(&[("ui_scale", &format!("{:.2}", scale))]);
+    settings::sync_external();
+    warn("resize complete", redraw(hwnd));
 }
 
 unsafe fn drag_card(hwnd: HWND) {
@@ -901,10 +968,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
     let reason = match message {
         WM_TIMER if wparam.0 == 1 => {
-            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw(hwnd)); }
+            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_frame(hwnd)); }
             return LRESULT(0);
         }
+        WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool()
+                && resize_grip(hwnd, point.x, point.y) {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
+                    SetCursor(cursor);
+                    return LRESULT(1);
+                }
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         WM_MOUSEMOVE => {
+            if let Some(drag) = RESIZING.get() {
+                warn("resize", update_resize(drag));
+                warn("resize frame", redraw_frame(hwnd));
+                return LRESULT(0);
+            }
             if let Some(origin) = MINI_PRESS.get() {
                 let mut point = POINT::default();
                 if GetCursorPos(&mut point).is_ok() &&
@@ -951,12 +1034,22 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
+            } else if resize_grip(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32) {
+                if let Some(drag) = resize_origin(hwnd) {
+                    SetCapture(hwnd);
+                    RESIZING.set(Some(drag));
+                }
             } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if let Some(drag) = RESIZING.get() {
+                warn("final resize", update_resize(drag));
+                finish_resize(hwnd);
+                return LRESULT(0);
+            }
             if MINI_PRESS.take().is_some() {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 if PRESS.get().is_none() { warn("mini release", redraw(hwnd)); }
@@ -981,6 +1074,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
+            finish_resize(hwnd);
             MINI_PRESS.set(None);
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             return LRESULT(0);
@@ -999,6 +1093,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             REFRESH_HZ.set(refresh_hz(hwnd));
             // Defer painting until the DPI transition and any synchronous messages finish.
+            if RESIZING.get().is_some() {
+                if let Some(drag) = resize_origin(hwnd) { RESIZING.set(Some(drag)); }
+            }
             if let Err(err) = PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0)) {
                 log(format_args!("WARN DPI redraw notification: {err}"));
             }
@@ -1029,6 +1126,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            finish_resize(hwnd);
             settings::shutdown();
             if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
             if let Some(tray) = TRAY.take() {

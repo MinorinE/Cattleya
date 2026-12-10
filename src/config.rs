@@ -6,6 +6,8 @@ x=100
 y=100
 width=336
 height=96
+ui_scale=1.0
+island_width=176
 corner_radius=18
 
 # 外观配色（暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
@@ -77,6 +79,8 @@ pub(crate) struct Config {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub ui_scale: f32,
+    pub island_width: i32,
     pub corner_radius: f32,
     pub bg_color: u32,
     pub bg_alpha: u8,
@@ -109,6 +113,8 @@ impl Default for Config {
             y: 100,
             width: 336,
             height: 96,
+            ui_scale: 1.0,
+            island_width: 176,
             corner_radius: 18.0,
             bg_color: 0x141416,
             bg_alpha: 240,
@@ -160,6 +166,8 @@ impl Config {
             ("y", self.y.to_string()),
             ("width", self.width.to_string()),
             ("height", self.height.to_string()),
+            ("ui_scale", format!("{:.2}", self.ui_scale)),
+            ("island_width", self.island_width.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("bg_color", format!("#{:06X}", self.bg_color)),
             ("bg_alpha", self.bg_alpha.to_string()),
@@ -221,6 +229,8 @@ impl Config {
                 "y" => field!(y, value.parse::<i32>().ok()),
                 "width" => field!(width, value.parse::<i32>().ok().filter(|n| *n > 0)),
                 "height" => field!(height, value.parse::<i32>().ok().filter(|n| *n > 0)),
+                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.60))),
+                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(176, 300))),
                 "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
                 "bg_color" => field!(bg_color, color(value)),
                 "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
