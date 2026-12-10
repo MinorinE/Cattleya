@@ -1236,7 +1236,7 @@ pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
     }
 }
 
-fn buttons(size: SIZE, s: f32) -> [(ControlButton, RectF); 4] {
+fn buttons(size: SIZE, s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
     let (w, h) = (size.cx as f32, size.cy as f32);
     let right = w - 12.0 * s;
     let area = |i: f32| {
@@ -1248,7 +1248,10 @@ fn buttons(size: SIZE, s: f32) -> [(ControlButton, RectF); 4] {
         (ControlButton::Previous, area(0.0)),
         (ControlButton::PlayPause, area(1.0)),
         (ControlButton::Next, area(2.0)),
-    ]
+    ].into_iter().enumerate().filter(move |(_, (button, area))| {
+        // Reserve the spectrum and its clearance on custom narrow cards.
+        *button != ControlButton::Order || area.left + 0.5 >= 184.0 * s
+    })
 }
 
 pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlButton> {
@@ -1258,7 +1261,7 @@ pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<C
     }
     let g = geometry(c, m);
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
-    buttons(physical_size(c, scale), scale).into_iter().find_map(|(button, r)| {
+    buttons(physical_size(c, scale), scale).find_map(|(_, (button, r))| {
         (x >= r.left - 2.0 * scale
             && x < r.right + 2.0 * scale
             && y >= r.top - 2.0 * scale
@@ -1820,7 +1823,7 @@ impl Cache {
                 );
             }
         }
-        for (i, (button, area)) in buttons(size, s).into_iter().enumerate() {
+        for (i, (button, area)) in buttons(size, s) {
             let hv = a.hover[i].value;
             let down = a.press[i].value;
             let scale = 1.0 - 0.06 * down;
