@@ -6,6 +6,8 @@ x=100
 y=100
 width=336
 height=96
+ui_scale=1.0
+island_width=176
 corner_radius=18
 
 # 外观配色（暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
@@ -25,7 +27,10 @@ spectrum_enabled=true
 progress_enabled=true
 fps_mode=adaptive
 
-# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right）
+# 展开后的主卡样式（card_style: horizontal | portrait）
+card_style=horizontal
+
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
 dock_mode=floating
 edge_snap_enabled=true
 edge_snap_distance=24
@@ -38,14 +43,34 @@ peek_duration_sec=3.5
 preferred_app=
 fallback_any_player=true
 click_through=false
+always_on_top=true
+hide_on_fullscreen=true
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight }
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
 
 impl DockMode {
+    pub(crate) fn is_free(self) -> bool {
+        self == Self::Floating
+    }
+
     pub(crate) fn as_str(self)->&'static str {
-        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right"}
+        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardStyle { Horizontal, Portrait }
+
+impl CardStyle {
+    pub(crate) const ALL: [Self; 2] = [Self::Horizontal, Self::Portrait];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Portrait => "portrait",
+        }
     }
 }
 
@@ -56,6 +81,8 @@ pub(crate) struct Config {
     pub y: i32,
     pub width: i32,
     pub height: i32,
+    pub ui_scale: f32,
+    pub island_width: i32,
     pub corner_radius: f32,
     pub bg_color: u32,
     pub bg_alpha: u8,
@@ -68,6 +95,7 @@ pub(crate) struct Config {
     pub spectrum_enabled: bool,
     pub progress_enabled: bool,
     pub dock_mode: DockMode,
+    pub card_style: CardStyle,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: i32,
     pub island_offset_x: i32,
@@ -77,6 +105,8 @@ pub(crate) struct Config {
     pub preferred_app: Option<String>,
     pub fallback_any_player: bool,
     pub click_through: bool,
+    pub always_on_top: bool,
+    pub hide_on_fullscreen: bool,
 }
 
 impl Default for Config {
@@ -87,6 +117,8 @@ impl Default for Config {
             y: 100,
             width: 336,
             height: 96,
+            ui_scale: 1.0,
+            island_width: 176,
             corner_radius: 18.0,
             bg_color: 0x141416,
             bg_alpha: 240,
@@ -99,6 +131,7 @@ impl Default for Config {
             spectrum_enabled: true,
             progress_enabled: true,
             dock_mode: DockMode::Floating,
+            card_style: CardStyle::Horizontal,
             edge_snap_enabled: true,
             edge_snap_distance: 24,
             island_offset_x: 12,
@@ -108,6 +141,8 @@ impl Default for Config {
             preferred_app: None,
             fallback_any_player: true,
             click_through: false,
+            always_on_top: true,
+            hide_on_fullscreen: true,
         }
     }
 }
@@ -137,6 +172,8 @@ impl Config {
             ("y", self.y.to_string()),
             ("width", self.width.to_string()),
             ("height", self.height.to_string()),
+            ("ui_scale", format!("{:.2}", self.ui_scale)),
+            ("island_width", self.island_width.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("bg_color", format!("#{:06X}", self.bg_color)),
             ("bg_alpha", self.bg_alpha.to_string()),
@@ -149,6 +186,7 @@ impl Config {
             ("spectrum_enabled", self.spectrum_enabled.to_string()),
             ("progress_enabled", self.progress_enabled.to_string()),
             ("dock_mode", self.dock_mode.as_str().to_owned()),
+            ("card_style", self.card_style.as_str().to_owned()),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -158,6 +196,8 @@ impl Config {
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
+            ("always_on_top", self.always_on_top.to_string()),
+            ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
         ];
         write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
@@ -173,6 +213,8 @@ impl Config {
                 return config;
             }
         };
+        let mut legacy_portrait = false;
+        let mut has_card_style = false;
         for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
@@ -195,6 +237,8 @@ impl Config {
                 "y" => field!(y, value.parse::<i32>().ok()),
                 "width" => field!(width, value.parse::<i32>().ok().filter(|n| *n > 0)),
                 "height" => field!(height, value.parse::<i32>().ok().filter(|n| *n > 0)),
+                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.60))),
+                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(176, 300))),
                 "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
                 "bg_color" => field!(bg_color, color(value)),
                 "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
@@ -206,7 +250,14 @@ impl Config {
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
-                "dock_mode" => field!(dock_mode, match value { "floating" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), _ => None }),
+                "dock_mode" => {
+                    legacy_portrait = value == "portrait";
+                    field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
+                }
+                "card_style" => {
+                    has_card_style = true;
+                    field!(card_style, CardStyle::ALL.into_iter().find(|style| style.as_str() == value));
+                }
                 "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
                 "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
                 "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),
@@ -216,8 +267,16 @@ impl Config {
                 "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
+                "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
+                "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
                 _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
+        }
+        if legacy_portrait {
+            if !has_card_style {
+                config.card_style = CardStyle::Portrait;
+            }
+            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
         }
         config
     }
@@ -233,7 +292,7 @@ impl FpsMode {
     }
 }
 
-fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
+pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
         let path = std::env::current_exe()?.with_file_name("config.ini");
         let original = match fs::read_to_string(&path) {
             Ok(text) => text,

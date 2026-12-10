@@ -10,8 +10,8 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
-use render::{ControlButton, Pace};
-use config::DockMode;
+use render::{ControlButton, ControlHit, Pace};
+use config::{CardStyle, DockMode};
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
@@ -63,10 +63,10 @@ impl Drop for WinEventHook {
 }
 
 unsafe fn raise_above_taskbar(hwnd: HWND) {
-    if settings::holds_main() || !IsWindow(hwnd).as_bool() {
+    if FULLSCREEN_HIDDEN.get() || settings::holds_main() || !IsWindow(hwnd).as_bool() {
         return;
     }
-    if CONFIG.with(|slot| slot.borrow().dock_mode != DockMode::Island) {
+    if CONFIG.with(|slot| { let c = slot.borrow(); !c.always_on_top || c.dock_mode != DockMode::Island }) {
         return;
     }
     let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
@@ -93,9 +93,67 @@ unsafe fn raise_above_taskbar(hwnd: HWND) {
     }
 }
 
-unsafe extern "system" fn on_win_event(_: HANDLE, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32) {
+unsafe fn apply_topmost(hwnd: HWND, enabled: bool) -> Result<()> {
+    let order = if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    SetWindowPos(hwnd, order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+unsafe fn foreground_fullscreen(main: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null() || fg == main || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let len = GetClassNameW(fg, &mut name) as usize;
+    if ["FloatuneSettingsClass", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
+        .iter().any(|class| name[..len].iter().copied().eq(class.encode_utf16())) {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
+    if GetWindowRect(fg, &mut bounds).is_err()
+        || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+        return false;
+    }
+    let screen = info.rcMonitor;
+    bounds.left <= screen.left && bounds.top <= screen.top
+        && bounds.right >= screen.right && bounds.bottom >= screen.bottom
+}
+
+unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
+    let (enabled, topmost) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.hide_on_fullscreen, c.always_on_top)
+    });
+    let hidden = enabled && foreground_fullscreen(hwnd);
+    if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
+    sync_audio();
+    if hidden {
+        PACE.set(Pace::Idle);
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() {
+                    renderer.clear_static_cache();
+                }
+            }
+        });
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        sync_window_timer(hwnd)
+    } else {
+        if !settings::holds_main() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if topmost { apply_topmost(hwnd, true)?; }
+        }
+        redraw(hwnd)
+    }
+}
+
+unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && (object != 0 || child != 0 || target != GetForegroundWindow()) {
+        return;
+    }
     if let Some(hwnd) = MAIN_HWND.get() {
-        raise_above_taskbar(hwnd);
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(0), LPARAM(0));
     }
 }
 use windows::Win32::Foundation::{POINT, RECT, HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
@@ -109,6 +167,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
+const WM_APP_SYNC_FOREGROUND: u32 = WM_APP + 5;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
@@ -124,7 +183,7 @@ struct DockInteraction {
 impl DockInteraction {
     fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,bool) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
-        if c.dock_mode == DockMode::Floating {
+        if c.dock_mode.is_free() {
             self.inside = false;
             self.hover_expanded = false;
             self.transition = None;
@@ -152,7 +211,18 @@ impl DockInteraction {
         (self.hover_expanded || self.peek>0.0,self.transition.is_some() || (self.peek>0.0 && !inside))
     }
 }
+#[derive(Clone, Copy)]
+struct ResizeDrag {
+    origin: POINT,
+    start_scale: f32,
+    base_w: f32,
+    base_h: f32,
+    last_frame: Instant,
+}
+
 thread_local! {
+    static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
+    static FULLSCREEN_HIDDEN: Cell<bool> = const { Cell::new(false) };
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
@@ -246,7 +316,7 @@ unsafe fn run() -> Result<()> {
         return Err(error);
     }
 
-    let mut style = WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_LAYERED;
+    let mut style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     if config.click_through { style |= WS_EX_TRANSPARENT; }
     let result = CreateWindowExW(
         style, class_name, w!("Floatune"), WS_POPUP,
@@ -264,7 +334,7 @@ unsafe fn run() -> Result<()> {
 }
 
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
-    if settings::holds_main() {
+    if FULLSCREEN_HIDDEN.get() || settings::holds_main() {
         PACE.set(Pace::Idle);
         return sync_window_timer(hwnd);
     }
@@ -273,9 +343,9 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = CONFIG.with(|slot| slot.borrow().clone());
     let (generation, media) = smtc::latest_snapshot();
     let mut cursor=POINT::default();
-    let inside=config.dock_mode!=DockMode::Floating && !config.click_through &&
+    let inside=!config.dock_mode.is_free() && !config.click_through &&
         GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
-        contains(&config,dpi,cursor.x,cursor.y);
+        contains(&config,render::effective_scale(&config, dpi),cursor.x,cursor.y);
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
         let mut track = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -283,9 +353,12 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         let _ = TrackMouseEvent(&mut track);
     }
-    if config.dock_mode != DockMode::Floating {
+    if !config.dock_mode.is_free() {
         HOVER.set(if inside && media.is_some() {
-            render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y)
+            match render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y) {
+                Some(ControlHit::Playback(button)) => Some(button),
+                _ => None,
+            }
         } else { None });
     }
     let (expanded,pending)=DOCK.with(|slot|{
@@ -294,7 +367,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             if let Some(snapshot)=media.as_ref() {
                 let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
                 if changed {
-                    if state.initialized && config.dock_mode!=DockMode::Floating && config.peek_on_track_change {
+                    if state.initialized && !config.dock_mode.is_free() && config.peek_on_track_change {
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
                     }
@@ -315,6 +388,11 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
             MORPH.set(renderer.morph());
             let pace = match &frame {
+                _ if FULLSCREEN_HIDDEN.get() => {
+                    // A fullscreen notification can arrive while paint holds the renderer.
+                    renderer.clear_static_cache();
+                    Pace::Idle
+                }
                 Ok(_) if pending => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
@@ -342,20 +420,10 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     SetWindowPos(hwnd,None,(config.x as f32*scale).round() as i32,(config.y as f32*scale).round() as i32,
         0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;
     position(hwnd,config,true)?;
-    let initial=if config.dock_mode==DockMode::Floating {1.0} else {0.0};
+    let initial=if config.dock_mode.is_free() {1.0} else {0.0};
     let renderer = render::Renderer::new(initial)?;
     MORPH.set(initial);
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
-    redraw(hwnd)?;
-    let dpi = GetDpiForWindow(hwnd);
-    let mut bounds = RECT::default();
-    GetWindowRect(hwnd, &mut bounds)?;
-    let timer = FrameTimer::new();
-    let hz = refresh_hz(hwnd);
-    REFRESH_HZ.set(hz);
-    let high_res = timer.as_ref().is_some_and(|t| t.high_res);
-    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
-        hwnd.0, dpi as f64/96.0, bounds.right-bounds.left, bounds.bottom-bounds.top));
     MAIN_HWND.set(Some(hwnd));
     let _hook = WinEventHook(SetWinEventHook(
         EVENT_SYSTEM_FOREGROUND,
@@ -364,9 +432,27 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
         on_win_event,
         0,
         0,
-        WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        WINEVENT_OUTOFCONTEXT,
     ));
-    let _ = ShowWindow(hwnd, SW_SHOW);
+    let _location_hook = WinEventHook(SetWinEventHook(
+        EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, HINSTANCE::default(),
+        on_win_event, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+    ));
+    apply_topmost(hwnd, config.always_on_top)?;
+    sync_fullscreen(hwnd)?;
+    if !FULLSCREEN_HIDDEN.get() {
+        redraw(hwnd)?;
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    let dpi = GetDpiForWindow(hwnd);
+    let mut bounds = RECT::default();
+    GetWindowRect(hwnd, &mut bounds)?;
+    let timer = FrameTimer::new();
+    let hz = refresh_hz(hwnd);
+    REFRESH_HZ.set(hz);
+    let high_res = timer.as_ref().is_some_and(|t| t.high_res);
+    log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
+        hwnd.0, render::effective_scale(config, dpi), bounds.right-bounds.left, bounds.bottom-bounds.top));
     raise_above_taskbar(hwnd);
     let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
@@ -386,7 +472,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
 }
 
 fn sync_audio() {
-    let active = CONFIG.with(|slot| slot.borrow().spectrum_enabled)
+    let active = !FULLSCREEN_HIDDEN.get() && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
         && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
@@ -497,7 +583,7 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
             let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
             if wake == WAIT_OBJECT_0 {
                 armed = false;
-                warn("animation frame", redraw(hwnd));
+                warn("animation frame", redraw_frame(hwnd));
                 next_deadline += step;
                 let now = Instant::now();
                 if next_deadline <= now { next_deadline = now + step; }
@@ -604,24 +690,39 @@ unsafe fn monitor_bounds(hwnd:HWND)->Result<MONITORINFO> {
 }
 
 unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
-    if c.dock_mode==DockMode::Floating && !move_floating {return Ok(());}
+    if c.dock_mode.is_free() && !move_floating {return Ok(());}
     let dpi=GetDpiForWindow(hwnd);
     if dpi==0 {return Err(Error::from_win32());}
     let scale=dpi as f32/96.0;
     let px=|v:i32|(v as f32*scale).round() as i32;
-    let size=render::physical_size(c,scale);
+    let size = render::physical_size(c, render::effective_scale(c, dpi));
     let mi=monitor_bounds(hwnd)?;
     let work=mi.rcWork;
     let (x,y)=match c.dock_mode {
         DockMode::Island=>{
             let mut tb=RECT::default();
             if let Err(err)=FindWindowW(w!("Shell_TrayWnd"),None).and_then(|tray|GetWindowRect(tray,&mut tb)) {
-                log(format_args!("WARN taskbar bounds: {err}")); tb=mi.rcMonitor;
+                log(format_args!("WARN taskbar bounds: {err}"));
+                tb = mi.rcMonitor;
+                tb.top = if work.bottom < tb.bottom { work.bottom } else { tb.bottom - px(48) };
             }
-            (tb.left.saturating_add(px(c.island_offset_x)),tb.bottom.saturating_sub(px(c.island_offset_y)).saturating_sub(size.cy))
+            let tb_h = (tb.bottom - tb.top).max(1);
+            render::TASKBAR_HEIGHT.set(tb_h);
+            let pill_h = (render::PILL_HEIGHT * render::effective_scale(c, dpi)).round() as i32;
+            let slack = tb_h - pill_h;
+            // The legacy default of six logical pixels is the centered position.
+            let offset = px(c.island_offset_y.saturating_sub(6));
+            let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
+            let pill_bottom = tb.top + margin + pill_h;
+            let size = render::physical_size(c, render::effective_scale(c, dpi));
+            (tb.left.saturating_add(px(c.island_offset_x)), pill_bottom - size.cy)
         }
+        DockMode::IslandTop=>(
+            mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size.cx) / 2,
+            mi.rcMonitor.top,
+        ),
         DockMode::Floating=>(px(c.x),px(c.y)),
-        mode=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
+        mode @ (DockMode::MiniLeft | DockMode::MiniRight)=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
             px(c.y).clamp(work.top,work.bottom.saturating_sub(size.cy).max(work.top))),
     };
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
@@ -661,11 +762,11 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     CONFIG.with(|slot| {
         let mut c = slot.borrow_mut();
         c.dock_mode = mode;
-        if mode == DockMode::Floating { c.x = x; }
-        if mode != DockMode::Island { c.y = y; }
+        if mode.is_free() { c.x = x; }
+        if !matches!(mode, DockMode::Island | DockMode::IslandTop) { c.y = y; }
     });
     match mode {
-        DockMode::Island => config::update_keys(&[("dock_mode", mode.as_str())]),
+        DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
         DockMode::Floating =>
@@ -694,7 +795,13 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
+    finish_resize(hwnd);
     let c = config::Config::load();
+    let keep_monitor = CONFIG.with(|slot| {
+        let old = slot.borrow();
+        c.card_style != old.card_style
+            && (c.dock_mode, c.x, c.y) == (old.dock_mode, old.x, old.y)
+    });
     clear_pointer(hwnd);
     set_click_through(hwnd, c.click_through)?;
     if CONFIG.with(|slot| slot.borrow().dock_mode != c.dock_mode) {
@@ -702,7 +809,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         if settings::holds_main() {
             RENDERER.with(|slot| {
                 if let Some(card) = slot.borrow_mut().as_mut() {
-                    card.reset_morph(c.dock_mode == DockMode::Floating);
+                    card.reset_morph(c.dock_mode.is_free());
                     MORPH.set(card.morph());
                 }
             });
@@ -710,6 +817,8 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     }
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
     settings::sync_external();
+    apply_topmost(hwnd, c.always_on_top)?;
+    sync_fullscreen(hwnd)?;
     sync_audio();
     WORKER.with(|slot| {
         if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
@@ -719,7 +828,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 { return Err(Error::from_win32()); }
         let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
-        if c.dock_mode!=DockMode::Island {
+        if !keep_monitor && !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
             SetWindowPos(hwnd,None,physical(c.x),physical(c.y),0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER)?;
         }
         position(hwnd,&c,true)?;
@@ -733,18 +842,36 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let locked = CONFIG.with(|slot| slot.borrow().click_through);
+    let (locked, topmost, hide) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen)
+    });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
-        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini"))];
+        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
+        (DockMode::IslandTop,w!("顶部灵动岛"))];
+    let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
-        let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
+        let (mode, style) = CONFIG.with(|slot| {
+            let c = slot.borrow();
+            (c.dock_mode, c.card_style)
+        });
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("停靠形态"))?;
         for (i,(item,label)) in modes.iter().enumerate() {
             AppendMenuW(popup,MF_STRING|if *item==mode {MF_CHECKED} else {MF_UNCHECKED},10+i,*label)?;
         }
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("主卡样式"))?;
+        for (i, (item, label)) in styles.iter().enumerate() {
+            let check = if *item == style { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(popup, MF_STRING | check, 20 + i, *label)?;
+        }
         AppendMenuW(popup,MF_SEPARATOR,0,None)?;
         AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
+        for (id, label, enabled) in [(5, w!("窗口置顶"), topmost), (6, w!("全屏时自动隐藏"), hide)] {
+            AppendMenuW(popup, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED }, id, label)?;
+        }
         let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -756,7 +883,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     DestroyMenu(popup)?;
     match choice? {
         4 => settings::open(hwnd)?,
-        id @ 10..=13=>{
+        id @ 10..=14=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
@@ -764,7 +891,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let dpi = GetDpiForWindow(hwnd);
                 if dpi == 0 { return Err(Error::from_win32()); }
                 let scale = dpi as f32 / 96.0;
-                let size = render::physical_size(&c, scale);
+                let size = render::physical_size(&c, render::effective_scale(&c, dpi));
                 let work = monitor_bounds(hwnd)?.rcWork;
                 let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
                 let margin = threshold.saturating_add(8);
@@ -783,9 +910,20 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
                 dock.transition = None;
                 dock.inside = false;
             });
-            position(hwnd, &c, floating)?;
+            position(hwnd, &c, c.dock_mode.is_free())?;
             CONFIG.with(|slot| *slot.borrow_mut() = c);
             save_position(hwnd, false)?;
+            redraw(hwnd)?;
+        }
+        id @ 20..=21 => {
+            let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            c.card_style = styles[(id - 20) as usize].0;
+            clear_pointer(hwnd);
+            position(hwnd, &c, true)?;
+            let style = c.card_style;
+            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            config::update_keys(&[("card_style", style.as_str())]);
+            settings::sync_external();
             redraw(hwnd)?;
         }
         1 => reload(hwnd)?,
@@ -798,39 +936,118 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
             redraw(hwnd)?;
         }
+        5 => {
+            apply_topmost(hwnd, !topmost)?;
+            CONFIG.with(|slot| slot.borrow_mut().always_on_top = !topmost);
+            config::update_keys(&[("always_on_top", if topmost { "false" } else { "true" })]);
+            settings::sync_external();
+        }
+        6 => {
+            CONFIG.with(|slot| slot.borrow_mut().hide_on_fullscreen = !hide);
+            config::update_keys(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
+            settings::sync_external();
+            sync_fullscreen(hwnd)?;
+        }
         3 => DestroyWindow(hwnd)?,
         _ => (),
     }
     Ok(())
 }
 
-fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
-    let s = dpi as f32 / 96.0;
+fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
     let r = render::card_rect(c, MORPH.get(), s);
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
-    let rad = c.corner_radius.min((r.right-r.left) as f32 / (2.0*s))
+    let radius = render::card_radius(c);
+    let rad = radius.min((r.right-r.left) as f32 / (2.0*s))
         .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
     // Measure from the pixel center to the nearest straight-sided interior.
     let edge_x = (x-r.left).min(r.right-1-x) as f32 + 0.5;
-    let edge_y = (y-r.top).min(r.bottom-1-y) as f32 + 0.5;
+    let bottom = r.bottom-1-y;
+    let edge_y = if c.dock_mode == DockMode::IslandTop { bottom } else { (y-r.top).min(bottom) };
+    let edge_y = edge_y as f32 + 0.5;
     let dx = (rad-edge_x).max(0.0);
     let dy = (rad-edge_y).max(0.0);
     dx*dx + dy*dy <= rad*rad
 }
 unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
-    CONFIG.with(|s|contains(&s.borrow(),GetDpiForWindow(hwnd),l.0 as i16 as i32,(l.0>>16) as i16 as i32))
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        contains(&c, render::effective_scale(&c, dpi), l.0 as i16 as i32, (l.0 >> 16) as i16 as i32)
+    })
 }
 unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
     let c=CONFIG.with(|slot|slot.borrow().clone());
+    sync_fullscreen(hwnd)?;
     if !DRAGGING.get() {position(hwnd,&c,false)?;}
     redraw(hwnd)
 }
-unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
-    if !on_card(hwnd,lparam) || smtc::latest_snapshot().1.is_none() { return None; }
+unsafe fn control_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlHit> {
+    if !on_card(hwnd, lparam) { return None; }
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let dpi = GetDpiForWindow(hwnd);
     CONFIG.with(|slot| render::hit_test(&slot.borrow(), dpi,MORPH.get(), x, y))
+}
+
+unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
+    match control_at(hwnd, lparam) {
+        Some(ControlHit::Playback(button)) if smtc::latest_snapshot().1.is_some() => Some(button),
+        _ => None,
+    }
+}
+
+unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> bool {
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| render::in_resize_grip(&slot.borrow(), dpi, MORPH.get(), x, y))
+}
+
+unsafe fn resize_origin(hwnd: HWND) -> Option<ResizeDrag> {
+    let mut origin = POINT::default();
+    GetCursorPos(&mut origin).ok()?;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return None; }
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        let size = render::physical_size(&c, render::effective_scale(&c, dpi));
+        Some(ResizeDrag {
+            origin, start_scale: c.ui_scale,
+            base_w: size.cx as f32 / c.ui_scale,
+            base_h: size.cy as f32 / c.ui_scale,
+            last_frame: Instant::now(),
+        })
+    })
+}
+
+unsafe fn update_resize(drag: ResizeDrag) -> Result<()> {
+    let mut point = POINT::default();
+    GetCursorPos(&mut point)?;
+    let dx = point.x as f32 - drag.origin.x as f32;
+    let dy = point.y as f32 - drag.origin.y as f32;
+    let delta = (dx * drag.base_w + dy * drag.base_h)
+        / (drag.base_w * drag.base_w + drag.base_h * drag.base_h);
+    let scale = ((drag.start_scale + delta).clamp(0.75, 1.60) * 100.0).round() / 100.0;
+    CONFIG.with(|slot| slot.borrow_mut().ui_scale = scale);
+    Ok(())
+}
+
+unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
+    if let Some(mut drag) = RESIZING.get() {
+        let now = Instant::now();
+        if now.duration_since(drag.last_frame) < Duration::from_millis(16) { return Ok(()); }
+        drag.last_frame = now;
+        RESIZING.set(Some(drag));
+    }
+    redraw(hwnd)
+}
+
+unsafe fn finish_resize(hwnd: HWND) {
+    if RESIZING.take().is_none() { return; }
+    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    let scale = CONFIG.with(|slot| slot.borrow().ui_scale);
+    config::update_keys(&[("ui_scale", &format!("{:.2}", scale))]);
+    settings::sync_external();
+    warn("resize complete", redraw(hwnd));
 }
 
 unsafe fn drag_card(hwnd: HWND) {
@@ -856,10 +1073,26 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
     let reason = match message {
         WM_TIMER if wparam.0 == 1 => {
-            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw(hwnd)); }
+            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_frame(hwnd)); }
             return LRESULT(0);
         }
+        WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool()
+                && resize_grip(hwnd, point.x, point.y) {
+                if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
+                    SetCursor(cursor);
+                    return LRESULT(1);
+                }
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         WM_MOUSEMOVE => {
+            if let Some(drag) = RESIZING.get() {
+                warn("resize", update_resize(drag));
+                warn("resize frame", redraw_frame(hwnd));
+                return LRESULT(0);
+            }
             if let Some(origin) = MINI_PRESS.get() {
                 let mut point = POINT::default();
                 if GetCursorPos(&mut point).is_ok() &&
@@ -873,17 +1106,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 dwFlags: TME_LEAVE, hwndTrack: hwnd, ..Default::default() };
             let _ = TrackMouseEvent(&mut track);
             let button = button_at(hwnd, lparam);
-            if HOVER.replace(button) != button || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("hover", redraw(hwnd)); }
+            if HOVER.replace(button) != button || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("hover", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_MOUSELEAVE_MSG => {
-            if HOVER.take().is_some() || CONFIG.with(|c|c.borrow().dock_mode!=DockMode::Floating) { warn("mouse leave", redraw(hwnd)); }
+            if HOVER.take().is_some() || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("mouse leave", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_LBUTTONDOWN => {
             if !on_card(hwnd,lparam) {return LRESULT(0);}
             let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
-            if mode!=DockMode::Floating && MORPH.get()<0.90 {
+            if !mode.is_free() && MORPH.get()<0.90 {
                 DOCK.with(|slot|{let mut d=slot.borrow_mut();d.hover_expanded=true;d.transition=None;});
                 if matches!(mode, DockMode::MiniLeft | DockMode::MiniRight) {
                     let mut point = POINT::default();
@@ -894,17 +1127,34 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 warn("expand",redraw(hwnd));return LRESULT(0);
             }
-            if let Some(button) = button_at(hwnd, lparam) {
+            let hit = control_at(hwnd, lparam);
+            if matches!(hit, Some(ControlHit::Favorite)) {
+                return LRESULT(0);
+            }
+            if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::latest_snapshot().1) {
+                if button == ControlButton::Order && media.order.next().is_none() {
+                    return LRESULT(0);
+                }
                 SetCapture(hwnd);
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if mode!=DockMode::Island {
+            } else if resize_grip(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32) {
+                if let Some(drag) = resize_origin(hwnd) {
+                    SetCapture(hwnd);
+                    RESIZING.set(Some(drag));
+                }
+            } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
             return LRESULT(0);
         }
         WM_LBUTTONUP => {
+            if let Some(drag) = RESIZING.get() {
+                warn("final resize", update_resize(drag));
+                finish_resize(hwnd);
+                return LRESULT(0);
+            }
             if MINI_PRESS.take().is_some() {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
                 if PRESS.get().is_none() { warn("mini release", redraw(hwnd)); }
@@ -915,6 +1165,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(hit);
                 if hit == Some(pressed) {
                     let command = match pressed {
+                        ControlButton::Order => smtc::MediaCommand::CycleOrder,
                         ControlButton::Previous => smtc::MediaCommand::Previous,
                         ControlButton::PlayPause => smtc::MediaCommand::PlayPause,
                         ControlButton::Next => smtc::MediaCommand::Next,
@@ -928,9 +1179,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_CAPTURECHANGED => {
+            finish_resize(hwnd);
             MINI_PRESS.set(None);
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             return LRESULT(0);
+        }
+        WM_APP_SYNC_FOREGROUND => {
+            warn("fullscreen visibility", sync_fullscreen(hwnd));
+            raise_above_taskbar(hwnd);
+            return LRESULT(0);
+        }
+        WM_WINDOWPOSCHANGING if FULLSCREEN_HIDDEN.get() => {
+            if let Some(pos) = (lparam.0 as *mut WINDOWPOS).as_mut() {
+                pos.flags &= !SWP_SHOWWINDOW;
+            }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_APP_TRAY => {
             if wparam.0 == 1 && lparam.0 as u32 == WM_LBUTTONDBLCLK { warn("open settings", settings::open(hwnd)); }
@@ -946,6 +1209,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             REFRESH_HZ.set(refresh_hz(hwnd));
             // Defer painting until the DPI transition and any synchronous messages finish.
+            if RESIZING.get().is_some() {
+                if let Some(drag) = resize_origin(hwnd) { RESIZING.set(Some(drag)); }
+            }
             if let Err(err) = PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0)) {
                 log(format_args!("WARN DPI redraw notification: {err}"));
             }
@@ -976,6 +1242,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            finish_resize(hwnd);
             settings::shutdown();
             if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
             if let Some(tray) = TRAY.take() {

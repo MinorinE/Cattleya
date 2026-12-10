@@ -1,5 +1,6 @@
 # ── Rust build output ─────────────────────────────────────────────
 /target/
+*.exe
 *.pdb
 *.ilk
 *.exp
@@ -10,7 +11,14 @@
 /config.*.ini.bak
 /debug.log
 *.log
+
+# ── Local development files ──────────────────────────────────────
+/.alma-snapshots/
+/PROGRESS.md
 /release-test/
+/design/
+/floatune-lab.html
+/SPEC.md
 
 # ── Editor / OS noise ────────────────────────────────────────────
 .vscode/

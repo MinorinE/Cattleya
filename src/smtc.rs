@@ -11,6 +11,7 @@ use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSessionMediaProperties as Properties,
     GlobalSystemMediaTransportControlsSessionPlaybackStatus as Status,
 };
+use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Storage::Streams::DataReader;
 use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
@@ -56,8 +57,68 @@ fn timeline(session: &Session, playing: bool) -> Result<TimelineSnapshot> {
     Ok(TimelineSnapshot { start_ms, end_ms, position_ms, captured_at: Instant::now() })
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Order { Sequential, List, Track, Shuffle }
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct PlaybackOrder {
+    pub mode: Option<Order>,
+    repeat: Option<Repeat>,
+    shuffle: Option<bool>,
+    can_repeat: bool,
+    can_shuffle: bool,
+}
+
+impl PlaybackOrder {
+    fn read(session: &Session) -> Result<Self> {
+        let info = session.GetPlaybackInfo()?;
+        let controls = info.Controls()?;
+        let repeat = info.AutoRepeatMode().and_then(|v| v.Value()).ok();
+        let shuffle = info.IsShuffleActive().and_then(|v| v.Value()).ok();
+        let can_repeat = controls.IsRepeatEnabled().unwrap_or(false);
+        let can_shuffle = controls.IsShuffleEnabled().unwrap_or(false);
+        let mode = match (repeat, shuffle) {
+            (_, Some(true)) => Some(Order::Shuffle),
+            (_, None) if can_shuffle => None,
+            (Some(Repeat::Track), _) => Some(Order::Track),
+            (Some(Repeat::List), _) => Some(Order::List),
+            (Some(Repeat::None), _) => Some(Order::Sequential),
+            (None, Some(false)) if !can_repeat => Some(Order::Sequential),
+            _ => None,
+        };
+        Ok(Self { mode, repeat, shuffle, can_repeat, can_shuffle })
+    }
+
+    pub fn next(self) -> Option<Order> {
+        let modes = [Order::Sequential, Order::List, Order::Track, Order::Shuffle];
+        let start = modes.iter().position(|mode| Some(*mode) == self.mode)?;
+        (1..4).map(|step| modes[(start + step) % 4]).find(|target| {
+            if *target == Order::Shuffle { return self.can_shuffle && self.shuffle.is_some(); }
+            let repeat = match target { Order::List => Repeat::List, Order::Track => Repeat::Track, _ => Repeat::None };
+            (self.shuffle != Some(true) || self.can_shuffle)
+                && (self.repeat == Some(repeat) || (self.can_repeat && self.repeat.is_some())
+                    || (self.repeat.is_none() && !self.can_repeat && repeat == Repeat::None))
+        })
+    }
+
+    fn advance(session: &Session) -> Result<bool> {
+        let current = Self::read(session)?;
+        let Some(target) = current.next() else { return Ok(false) };
+        if target == Order::Shuffle { return session.TryChangeShuffleActiveAsync(true)?.get(); }
+        let repeat = match target { Order::Track => Repeat::Track, Order::List => Repeat::List, _ => Repeat::None };
+        if current.shuffle == Some(true) && !session.TryChangeShuffleActiveAsync(false)?.get()? {
+            return Ok(false);
+        }
+        if current.repeat.is_some() && current.repeat != Some(repeat) {
+            return session.TryChangeAutoRepeatModeAsync(repeat)?.get();
+        }
+        Ok(true)
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MediaSnapshot {
+    pub(crate) order: PlaybackOrder,
     pub(crate) timeline: Option<TimelineSnapshot>,
     pub(crate) app: String,
     pub(crate) status: &'static str,
@@ -87,15 +148,15 @@ pub(crate) fn log_update(generation: u64) {
     }
     match slot.as_ref() {
         Some(s) => log(format_args!(
-            "generation={generation} app={:?} status={} title={:?} artist={:?} album={:?} cover bytes={} format={}",
-            s.app, s.status, s.title, s.artist, s.album, s.cover_bytes.len(), format_of(&s.cover_bytes)
+            "generation={generation} app={:?} status={} title={:?} artist={:?} album={:?} cover bytes={} format={} order={:?} order_next={:?}",
+            s.app, s.status, s.title, s.artist, s.album, s.cover_bytes.len(), format_of(&s.cover_bytes), s.order.mode, s.order.next()
         )),
         None => log(format_args!("generation={generation} no active session")),
     }
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum MediaCommand { Previous, PlayPause, Next }
+pub(crate) enum MediaCommand { CycleOrder, Previous, PlayPause, Next }
 
 enum Signal {
     Select, Refresh, Playback, Timeline, Shutdown,
@@ -105,6 +166,7 @@ enum Signal {
 
 fn execute(session: &Session, cmd: MediaCommand) -> Result<bool> {
     match cmd {
+        MediaCommand::CycleOrder => PlaybackOrder::advance(session),
         MediaCommand::Previous => session.TrySkipPreviousAsync()?.get(),
         MediaCommand::Next => session.TrySkipNextAsync()?.get(),
         MediaCommand::PlayPause => {
@@ -247,7 +309,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 }
                 Signal::Command(cmd) => {
                     let result = binding.as_ref().map(|b| execute(&b.session, cmd));
-                    refresh = !matches!(cmd, MediaCommand::PlayPause);
+                    refresh = matches!(cmd, MediaCommand::Next | MediaCommand::Previous);
                     playback = !refresh;
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
@@ -293,6 +355,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                     if let Some(cached) = b.cached.as_mut() {
                         let old_status = cached.status;
                         if !timeline_only {
+                            cached.order = PlaybackOrder::read(&b.session).unwrap_or_default();
                             cached.status = status_name(match state {
                                 Some(value) => value,
                                 None => status(&b.session)?,
@@ -308,7 +371,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 } else { None };
                 let fingerprint = snapshot.as_ref().map(|s| (
                     s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
-                    s.cover_bytes.len(), s.cover_hash, s.timeline,
+                    s.cover_bytes.len(), s.cover_hash, s.timeline, s.order,
                 ));
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
                 let generation = {
@@ -394,6 +457,7 @@ fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
     });
     let state = status(session)?;
     Ok(MediaSnapshot {
+        order: PlaybackOrder::read(session).unwrap_or_default(),
         timeline: timeline(session, state == Status::Playing).ok(),
         app: session.SourceAppUserModelId()?.to_string_lossy(),
         status: status_name(state),
