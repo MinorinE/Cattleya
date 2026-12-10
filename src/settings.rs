@@ -1033,6 +1033,7 @@ impl Graphics {
             cy: (560. * s).round() as i32,
         })?;
         let sample = MediaSnapshot {
+            order: Default::default(),
             timeline: None,
             app: String::new(),
             status: "Playing",

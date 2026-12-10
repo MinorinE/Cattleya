@@ -1,5 +1,5 @@
 use crate::config::{Config, DockMode};
-use crate::smtc::MediaSnapshot;
+use crate::smtc::{MediaSnapshot, Order};
 use std::ffi::c_void;
 use std::time::Instant;
 use windows::core::{w, Error, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
@@ -1162,6 +1162,7 @@ pub(crate) unsafe fn rasterize_text(
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum ControlButton {
+    Order,
     Previous,
     PlayPause,
     Next,
@@ -1235,7 +1236,7 @@ pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
     }
 }
 
-fn buttons(size: SIZE, s: f32) -> [(ControlButton, RectF); 3] {
+fn buttons(size: SIZE, s: f32) -> [(ControlButton, RectF); 4] {
     let (w, h) = (size.cx as f32, size.cy as f32);
     let right = w - 12.0 * s;
     let area = |i: f32| {
@@ -1243,6 +1244,7 @@ fn buttons(size: SIZE, s: f32) -> [(ControlButton, RectF); 3] {
         rect(x, h - 44.0 * s, x + 32.0 * s, h - 12.0 * s)
     };
     [
+        (ControlButton::Order, area(-1.0)),
         (ControlButton::Previous, area(0.0)),
         (ControlButton::PlayPause, area(1.0)),
         (ControlButton::Next, area(2.0)),
@@ -1319,8 +1321,11 @@ struct Animation {
     glyph: Spring,
     bar: Spring,
     progress: f32,
-    hover: [Spring; 3],
-    press: [Spring; 3],
+    order: Option<Order>,
+    previous_order: Option<Order>,
+    order_mix: Spring,
+    hover: [Spring; 4],
+    press: [Spring; 4],
     bands: [Spring; 12],
 }
 
@@ -1338,8 +1343,11 @@ impl Animation {
             glyph: fixed(1.0),
             bar: fixed(0.0),
             progress: 0.0,
-            hover: [fixed(0.0); 3],
-            press: [fixed(0.0); 3],
+            order: None,
+            previous_order: None,
+            order_mix: fixed(1.0),
+            hover: [fixed(0.0); 4],
+            press: [fixed(0.0); 4],
             bands: [fixed(2.0); 12],
         }
     }
@@ -1393,7 +1401,16 @@ impl Animation {
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
         tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
+        let order = media.and_then(|m| m.order.mode);
+        if order != self.order {
+            self.previous_order = self.order;
+            self.order = order;
+            let animate = self.previous_order.is_some() && order.is_some();
+            self.order_mix = Spring::fixed(if animate { 0.0 } else { 1.0 }, now);
+        }
+        tween |= self.order_mix.update(1.0, 36.0, now);
         for (i, button) in [
+            ControlButton::Order,
             ControlButton::Previous,
             ControlButton::PlayPause,
             ControlButton::Next,
@@ -1401,7 +1418,8 @@ impl Animation {
         .into_iter()
         .enumerate()
         {
-            let hot = media.is_some() && hover == Some(button);
+            let enabled = media.is_some_and(|m| button != ControlButton::Order || m.order.next().is_some());
+            let hot = enabled && hover == Some(button);
             let down = hot && press == Some(button);
             tween |= self.hover[i].update(flag(hot), if hot { 50.0 } else { 40.0 }, now);
             tween |= self.press[i].update(flag(down), if down { 70.0 } else { 40.0 }, now);
@@ -1817,6 +1835,26 @@ impl Cache {
                 surf.fill_rounded_rect(area, 8.0 * s, 0xffffff, 0.06 * hv + 0.04 * down);
             }
             let (mask, alpha) = match button {
+                ControlButton::Order => {
+                    let mix = a.order_mix.value.clamp(0.0, 1.0);
+                    let enabled = media.is_some_and(|m| m.order.next().is_some());
+                    for (mode, weight) in [(a.previous_order, 1.0 - mix), (a.order, mix)] {
+                        if weight <= 0.0 { continue; }
+                        let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
+                        let (color, alpha) = if !enabled {
+                            (c.accent_color, 0.22)
+                        } else if mode == Some(Order::Sequential) {
+                            (lerp_rgb(c.artist_color, c.accent_color, hv), 0.45 + 0.55 * hv)
+                        } else {
+                            (c.accent_color, 0.62 + 0.38 * hv)
+                        };
+                        let z = scale * (0.92 + 0.08 * weight);
+                        surf.set_transform(g.k * z, ox + g.ox * s + g.k * cx * (1.0 - z),
+                            oy + g.oy * s + g.k * cy * (1.0 - z));
+                        surf.draw_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight);
+                    }
+                    continue;
+                }
                 ControlButton::Previous => (&fonts.prev_mask, 0.62 * (1.0 + 0.6 * hv)),
                 ControlButton::Next => (&fonts.next_mask, 0.62 * (1.0 + 0.6 * hv)),
                 ControlButton::PlayPause => (
@@ -1858,6 +1896,7 @@ struct Fonts {
     sizes: (u32, u32),
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
+    order_masks: [GlyphMask; 3],
     prev_mask: GlyphMask,
     next_mask: GlyphMask,
     play_mask: GlyphMask,
@@ -2012,6 +2051,8 @@ impl Renderer {
                 true,
             )?;
             let btn = 32.0 * scale;
+            let icon = |symbol: &str| rasterize_text(&self.write, symbol, &icon_fmt, btn, btn);
+            let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
             let prev_mask = rasterize_text(&self.write, "\u{E892}", &icon_fmt, btn, btn)?;
             let next_mask = rasterize_text(&self.write, "\u{E893}", &icon_fmt, btn, btn)?;
             let play_mask = rasterize_text(&self.write, "\u{E768}", &main_fmt, btn, btn)?;
@@ -2023,6 +2064,7 @@ impl Renderer {
                 sizes,
                 title,
                 artist,
+                order_masks,
                 prev_mask,
                 next_mask,
                 play_mask,

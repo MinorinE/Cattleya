@@ -895,6 +895,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 warn("expand",redraw(hwnd));return LRESULT(0);
             }
             if let Some(button) = button_at(hwnd, lparam) {
+                if button == ControlButton::Order && smtc::latest_snapshot().1.and_then(|s| s.order.next()).is_none() {
+                    return LRESULT(0);
+                }
                 SetCapture(hwnd);
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
@@ -915,6 +918,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(hit);
                 if hit == Some(pressed) {
                     let command = match pressed {
+                        ControlButton::Order => smtc::MediaCommand::CycleOrder,
                         ControlButton::Previous => smtc::MediaCommand::Previous,
                         ControlButton::PlayPause => smtc::MediaCommand::PlayPause,
                         ControlButton::Next => smtc::MediaCommand::Next,
