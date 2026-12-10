@@ -1254,19 +1254,39 @@ fn buttons(size: SIZE, s: f32) -> impl Iterator<Item = (usize, (ControlButton, R
     })
 }
 
-pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlButton> {
+fn favorite_rect(size: SIZE, s: f32) -> Option<RectF> {
+    // Keep at least 52 logical pixels for the title and its existing status-dot allowance.
+    if size.cx as f32 + 0.5 < 210.0 * s {
+        return None;
+    }
+    let right = size.cx as f32 - 12.0 * s;
+    Some(rect(right - 32.0 * s, 4.0 * s, right, 36.0 * s))
+}
+
+pub(crate) enum ControlHit {
+    Playback(ControlButton),
+    Favorite,
+}
+
+pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlHit> {
     let scale = dpi as f32 / 96.0;
     if m < 0.90 {
         return None;
     }
     let g = geometry(c, m);
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
-    buttons(physical_size(c, scale), scale).find_map(|(_, (button, r))| {
-        (x >= r.left - 2.0 * scale
+    let contains = |r: RectF| {
+        x >= r.left - 2.0 * scale
             && x < r.right + 2.0 * scale
             && y >= r.top - 2.0 * scale
-            && y < r.bottom + 2.0 * scale)
-            .then_some(button)
+            && y < r.bottom + 2.0 * scale
+    };
+    let size = physical_size(c, scale);
+    if favorite_rect(size, scale).is_some_and(contains) {
+        return Some(ControlHit::Favorite);
+    }
+    buttons(size, scale).find_map(|(_, (button, r))| {
+        contains(r).then_some(ControlHit::Playback(button))
     })
 }
 
@@ -1594,7 +1614,9 @@ impl Cache {
         let artist_top = artist_bottom - artist_h;
         let title_h = (c.title_size * 1.4).ceil() * s;
         let title_top = artist_top - s - title_h;
-        let room = right - left - if media.is_some() { 14.0 * s } else { 0.0 };
+        let favorite = favorite_rect(size, s);
+        let title_right = favorite.map_or(right, |area| area.left - 2.0 * s);
+        let room = title_right - left - if media.is_some() { 14.0 * s } else { 0.0 };
         let title = media.map_or("Floatune", |m| m.title.as_str());
 
         if room <= 0.0 {
@@ -1795,6 +1817,17 @@ impl Cache {
                 surf.fill_circle(px, py, 2.0 * s, rgb, lerp(0.45, 0.95, k));
             }
         }
+        // SMTC exposes neither the favorite state nor a command to change it.
+        if let Some(area) = favorite {
+            surf.draw_mask(
+                &fonts.favorite_mask,
+                area.left,
+                area.top,
+                area,
+                c.accent_color,
+                if media.is_some() { 0.62 } else { 0.22 },
+            );
+        }
         if c.spectrum_enabled {
             for (i, band) in a.bands.iter().enumerate() {
                 let x = left + i as f32 * 6.0 * s;
@@ -1899,6 +1932,7 @@ struct Fonts {
     sizes: (u32, u32),
     title: IDWriteTextFormat,
     artist: IDWriteTextFormat,
+    favorite_mask: GlyphMask,
     order_masks: [GlyphMask; 3],
     prev_mask: GlyphMask,
     next_mask: GlyphMask,
@@ -2055,6 +2089,7 @@ impl Renderer {
             )?;
             let btn = 32.0 * scale;
             let icon = |symbol: &str| rasterize_text(&self.write, symbol, &icon_fmt, btn, btn);
+            let favorite_mask = icon("\u{EB51}")?;
             let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
             let prev_mask = rasterize_text(&self.write, "\u{E892}", &icon_fmt, btn, btn)?;
             let next_mask = rasterize_text(&self.write, "\u{E893}", &icon_fmt, btn, btn)?;
@@ -2067,6 +2102,7 @@ impl Renderer {
                 sizes,
                 title,
                 artist,
+                favorite_mask,
                 order_masks,
                 prev_mask,
                 next_mask,

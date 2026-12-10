@@ -10,7 +10,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
-use render::{ControlButton, Pace};
+use render::{ControlButton, ControlHit, Pace};
 use config::DockMode;
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
@@ -285,7 +285,10 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     }
     if config.dock_mode != DockMode::Floating {
         HOVER.set(if inside && media.is_some() {
-            render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y)
+            match render::hit_test(&config, dpi, MORPH.get(), cursor.x, cursor.y) {
+                Some(ControlHit::Playback(button)) => Some(button),
+                _ => None,
+            }
         } else { None });
     }
     let (expanded,pending)=DOCK.with(|slot|{
@@ -825,12 +828,19 @@ unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
     if !DRAGGING.get() {position(hwnd,&c,false)?;}
     redraw(hwnd)
 }
-unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
-    if !on_card(hwnd,lparam) || smtc::latest_snapshot().1.is_none() { return None; }
+unsafe fn control_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlHit> {
+    if !on_card(hwnd, lparam) { return None; }
     let x = (lparam.0 & 0xFFFF) as i16 as i32;
     let y = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
     let dpi = GetDpiForWindow(hwnd);
     CONFIG.with(|slot| render::hit_test(&slot.borrow(), dpi,MORPH.get(), x, y))
+}
+
+unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
+    match control_at(hwnd, lparam) {
+        Some(ControlHit::Playback(button)) if smtc::latest_snapshot().1.is_some() => Some(button),
+        _ => None,
+    }
 }
 
 unsafe fn drag_card(hwnd: HWND) {
@@ -894,15 +904,19 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 }
                 warn("expand",redraw(hwnd));return LRESULT(0);
             }
-            if let Some(button) = button_at(hwnd, lparam) {
-                if button == ControlButton::Order && smtc::latest_snapshot().1.and_then(|s| s.order.next()).is_none() {
+            let hit = control_at(hwnd, lparam);
+            if matches!(hit, Some(ControlHit::Favorite)) {
+                return LRESULT(0);
+            }
+            if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::latest_snapshot().1) {
+                if button == ControlButton::Order && media.order.next().is_none() {
                     return LRESULT(0);
                 }
                 SetCapture(hwnd);
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if mode!=DockMode::Island {
+            } else if mode != DockMode::Island {
                 drag_card(hwnd);
             }
             return LRESULT(0);
