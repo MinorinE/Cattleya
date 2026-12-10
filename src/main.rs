@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
 use render::{ControlButton, ControlHit, Pace};
-use config::DockMode;
+use config::{CardStyle, DockMode};
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
@@ -627,7 +627,7 @@ unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
             mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size.cx) / 2,
             mi.rcMonitor.top,
         ),
-        DockMode::Floating | DockMode::Portrait=>(px(c.x),px(c.y)),
+        DockMode::Floating=>(px(c.x),px(c.y)),
         mode @ (DockMode::MiniLeft | DockMode::MiniRight)=>(if mode==DockMode::MiniLeft {work.left} else {work.right.saturating_sub(size.cx)},
             px(c.y).clamp(work.top,work.bottom.saturating_sub(size.cy).max(work.top))),
     };
@@ -643,7 +643,7 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     if dpi == 0 { return Err(Error::from_win32()); }
     let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
     let mut c=CONFIG.with(|slot|slot.borrow().clone());
-    if snap && c.dock_mode != DockMode::Portrait {
+    if snap {
         let work=monitor_bounds(hwnd)?.rcWork;
         let threshold = (c.edge_snap_distance as f32 * dpi as f32 / 96.0).round() as i32;
         let near_left = bounds.left <= work.left.saturating_add(threshold);
@@ -675,7 +675,7 @@ unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
         DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
-        DockMode::Floating | DockMode::Portrait =>
+        DockMode::Floating =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
     }
     settings::sync_external();
@@ -702,6 +702,11 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
     let c = config::Config::load();
+    let keep_monitor = CONFIG.with(|slot| {
+        let old = slot.borrow();
+        c.card_style != old.card_style
+            && (c.dock_mode, c.x, c.y) == (old.dock_mode, old.x, old.y)
+    });
     clear_pointer(hwnd);
     set_click_through(hwnd, c.click_through)?;
     if CONFIG.with(|slot| slot.borrow().dock_mode != c.dock_mode) {
@@ -726,7 +731,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
         let dpi = GetDpiForWindow(hwnd);
         if dpi == 0 { return Err(Error::from_win32()); }
         let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
-        if !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
+        if !keep_monitor && !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
             SetWindowPos(hwnd,None,physical(c.x),physical(c.y),0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER)?;
         }
         position(hwnd,&c,true)?;
@@ -743,13 +748,24 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let locked = CONFIG.with(|slot| slot.borrow().click_through);
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
-        (DockMode::IslandTop,w!("顶部灵动岛")),(DockMode::Portrait,w!("大封面主卡"))];
+        (DockMode::IslandTop,w!("顶部灵动岛"))];
+    let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
-        let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
+        let (mode, style) = CONFIG.with(|slot| {
+            let c = slot.borrow();
+            (c.dock_mode, c.card_style)
+        });
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("停靠形态"))?;
         for (i,(item,label)) in modes.iter().enumerate() {
             AppendMenuW(popup,MF_STRING|if *item==mode {MF_CHECKED} else {MF_UNCHECKED},10+i,*label)?;
+        }
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("主卡样式"))?;
+        for (i, (item, label)) in styles.iter().enumerate() {
+            let check = if *item == style { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(popup, MF_STRING | check, 20 + i, *label)?;
         }
         AppendMenuW(popup,MF_SEPARATOR,0,None)?;
         AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
@@ -764,7 +780,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     DestroyMenu(popup)?;
     match choice? {
         4 => settings::open(hwnd)?,
-        id @ 10..=15=>{
+        id @ 10..=14=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
@@ -796,6 +812,17 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             save_position(hwnd, false)?;
             redraw(hwnd)?;
         }
+        id @ 20..=21 => {
+            let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            c.card_style = styles[(id - 20) as usize].0;
+            clear_pointer(hwnd);
+            position(hwnd, &c, true)?;
+            let style = c.card_style;
+            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            config::update_keys(&[("card_style", style.as_str())]);
+            settings::sync_external();
+            redraw(hwnd)?;
+        }
         1 => reload(hwnd)?,
         2 => {
             let locked = !locked;
@@ -816,7 +843,7 @@ fn contains(c:&config::Config,dpi:u32,x:i32,y:i32)->bool {
     let s = dpi as f32 / 96.0;
     let r = render::card_rect(c, MORPH.get(), s);
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
-    let radius = if c.dock_mode == DockMode::Portrait { render::PORTRAIT_RADIUS } else { c.corner_radius };
+    let radius = render::card_radius(c);
     let rad = radius.min((r.right-r.left) as f32 / (2.0*s))
         .min((r.bottom-r.top) as f32 / (2.0*s)) * s;
     // Measure from the pixel center to the nearest straight-sided interior.
@@ -924,7 +951,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if matches!(mode, DockMode::Floating | DockMode::Portrait | DockMode::MiniLeft | DockMode::MiniRight) {
+            } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
             return LRESULT(0);

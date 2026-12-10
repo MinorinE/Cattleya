@@ -4,7 +4,7 @@ mod portrait;
 mod surface;
 mod text;
 
-use crate::config::{Config, DockMode};
+use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
@@ -14,13 +14,12 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use self::animation::Animation;
-use self::layout::{buttons, favorite_rect, geometry, lerp, smooth};
+use self::layout::{buttons, favorite_rect, geometry, lerp, logical_size, smooth};
 use self::surface::lerp_rgb;
 use self::text::{font, Fonts};
 
 pub(crate) use self::animation::{Pace, Spring};
-pub(crate) use self::layout::{card_rect, hit_test, physical_size, ControlButton, ControlHit};
-pub(crate) use self::portrait::RADIUS as PORTRAIT_RADIUS;
+pub(crate) use self::layout::{card_radius, card_rect, hit_test, physical_size, ControlButton, ControlHit};
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
 
@@ -174,11 +173,6 @@ impl Cache {
         }
         surf.set_opacity(1.0);
         surf.set_transform(1.0, ox, oy);
-        if c.dock_mode == DockMode::Portrait {
-            return self.draw_portrait(surf, c, media, fonts, s, a, write, (ox, oy));
-        }
-
-        let (w, h) = (size.cx as f32, size.cy as f32);
         let g = geometry(c, m);
         let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
         let island_top = c.dock_mode == DockMode::IslandTop;
@@ -192,6 +186,175 @@ impl Cache {
         );
         let ac = 1.0 - smooth(m / 0.30);
         let ae = smooth((m - 0.60) / 0.40);
+        let portrait = c.card_style == CardStyle::Portrait;
+        let title_h = ((if portrait { portrait::TITLE_SIZE } else { c.title_size }) * 1.4).ceil() * s;
+        let title = media.map_or("Floatune", |m| m.title.as_str());
+        if island
+            && ac > 0.001
+            && !self
+                .island_title
+                .as_ref()
+                .is_some_and(|(old, old_h, _)| old == title && *old_h == title_h)
+        {
+            let mask = rasterize_text(write, title, &fonts.title, 96.0 * s, title_h)?;
+            self.island_title = Some((title.to_owned(), title_h, mask));
+        }
+
+        let bg_alpha = c.bg_alpha as f32 / 255.0;
+        if island_top {
+            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, c.bg_color, bg_alpha);
+            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, 0xffffff, 0.08);
+        } else {
+            surf.fill_rounded_rect(plate, radius, c.bg_color, bg_alpha);
+            let stroke_width = if portrait { s } else { 1.0 };
+            surf.stroke_rounded_rect_width(plate, radius, 0xffffff, 0.08, stroke_width);
+        }
+
+        let slot = geometry(c, m.max(0.60));
+        let (lw, lh) = logical_size(c);
+        let expanded_cover = match c.card_style {
+            CardStyle::Horizontal => 72.0,
+            CardStyle::Portrait => portrait::COVER_SIZE,
+        };
+        let expanded_radius = match c.card_style {
+            CardStyle::Horizontal => (slot.r_bottom - 12.0 * slot.k).min(12.0 * slot.k).max(2.0),
+            CardStyle::Portrait => portrait::COVER_RADIUS * slot.k,
+        };
+        let (x0, y0, d0, r0) = match c.dock_mode {
+            DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
+            DockMode::IslandTop => ((lw - 176.0) * 0.5 + 4.0, 4.0, 28.0, 14.0),
+            DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+            DockMode::Floating | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+        };
+        let q = (m / 0.60).clamp(0.0, 1.0);
+        let cover_px = |v: f32| {
+            let px = v * s;
+            if island_top || portrait { px } else { px.round() }
+        };
+        let pad = cover_px(lerp(x0, slot.ox + 12.0 * slot.k, q));
+        let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
+        let side = cover_px(lerp(d0, expanded_cover * slot.k, q));
+        let r = (lerp(r0, expanded_radius, q) * s).min(side * 0.5);
+        let tile = rect(pad, top, pad + side, top + side);
+        let stroke_width = if portrait { s * slot.k } else { 1.0 };
+        let cover = self.cover.as_ref().filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()));
+        let zoom = cover.map_or(1.0, |_| a.zoom.value);
+        if let Some(cover) = cover {
+            let inset = (side - side * zoom) * 0.5;
+            let inset = if portrait { inset } else { inset.round() };
+            let dst = rect(pad + inset, top + inset, pad + side - inset, top + side - inset);
+            let cr = r * zoom;
+            surf.blit_cover(cover, dst, cr, a.cover.value);
+            surf.stroke_rounded_rect_width(dst, cr, 0xffffff, 0.06, stroke_width);
+        } else {
+            surf.fill_rounded_rect(tile, r, 0xffffff, 0.05);
+            if portrait {
+                surf.stroke_rounded_rect_width(tile, r, 0xffffff, 0.06, stroke_width);
+            }
+            let z = (side / (72.0 * s)).clamp(0.5, 1.0);
+            let span = side / z;
+            let shift = (span - 72.0 * s) * 0.5;
+            surf.set_transform(z, ox + pad, oy + top);
+            surf.draw_mask(
+                &fonts.note_mask,
+                shift,
+                shift,
+                rect(0.0, 0.0, span, span),
+                c.artist_color,
+                0.55,
+            );
+        }
+
+        surf.set_transform(1.0, ox, oy);
+        if ac > 0.001 {
+            let dx = pad + side - (x0 + d0) * s;
+            let folded_left = x0 - 4.0;
+            let cy = if island {
+                top + side * 0.5
+            } else {
+                top + side - 8.0 * s
+            };
+            if island {
+                if let Some((_, _, mask)) = &self.island_title {
+                    let tx = (folded_left + 44.0) * s + dx;
+                    let ty = cy - title_h * 0.5;
+                    let right = tx + 96.0 * s;
+                    let right = if portrait { right.min(plate.right - 8.0 * s) } else { right };
+                    surf.draw_mask(
+                        mask,
+                        tx,
+                        ty,
+                        rect(tx, ty, right, ty + title_h),
+                        c.title_color,
+                        ac,
+                    );
+                }
+            }
+            if media.is_some() {
+                let cx = if island {
+                    (folded_left + 158.0) * s + dx
+                } else {
+                    pad + side - 8.0 * s
+                };
+                // The folded indicators can reach the plate edge as the portrait cover grows.
+                let ac = if island && portrait {
+                    ac * smooth((plate.right - cx - 8.0 * s) / (8.0 * s))
+                } else {
+                    ac
+                };
+                let dot = a.dot.value;
+                if island && c.spectrum_enabled {
+                    for (j, bands) in a.bands.chunks_exact(3).enumerate() {
+                        let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
+                        let x = ((folded_left + 151.0 + 4.0 * j as f32) * s + dx).round();
+                        surf.fill_rounded_rect(
+                            rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
+                            s,
+                            c.accent_color,
+                            0.62 * ac * dot,
+                        );
+                    }
+                    surf.fill_circle(cx, cy, 2.0 * s, c.artist_color, 0.45 * (1.0 - dot) * ac);
+                } else {
+                    if !island {
+                        surf.fill_circle(cx, cy, 5.0 * s, c.bg_color, (c.bg_alpha as f32 / 255.0) * ac);
+                    }
+                    surf.fill_circle(cx, cy, 4.0 * s, c.accent_color, 0.14 * dot * ac);
+                    let rgb = lerp_rgb(c.artist_color, c.accent_color, dot);
+                    surf.fill_circle(cx, cy, 2.0 * s, rgb, lerp(0.45, 0.95, dot) * ac);
+                }
+            }
+        }
+        let result = if ae > 0.001 {
+            let transform = (g.k, ox + g.ox * s, oy + g.oy * s);
+            surf.set_transform(transform.0, transform.1, transform.2);
+            surf.set_opacity(ae);
+            match c.card_style {
+                CardStyle::Horizontal => self.draw_horizontal(surf, c, media, fonts, size, s, a, write, transform),
+                CardStyle::Portrait => self.draw_portrait(surf, c, media, fonts, s, a, write, transform, zoom),
+            }
+        } else {
+            Ok(())
+        };
+        surf.reset_transform();
+        surf.set_opacity(1.0);
+        result
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw_horizontal(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        media: Option<&MediaSnapshot>,
+        fonts: &Fonts,
+        size: SIZE,
+        s: f32,
+        a: &Animation,
+        write: &IDWriteFactory2,
+        transform: (f32, f32, f32),
+    ) -> Result<()> {
+        let (w, h) = (size.cx as f32, size.cy as f32);
         let left = 98.0 * s;
         let right = w - 12.0 * s;
         let artist_bottom = h - 46.0 * s;
@@ -233,132 +396,6 @@ impl Cache {
                 dot_offset,
             });
         }
-        if island
-            && ac > 0.001
-            && !self
-                .island_title
-                .as_ref()
-                .is_some_and(|(old, old_h, _)| old == title && *old_h == title_h)
-        {
-            let mask = rasterize_text(write, title, &fonts.title, 96.0 * s, title_h)?;
-            self.island_title = Some((title.to_owned(), title_h, mask));
-        }
-
-        let bg_alpha = c.bg_alpha as f32 / 255.0;
-        if island_top {
-            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, c.bg_color, bg_alpha);
-            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, 0xffffff, 0.08);
-        } else {
-            surf.fill_rounded_rect(plate, radius, c.bg_color, bg_alpha);
-            surf.stroke_rounded_rect(plate, radius, 0xffffff, 0.08);
-        }
-
-        let slot = geometry(c, m.max(0.60));
-        let lh = c.height.max(96) as f32;
-        let lw = c.width.max(176) as f32;
-        let (x0, y0, d0, r0) = match c.dock_mode {
-            DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
-            DockMode::IslandTop => ((lw - 176.0) * 0.5 + 4.0, 4.0, 28.0, 14.0),
-            DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
-            DockMode::Floating | DockMode::Portrait | DockMode::MiniLeft => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
-        };
-        let q = (m / 0.60).clamp(0.0, 1.0);
-        let cover_px = |v: f32| {
-            let px = v * s;
-            if island_top { px } else { px.round() }
-        };
-        let pad = cover_px(lerp(x0, slot.ox + 12.0 * slot.k, q));
-        let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
-        let side = cover_px(lerp(d0, 72.0 * slot.k, q));
-        let r = (lerp(r0, (slot.r_bottom - 12.0 * slot.k).min(12.0 * slot.k).max(2.0), q) * s)
-            .min(side * 0.5);
-        let tile = rect(pad, top, pad + side, top + side);
-        if let Some(cover) = self
-            .cover
-            .as_ref()
-            .filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()))
-        {
-            let inset = ((side - side * a.zoom.value) * 0.5).round();
-            let dst = rect(pad + inset, top + inset, pad + side - inset, top + side - inset);
-            let cr = r * a.zoom.value;
-            surf.blit_cover(cover, dst, cr, a.cover.value);
-            surf.stroke_rounded_rect(dst, cr, 0xffffff, 0.06);
-        } else {
-            surf.fill_rounded_rect(tile, r, 0xffffff, 0.05);
-            let z = (side / (72.0 * s)).clamp(0.5, 1.0);
-            let span = side / z;
-            let shift = (span - 72.0 * s) * 0.5;
-            surf.set_transform(z, ox + pad, oy + top);
-            surf.draw_mask(
-                &fonts.note_mask,
-                shift,
-                shift,
-                rect(0.0, 0.0, span, span),
-                c.artist_color,
-                0.55,
-            );
-        }
-
-        surf.set_transform(1.0, ox, oy);
-        if ac > 0.001 {
-            let dx = pad + side - (x0 + d0) * s;
-            let folded_left = x0 - 4.0;
-            let cy = if island {
-                top + side * 0.5
-            } else {
-                top + side - 8.0 * s
-            };
-            if island {
-                if let Some((_, _, mask)) = &self.island_title {
-                    let tx = (folded_left + 44.0) * s + dx;
-                    let ty = cy - title_h * 0.5;
-                    surf.draw_mask(
-                        mask,
-                        tx,
-                        ty,
-                        rect(tx, ty, tx + 96.0 * s, ty + title_h),
-                        c.title_color,
-                        ac,
-                    );
-                }
-            }
-            if media.is_some() {
-                let cx = if island {
-                    (folded_left + 158.0) * s + dx
-                } else {
-                    pad + side - 8.0 * s
-                };
-                let dot = a.dot.value;
-                if island && c.spectrum_enabled {
-                    for (j, bands) in a.bands.chunks_exact(3).enumerate() {
-                        let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
-                        let x = ((folded_left + 151.0 + 4.0 * j as f32) * s + dx).round();
-                        surf.fill_rounded_rect(
-                            rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
-                            s,
-                            c.accent_color,
-                            0.62 * ac * dot,
-                        );
-                    }
-                    surf.fill_circle(cx, cy, 2.0 * s, c.artist_color, 0.45 * (1.0 - dot) * ac);
-                } else {
-                    if !island {
-                        surf.fill_circle(cx, cy, 5.0 * s, c.bg_color, (c.bg_alpha as f32 / 255.0) * ac);
-                    }
-                    surf.fill_circle(cx, cy, 4.0 * s, c.accent_color, 0.14 * dot * ac);
-                    let rgb = lerp_rgb(c.artist_color, c.accent_color, dot);
-                    surf.fill_circle(cx, cy, 2.0 * s, rgb, lerp(0.45, 0.95, dot) * ac);
-                }
-            }
-        }
-        if ae <= 0.001 {
-            surf.reset_transform();
-            surf.set_opacity(1.0);
-            return Ok(());
-        }
-
-        surf.set_transform(g.k, ox + g.ox * s, oy + g.oy * s);
-        surf.set_opacity(ae);
         let artist = media.map_or("等待媒体播放", |m| {
             if m.artist.is_empty() {
                 &m.app
@@ -447,9 +484,7 @@ impl Cache {
                 );
             }
         }
-        draw_controls(surf, c, media, fonts, s, a, (g.k, ox + g.ox * s, oy + g.oy * s), buttons(size, s));
-        surf.reset_transform();
-        surf.set_opacity(1.0);
+        draw_controls(surf, c, media, fonts, s, a, transform, buttons(size, s));
         Ok(())
     }
 }
@@ -590,10 +625,9 @@ impl Renderer {
 
     unsafe fn ensure_fonts(&mut self, c: &Config, scale: f32) -> Result<()> {
         let scale_bits = scale.to_bits();
-        let (title_size, artist_size) = if c.dock_mode == DockMode::Portrait {
-            (portrait::TITLE_SIZE, portrait::ARTIST_SIZE)
-        } else {
-            (c.title_size, c.artist_size)
+        let (title_size, artist_size) = match c.card_style {
+            CardStyle::Horizontal => (c.title_size, c.artist_size),
+            CardStyle::Portrait => (portrait::TITLE_SIZE, portrait::ARTIST_SIZE),
         };
         let sizes = (title_size.to_bits(), artist_size.to_bits());
         if self

@@ -25,7 +25,10 @@ spectrum_enabled=true
 progress_enabled=true
 fps_mode=adaptive
 
-# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top | portrait）
+# 展开后的主卡样式（card_style: horizontal | portrait）
+card_style=horizontal
+
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
 dock_mode=floating
 edge_snap_enabled=true
 edge_snap_distance=24
@@ -41,15 +44,29 @@ click_through=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop, Portrait }
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
 
 impl DockMode {
     pub(crate) fn is_free(self) -> bool {
-        matches!(self, Self::Floating | Self::Portrait)
+        self == Self::Floating
     }
 
     pub(crate) fn as_str(self)->&'static str {
-        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top",Self::Portrait=>"portrait"}
+        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CardStyle { Horizontal, Portrait }
+
+impl CardStyle {
+    pub(crate) const ALL: [Self; 2] = [Self::Horizontal, Self::Portrait];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Horizontal => "horizontal",
+            Self::Portrait => "portrait",
+        }
     }
 }
 
@@ -72,6 +89,7 @@ pub(crate) struct Config {
     pub spectrum_enabled: bool,
     pub progress_enabled: bool,
     pub dock_mode: DockMode,
+    pub card_style: CardStyle,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: i32,
     pub island_offset_x: i32,
@@ -103,6 +121,7 @@ impl Default for Config {
             spectrum_enabled: true,
             progress_enabled: true,
             dock_mode: DockMode::Floating,
+            card_style: CardStyle::Horizontal,
             edge_snap_enabled: true,
             edge_snap_distance: 24,
             island_offset_x: 12,
@@ -153,6 +172,7 @@ impl Config {
             ("spectrum_enabled", self.spectrum_enabled.to_string()),
             ("progress_enabled", self.progress_enabled.to_string()),
             ("dock_mode", self.dock_mode.as_str().to_owned()),
+            ("card_style", self.card_style.as_str().to_owned()),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -177,6 +197,8 @@ impl Config {
                 return config;
             }
         };
+        let mut legacy_portrait = false;
+        let mut has_card_style = false;
         for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
@@ -210,7 +232,14 @@ impl Config {
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
-                "dock_mode" => field!(dock_mode, match value { "floating" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), "portrait" => Some(DockMode::Portrait), _ => None }),
+                "dock_mode" => {
+                    legacy_portrait = value == "portrait";
+                    field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
+                }
+                "card_style" => {
+                    has_card_style = true;
+                    field!(card_style, CardStyle::ALL.into_iter().find(|style| style.as_str() == value));
+                }
                 "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
                 "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
                 "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),
@@ -222,6 +251,12 @@ impl Config {
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
+        }
+        if legacy_portrait {
+            if !has_card_style {
+                config.card_style = CardStyle::Portrait;
+            }
+            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
         }
         config
     }

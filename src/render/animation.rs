@@ -1,5 +1,5 @@
 use super::layout::ControlButton;
-use crate::config::{Config, DockMode};
+use crate::config::{CardStyle, Config};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 
@@ -139,7 +139,7 @@ impl Animation {
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
         tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
-        if c.dock_mode == DockMode::Portrait {
+        if c.card_style == CardStyle::Portrait {
             tween |= self.cover_shade.update(flag(c.spectrum_enabled), 30.0, now);
         }
         let order = media.and_then(|m| m.order.mode);

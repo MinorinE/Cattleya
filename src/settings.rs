@@ -1,5 +1,5 @@
 use crate::{
-    config::{color, Config, DockMode, FpsMode},
+    config::{color, CardStyle, Config, DockMode, FpsMode},
     render::{card_rect, rasterize_text, Dib, GlyphMask, Image, RectF, Renderer, Spring, Surface},
     smtc::MediaSnapshot,
 };
@@ -30,15 +30,15 @@ const RAIL: u32 = 0x0a0a0c;
 const WHITE: u32 = 0xffffff;
 const PAGES: [&str; 4] = ["外观", "字体", "位置与停靠", "播放与交互"];
 const PRESETS: [u32; 6] = [0x141416, 0x0b0b0c, 0x3a3a40, 0x8a8a93, 0xf2f2f4, WHITE];
-const MODES: [DockMode; 6] = [
+const MODES: [DockMode; 5] = [
     DockMode::Floating,
     DockMode::Island,
     DockMode::MiniLeft,
     DockMode::MiniRight,
     DockMode::IslandTop,
-    DockMode::Portrait,
 ];
-const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini", "顶部灵动岛", "大封面主卡"];
+const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 Mini", "右吸边 Mini", "顶部灵动岛"];
+const STYLE_NAMES: &[&str] = &["横向卡片", "大封面主卡"];
 const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
 fn mix(a: f32, b: f32, t: f32) -> f32 {
     a + (b - a) * t
@@ -107,6 +107,7 @@ enum Key {
     TitleColor,
     ArtistColor,
     Accent,
+    Style,
     Family,
     TitleSize,
     ArtistSize,
@@ -158,7 +159,7 @@ macro_rules! row {
         }
     };
 }
-const ROWS: [Row; 26] = [
+const ROWS: [Row; 27] = [
     row!(Width, "画布宽度", 0, 0, 1, Number),
     row!(Height, "画布高度", 0, 0, 2, Number),
     row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),
@@ -167,6 +168,7 @@ const ROWS: [Row; 26] = [
     row!(TitleColor, "歌名色", 0, 3, 2, Color),
     row!(ArtistColor, "歌手色", 0, 4, 1, Color),
     row!(Accent, "强调色", 0, 4, 2, Color),
+    row!(Style, "主卡样式", 0, 5, 0, Segments),
     row!(Family, "字体名称", 1, 0, 0, Text),
     row!(TitleSize, "歌名字号", 1, 1, 0, Slider(10., 32., 0.5)),
     row!(ArtistSize, "歌手字号", 1, 2, 0, Slider(8., 24., 0.5)),
@@ -207,7 +209,11 @@ impl Row {
 }
 impl Key {
     fn segment_names(self) -> &'static [&'static str] {
-        if self == Dock { DOCK_NAMES } else { FPS_NAMES }
+        match self {
+            Dock => DOCK_NAMES,
+            Style => STYLE_NAMES,
+            _ => FPS_NAMES,
+        }
     }
 
     fn row(self) -> Row {
@@ -223,6 +229,7 @@ impl Key {
             TitleColor => format!("#{:06X}", c.title_color),
             ArtistColor => format!("#{:06X}", c.artist_color),
             Accent => format!("#{:06X}", c.accent_color),
+            Style => (c.card_style as usize).to_string(),
             Family => c.font_family.to_string(),
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
@@ -271,6 +278,11 @@ impl Key {
             TitleColor => c.title_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
             ArtistColor => c.artist_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
             Accent => c.accent_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            Style => {
+                c.card_style = *CardStyle::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
             Family => {
                 c.font_family = if v.is_empty() || v.contains('\0') {
                     return Err("请输入字体名称。".into());
@@ -1242,7 +1254,7 @@ impl Graphics {
         let fit = 1f32.min(512. / width).min(96. / height);
         let scale = u.anim(Motion::Scale, fit, 30., fit);
         // While zoom catches up to a growing draft, keep the interpolated canvas in the well.
-        let scale = if c.dock_mode == DockMode::Portrait {
+        let scale = if c.card_style == CardStyle::Portrait {
             scale.min(fit)
         } else {
             c.width = c.width.min((512. / scale).round() as i32);
@@ -1962,7 +1974,7 @@ pub(super) unsafe fn sync_external() {
     let mut replace_edit = None;
     {
         let mut u = p.ui.borrow_mut();
-        for k in [Dock, X, Y, Through] {
+        for k in [Dock, Style, X, Y, Through] {
             let value = k.value(&c);
             if u.value(k) == value && k.value(&u.base) == value {
                 continue;
@@ -1972,7 +1984,7 @@ pub(super) unsafe fn sync_external() {
             let _ = k.assign(&mut u.draft, &value);
             let now = Instant::now();
             u.pulses.insert(k, now + Duration::from_millis(200));
-            if k != Through && u.page != 2 {
+            if !matches!(k, Style | Through) && u.page != 2 {
                 u.hint = Some(now + Duration::from_millis(1200));
             }
             if u.editing == Some((k, false)) {

@@ -1,6 +1,6 @@
 use super::portrait;
 use super::surface::{rect, RectF};
-use crate::config::{Config, DockMode};
+use crate::config::{CardStyle, Config, DockMode};
 use windows::Win32::Foundation::{RECT, SIZE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -11,12 +11,15 @@ pub(crate) enum ControlButton {
     Next,
 }
 
+pub(super) fn logical_size(c: &Config) -> (f32, f32) {
+    match c.card_style {
+        CardStyle::Horizontal => (c.width.max(176) as f32, c.height.max(96) as f32),
+        CardStyle::Portrait => (portrait::WIDTH, portrait::HEIGHT),
+    }
+}
+
 pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
-    let (w, h) = if c.dock_mode == DockMode::Portrait {
-        (portrait::WIDTH, portrait::HEIGHT)
-    } else {
-        (c.width.max(176) as f32, c.height.max(96) as f32)
-    };
+    let (w, h) = logical_size(c);
     SIZE {
         cx: (w * scale).round() as i32,
         cy: (h * scale).round() as i32,
@@ -39,23 +42,22 @@ pub(super) struct Geometry {
     pub(super) ox: f32,
     pub(super) oy: f32,
 }
+pub(crate) fn card_radius(c: &Config) -> f32 {
+    match c.card_style {
+        CardStyle::Horizontal => c.corner_radius,
+        CardStyle::Portrait => portrait::RADIUS,
+    }
+}
+
 pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     use DockMode::*;
-    let (w, h) = (c.width.max(176) as f32, c.height.max(96) as f32);
+    let (w, h) = logical_size(c);
     let folded = match c.dock_mode {
         Island => rect(0.0, h - 36.0, 176.0, h),
         IslandTop => rect((w - 176.0) * 0.5, 0.0, (w + 176.0) * 0.5, 36.0),
         MiniLeft => rect(0.0, (h - 56.0) * 0.5, 56.0, (h + 56.0) * 0.5),
         MiniRight => rect(w - 56.0, (h - 56.0) * 0.5, w, (h + 56.0) * 0.5),
         Floating => rect(0.0, 0.0, w, h),
-        Portrait => return Geometry {
-            card: rect(0.0, 0.0, portrait::WIDTH, portrait::HEIGHT),
-            r_top: portrait::RADIUS,
-            r_bottom: portrait::RADIUS,
-            k: 1.0,
-            ox: 0.0,
-            oy: 0.0,
-        },
     };
     let card = rect(
         lerp(folded.left, 0.0, m),
@@ -68,14 +70,14 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     let ox = match c.dock_mode {
         IslandTop => card.left + (cw - w * k) * 0.5,
         MiniRight => card.right - w * k,
-        Floating | Portrait | Island | MiniLeft => card.left,
+        Floating | Island | MiniLeft => card.left,
     };
     let oy = match c.dock_mode {
         Island => card.bottom - h * k,
         IslandTop => 0.0,
-        Floating | Portrait | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
+        Floating | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
     };
-    let radius = c.corner_radius.min(cw * 0.5).min(ch * 0.5);
+    let radius = card_radius(c).min(cw * 0.5).min(ch * 0.5);
     Geometry {
         card,
         r_top: if c.dock_mode == IslandTop { 0.0 } else { radius },
@@ -129,22 +131,25 @@ pub(crate) enum ControlHit {
 }
 
 pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlHit> {
-    let scale = dpi as f32 / 96.0;
-    if c.dock_mode == DockMode::Portrait {
-        return portrait::hit_test(x as f32 / scale, y as f32 / scale);
-    }
     if m < 0.90 {
         return None;
     }
+    let scale = dpi as f32 / 96.0;
     let g = geometry(c, m);
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
+    match c.card_style {
+        CardStyle::Horizontal => hit_horizontal(physical_size(c, scale), scale, x, y),
+        CardStyle::Portrait => portrait::hit_test(x / scale, y / scale),
+    }
+}
+
+fn hit_horizontal(size: SIZE, scale: f32, x: f32, y: f32) -> Option<ControlHit> {
     let contains = |r: RectF| {
         x >= r.left - 2.0 * scale
             && x < r.right + 2.0 * scale
             && y >= r.top - 2.0 * scale
             && y < r.bottom + 2.0 * scale
     };
-    let size = physical_size(c, scale);
     if favorite_rect(size, scale).is_some_and(contains) {
         return Some(ControlHit::Favorite);
     }

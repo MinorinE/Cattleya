@@ -10,7 +10,9 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 pub(super) const WIDTH: f32 = 192.0;
 pub(super) const HEIGHT: f32 = 296.0;
-pub(crate) const RADIUS: f32 = 18.0;
+pub(super) const RADIUS: f32 = 18.0;
+pub(super) const COVER_SIZE: f32 = 168.0;
+pub(super) const COVER_RADIUS: f32 = 6.0;
 pub(super) const TITLE_SIZE: f32 = 16.0;
 pub(super) const ARTIST_SIZE: f32 = 12.0;
 
@@ -56,25 +58,15 @@ impl Cache {
         s: f32,
         a: &Animation,
         write: &IDWriteFactory2,
-        (ox, oy): (f32, f32),
+        transform: (f32, f32, f32),
+        cover_zoom: f32,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-        let plate = area(0.0, 0.0, WIDTH, HEIGHT);
-        surf.fill_rounded_rect(plate, RADIUS * s, c.bg_color, c.bg_alpha as f32 / 255.0);
-        surf.stroke_rounded_rect_width(plate, RADIUS * s, 0xffffff, 0.08, s);
-
-        let cover = self.cover.as_ref().filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()));
-        let zoom = cover.map_or(1.0, |_| a.zoom.value);
-        let inset = 84.0 * (1.0 - zoom);
-        let tile = area(12.0 + inset, 12.0 + inset, 180.0 - inset, 180.0 - inset);
-        let radius = 6.0 * s * zoom;
-        if let Some(image) = cover {
-            surf.blit_cover(image, tile, radius, a.cover.value);
-        } else {
-            surf.fill_rounded_rect(tile, radius, 0xffffff, 0.05);
-            surf.draw_mask(&fonts.note_mask, 60.0 * s, 60.0 * s, tile, c.artist_color, 0.55);
-        }
-        let shade_top = tile.bottom - 40.0 * s * zoom;
+        let inset = COVER_SIZE * (1.0 - cover_zoom) * 0.5;
+        let edge = 12.0 + COVER_SIZE - inset;
+        let tile = area(12.0 + inset, 12.0 + inset, edge, edge);
+        let radius = COVER_RADIUS * s * cover_zoom;
+        let shade_top = tile.bottom - 40.0 * s * cover_zoom;
         // Start the clip above the transparent stop so only its bottom corners affect the gradient.
         surf.fill_linear_gradient(
             rect(tile.left, shade_top - radius, tile.right, tile.bottom),
@@ -84,7 +76,6 @@ impl Cache {
             &[(0x000000, 0.0), (0x000000, 0.35)],
             a.cover_shade.value,
         );
-        surf.stroke_rounded_rect_width(tile, radius, 0xffffff, 0.06, s);
 
         if c.spectrum_enabled {
             for (i, band) in a.bands.iter().enumerate() {
@@ -166,8 +157,7 @@ impl Cache {
             c.accent_color,
             0.82 * a.bar.value,
         );
-        draw_controls(surf, c, media, fonts, s, a, (1.0, ox, oy), buttons(s));
-        surf.reset_transform();
+        draw_controls(surf, c, media, fonts, s, a, transform, buttons(s));
         Ok(())
     }
 }
