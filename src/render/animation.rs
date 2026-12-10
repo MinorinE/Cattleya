@@ -49,7 +49,7 @@ pub(crate) enum Pace {
 
 pub(super) struct Animation {
     last_sample: Instant,
-    track: Option<(String, String, String, String, u64)>,
+    track: Option<(String, String, String, String, u64, usize)>,
     pub(super) playing: bool,
     pub(super) cover: Spring,
     pub(super) zoom: Spring,
@@ -105,12 +105,13 @@ impl Animation {
         }
         match media {
             Some(m) => {
-                let changed = !self.track.as_ref().is_some_and(|(app, title, artist, album, cover)| {
+                let changed = !self.track.as_ref().is_some_and(|(app, title, artist, album, cover, len)| {
                     app == &m.app
                         && title == &m.title
                         && artist == &m.artist
                         && album == &m.album
                         && *cover == m.cover_hash
+                        && *len == m.cover_bytes.len()
                 });
                 if changed {
                     self.track = Some((
@@ -119,6 +120,7 @@ impl Animation {
                         m.artist.clone(),
                         m.album.clone(),
                         m.cover_hash,
+                        m.cover_bytes.len(),
                     ));
                     if !m.cover_bytes.is_empty() {
                         self.cover = Spring::fixed(0.0, now);

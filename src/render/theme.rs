@@ -1,0 +1,502 @@
+use super::surface::Image;
+use crate::config::Theme;
+use std::time::Instant;
+
+const TRANSITION_SECS: f32 = 0.5;
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ThemePalette {
+    pub(crate) card: u32,
+    pub(crate) fg: u32,
+    pub(crate) mut_fg: u32,
+    pub(crate) ln: ThemeLine,
+    pub(crate) ac: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(crate) struct ThemeLine {
+    pub(crate) rgb: u32,
+    pub(crate) alpha: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Hsl {
+    h: f32,
+    s: f32,
+    l: f32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct ThemeHsl {
+    card: Hsl,
+    fg: Hsl,
+    muted: Hsl,
+    line: Hsl,
+    line_alpha: f32,
+    accent: Hsl,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct ThemePair {
+    hsl: ThemeHsl,
+    pub(super) tokens: ThemePalette,
+}
+
+impl ThemePalette {
+    pub(crate) const fn preset(theme: Theme) -> Self {
+        match theme {
+            Theme::Graphite | Theme::Ambient => Self {
+                card: 0x18191B,
+                fg: 0xE6E6E3,
+                mut_fg: 0x7D7F83,
+                ln: ThemeLine { rgb: 0xFFFFFF, alpha: 0.07 },
+                ac: 0xD8D8D4,
+            },
+            Theme::Vinyl => Self {
+                card: 0x1C1915,
+                fg: 0xECE3D5,
+                mut_fg: 0x8C8171,
+                ln: ThemeLine { rgb: 0xFFECD2, alpha: 0.08 },
+                ac: 0xD6B78A,
+            },
+            Theme::Studio => Self {
+                card: 0x131A1F,
+                fg: 0xDDE7EE,
+                mut_fg: 0x6C7F8E,
+                ln: ThemeLine { rgb: 0xBEE1FF, alpha: 0.09 },
+                ac: 0x98C4DE,
+            },
+            Theme::Paper => Self {
+                card: 0xF4F1E9,
+                fg: 0x222220,
+                mut_fg: 0x8A857A,
+                ln: ThemeLine { rgb: 0x000000, alpha: 0.09 },
+                ac: 0x3A3936,
+            },
+            Theme::Amber => Self {
+                card: 0x16120D,
+                fg: 0xF0D8AE,
+                mut_fg: 0x8E7553,
+                ln: ThemeLine { rgb: 0xFFBE6E, alpha: 0.12 },
+                ac: 0xFFB25A,
+            },
+        }
+    }
+}
+
+impl ThemePair {
+    fn from_tokens(tokens: ThemePalette) -> Self {
+        Self {
+            hsl: ThemeHsl {
+                card: rgb_u32_to_hsl(tokens.card),
+                fg: rgb_u32_to_hsl(tokens.fg),
+                muted: rgb_u32_to_hsl(tokens.mut_fg),
+                line: rgb_u32_to_hsl(tokens.ln.rgb),
+                line_alpha: tokens.ln.alpha,
+                accent: rgb_u32_to_hsl(tokens.ac),
+            },
+            tokens,
+        }
+    }
+
+    fn from_hsl(hsl: ThemeHsl) -> Self {
+        Self {
+            hsl,
+            tokens: ThemePalette {
+                card: hsl_to_rgb(hsl.card),
+                fg: hsl_to_rgb(hsl.fg),
+                mut_fg: hsl_to_rgb(hsl.muted),
+                ln: ThemeLine { rgb: hsl_to_rgb(hsl.line), alpha: hsl.line_alpha },
+                ac: hsl_to_rgb(hsl.accent),
+            },
+        }
+    }
+
+    fn lerp_hsl(from: Self, to: Self, t: f32) -> Self {
+        let t = t.clamp(0.0, 1.0);
+        if t <= 0.0 {
+            return from;
+        }
+        if t >= 1.0 {
+            return to;
+        }
+        let hsl = ThemeHsl {
+            card: lerp_hsl_color(from.hsl.card, to.hsl.card, t),
+            fg: lerp_hsl_color(from.hsl.fg, to.hsl.fg, t),
+            muted: lerp_hsl_color(from.hsl.muted, to.hsl.muted, t),
+            line: lerp_hsl_color(from.hsl.line, to.hsl.line, t),
+            line_alpha: from.hsl.line_alpha + (to.hsl.line_alpha - from.hsl.line_alpha) * t,
+            accent: lerp_hsl_color(from.hsl.accent, to.hsl.accent, t),
+        };
+        Self::from_hsl(hsl)
+    }
+}
+
+fn rgb_to_hsl(r: f32, g: f32, b: f32) -> Hsl {
+    let max = r.max(g).max(b);
+    let min = r.min(g).min(b);
+    let l = (max + min) * 0.5;
+    let d = max - min;
+    if d <= 1e-6 {
+        return Hsl { h: 0.0, s: 0.0, l };
+    }
+    let denom = 1.0 - (2.0 * l - 1.0).abs();
+    let s = if denom > 1e-6 {
+        (d / denom).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    let h = if max == r {
+        ((g - b) / d).rem_euclid(6.0)
+    } else if max == g {
+        (b - r) / d + 2.0
+    } else {
+        (r - g) / d + 4.0
+    };
+    Hsl {
+        h: (h * 60.0).rem_euclid(360.0),
+        s,
+        l,
+    }
+}
+
+fn rgb_u32_to_hsl(rgb: u32) -> Hsl {
+    rgb_to_hsl(
+        ((rgb >> 16) & 255) as f32 / 255.0,
+        ((rgb >> 8) & 255) as f32 / 255.0,
+        (rgb & 255) as f32 / 255.0,
+    )
+}
+
+fn hsl_to_rgb_f32(hsl: Hsl) -> (f32, f32, f32) {
+    let h = hsl.h.rem_euclid(360.0);
+    let s = hsl.s.clamp(0.0, 1.0);
+    let l = hsl.l.clamp(0.0, 1.0);
+    if s <= 1e-6 {
+        return (l, l, l);
+    }
+    let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
+    let hp = h / 60.0;
+    let x = c * (1.0 - (hp % 2.0 - 1.0).abs());
+    let (r1, g1, b1) = if hp < 1.0 {
+        (c, x, 0.0)
+    } else if hp < 2.0 {
+        (x, c, 0.0)
+    } else if hp < 3.0 {
+        (0.0, c, x)
+    } else if hp < 4.0 {
+        (0.0, x, c)
+    } else if hp < 5.0 {
+        (x, 0.0, c)
+    } else {
+        (c, 0.0, x)
+    };
+    let m = l - c * 0.5;
+    (
+        (r1 + m).clamp(0.0, 1.0),
+        (g1 + m).clamp(0.0, 1.0),
+        (b1 + m).clamp(0.0, 1.0),
+    )
+}
+
+fn hsl_to_rgb(hsl: Hsl) -> u32 {
+    let (r, g, b) = hsl_to_rgb_f32(hsl);
+    let r8 = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    let g8 = (g * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    let b8 = (b * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
+    (r8 << 16) | (g8 << 8) | b8
+}
+
+fn lerp_hsl_color(a: Hsl, b: Hsl, t: f32) -> Hsl {
+    let h = if a.s <= 1e-4 {
+        b.h
+    } else if b.s <= 1e-4 {
+        a.h
+    } else {
+        let mut dh = (b.h - a.h).rem_euclid(360.0);
+        if dh > 180.0 {
+            dh -= 360.0;
+        }
+        (a.h + dh * t).rem_euclid(360.0)
+    };
+    Hsl {
+        h,
+        s: (a.s + (b.s - a.s) * t).clamp(0.0, 1.0),
+        l: (a.l + (b.l - a.l) * t).clamp(0.0, 1.0),
+    }
+}
+
+fn srgb_to_linear(c: f32) -> f32 {
+    if c <= 0.04045 {
+        c / 12.92
+    } else {
+        ((c + 0.055) / 1.055).powf(2.4)
+    }
+}
+
+fn relative_luminance_u32(rgb: u32) -> f32 {
+    let r = srgb_to_linear(((rgb >> 16) & 255) as f32 / 255.0);
+    let g = srgb_to_linear(((rgb >> 8) & 255) as f32 / 255.0);
+    let b = srgb_to_linear((rgb & 255) as f32 / 255.0);
+    0.2126 * r + 0.7152 * g + 0.0722 * b
+}
+
+fn contrast_ratio(a: Hsl, b: Hsl) -> f32 {
+    let la = relative_luminance_u32(hsl_to_rgb(a));
+    let lb = relative_luminance_u32(hsl_to_rgb(b));
+    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
+    (hi + 0.05) / (lo + 0.05)
+}
+
+fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
+    if contrast_ratio(color, bg) >= min_ratio {
+        return color;
+    }
+    let lighten = Hsl { l: 1.0, ..color };
+    let darken = Hsl { l: 0.0, ..color };
+    let go_up = contrast_ratio(lighten, bg) >= contrast_ratio(darken, bg);
+    let (mut lo, mut hi) = if go_up { (color.l, 1.0) } else { (0.0, color.l) };
+    for _ in 0..20 {
+        let mid = (lo + hi) * 0.5;
+        let candidate = Hsl { l: mid, ..color };
+        if contrast_ratio(candidate, bg) >= min_ratio {
+            if go_up {
+                hi = mid;
+            } else {
+                lo = mid;
+            }
+        } else if go_up {
+            lo = mid;
+        } else {
+            hi = mid;
+        }
+    }
+    color.l = if go_up { hi } else { lo };
+    color
+}
+
+fn sample_bilinear_premul_f32(img: &Image, fx: f32, fy: f32) -> (f32, f32, f32, f32) {
+    let max_x = img.w.saturating_sub(1) as f32;
+    let max_y = img.h.saturating_sub(1) as f32;
+    let u = fx.clamp(0.0, max_x);
+    let v = fy.clamp(0.0, max_y);
+    let x0 = u as u32;
+    let y0 = v as u32;
+    let x1 = (x0 + 1).min(img.w - 1);
+    let y1 = (y0 + 1).min(img.h - 1);
+    let wx = u - x0 as f32;
+    let wy = v - y0 as f32;
+    let ix = 1.0 - wx;
+    let iy = 1.0 - wy;
+    let w = img.w as usize;
+    let p00 = img.pixels[y0 as usize * w + x0 as usize];
+    let p10 = img.pixels[y0 as usize * w + x1 as usize];
+    let p01 = img.pixels[y1 as usize * w + x0 as usize];
+    let p11 = img.pixels[y1 as usize * w + x1 as usize];
+    let w00 = ix * iy;
+    let w10 = wx * iy;
+    let w01 = ix * wy;
+    let w11 = wx * wy;
+    let ch = |shift: u32| -> f32 {
+        (((p00 >> shift) & 255) as f32 * w00
+            + ((p10 >> shift) & 255) as f32 * w10
+            + ((p01 >> shift) & 255) as f32 * w01
+            + ((p11 >> shift) & 255) as f32 * w11)
+            / 255.0
+    };
+    (ch(24), ch(16), ch(8), ch(0))
+}
+
+pub(super) fn extract_ambient(img: &Image) -> ThemePalette {
+    let Some(pixel_count) = (img.w as usize).checked_mul(img.h as usize) else {
+        return ThemePalette::preset(Theme::Graphite);
+    };
+    if img.w == 0 || img.h == 0 || img.pixels.len() < pixel_count {
+        return ThemePalette::preset(Theme::Graphite);
+    }
+
+    let mut bucket_weight = [0.0f32; 24];
+    let mut bucket_offset_sum = [0.0f32; 24];
+    let mut total_weight = 0.0f32;
+    let mut weighted_saturation = 0.0f32;
+
+    let sw = img.w as f32;
+    let sh = img.h as f32;
+    for gy in 0..16 {
+        let fy = (gy as f32 + 0.5) * (sh / 16.0) - 0.5;
+        for gx in 0..16 {
+            let fx = (gx as f32 + 0.5) * (sw / 16.0) - 0.5;
+            let (pa, pr, pg, pb) = sample_bilinear_premul_f32(img, fx, fy);
+            if pa <= 1.0 / 255.0 {
+                continue;
+            }
+            let r = (pr / pa).clamp(0.0, 1.0);
+            let g = (pg / pa).clamp(0.0, 1.0);
+            let b = (pb / pa).clamp(0.0, 1.0);
+            let hsl = rgb_to_hsl(r, g, b);
+            if hsl.l < 0.12 || hsl.l > 0.92 {
+                continue;
+            }
+            let weight = hsl.s;
+            total_weight += weight;
+            weighted_saturation += hsl.s * weight;
+            let bucket = ((hsl.h / 15.0).floor() as usize).min(23);
+            let offset = (hsl.h - bucket as f32 * 15.0).clamp(0.0, 15.0);
+            bucket_weight[bucket] += weight;
+            bucket_offset_sum[bucket] += offset * weight;
+        }
+    }
+
+    if total_weight == 0.0 || weighted_saturation / total_weight < 0.08 {
+        return ThemePalette::preset(Theme::Graphite);
+    }
+
+    // Circular 1-2-1 smoothing across the 24 hue buckets before picking the peak.
+    let mut smoothed = [0.0f32; 24];
+    for i in 0..24 {
+        let prev = bucket_weight[(i + 23) % 24];
+        let curr = bucket_weight[i];
+        let next = bucket_weight[(i + 1) % 24];
+        smoothed[i] = 0.25 * prev + 0.5 * curr + 0.25 * next;
+    }
+
+    let mut peak = 0usize;
+    for i in 1..24 {
+        if smoothed[i] > smoothed[peak]
+            || ((smoothed[i] - smoothed[peak]).abs() <= 1e-6
+                && bucket_weight[i] > bucket_weight[peak])
+        {
+            peak = i;
+        }
+    }
+    if smoothed[peak] / total_weight < 0.15 {
+        return ThemePalette::preset(Theme::Graphite);
+    }
+
+    let hue = if bucket_weight[peak] > 1e-6 {
+        (peak as f32 * 15.0 + bucket_offset_sum[peak] / bucket_weight[peak]).rem_euclid(360.0)
+    } else {
+        (peak as f32 + 0.5) * 15.0
+    };
+
+    ambient_from_hue(hue)
+}
+
+fn ambient_from_hue(hue: f32) -> ThemePalette {
+    let h = hue.rem_euclid(360.0);
+    let card = Hsl {
+        h,
+        s: 0.13_f32.clamp(0.08, 0.16),
+        l: 0.11_f32.clamp(0.09, 0.13),
+    };
+    let fg = ensure_contrast(
+        Hsl {
+            h,
+            s: 0.18_f32.min(0.20),
+            l: 0.90_f32.max(0.88),
+        },
+        card,
+        7.0,
+    );
+    let muted = ensure_contrast(
+        Hsl {
+            h,
+            s: 0.09,
+            l: 0.58,
+        },
+        card,
+        3.0,
+    );
+    let line = Hsl {
+        h,
+        s: 0.40,
+        l: 0.80,
+    };
+    let accent = Hsl {
+        h,
+        s: 0.42_f32.clamp(0.30, 0.50),
+        l: 0.72_f32.clamp(0.66, 0.76),
+    };
+    ThemePair::from_hsl(ThemeHsl {
+        card,
+        fg,
+        muted,
+        line,
+        line_alpha: 0.09,
+        accent,
+    })
+    .tokens
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct ThemeAnimator {
+    initialized: bool,
+    from: ThemePair,
+    to: ThemePair,
+    current: ThemePair,
+    start: Instant,
+    active: bool,
+}
+
+impl ThemeAnimator {
+    pub(super) fn new() -> Self {
+        let base = ThemePair::from_tokens(ThemePalette::preset(Theme::Graphite));
+        Self {
+            initialized: false,
+            from: base,
+            to: base,
+            current: base,
+            start: Instant::now(),
+            active: false,
+        }
+    }
+
+    pub(super) fn targets(&self, target: ThemePalette) -> bool {
+        self.initialized && self.to.tokens == target
+    }
+
+    fn snap(&mut self, target: ThemePalette, now: Instant) {
+        let target = ThemePair::from_tokens(target);
+        self.initialized = true;
+        self.from = target;
+        self.to = target;
+        self.current = target;
+        self.start = now;
+        self.active = false;
+    }
+
+    pub(super) fn reset(&mut self) {
+        self.initialized = false;
+        self.active = false;
+    }
+
+    pub(super) fn update(&mut self, target: ThemePalette, now: Instant) -> bool {
+        if !self.initialized {
+            self.snap(target, now);
+            return false;
+        }
+        if self.active {
+            let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
+            if elapsed >= TRANSITION_SECS {
+                self.current = self.to;
+                self.from = self.to;
+                self.active = false;
+            } else {
+                let t = (elapsed / TRANSITION_SECS).clamp(0.0, 1.0);
+                let eased = 1.0 - (1.0 - t).powi(3);
+                self.current = ThemePair::lerp_hsl(self.from, self.to, eased);
+            }
+        }
+        if target != self.to.tokens {
+            self.from = self.current;
+            self.to = ThemePair::from_tokens(target);
+            self.start = now;
+            self.active = true;
+        }
+        self.active
+    }
+
+    pub(super) fn tokens(&self) -> ThemePalette {
+        self.current.tokens
+    }
+}

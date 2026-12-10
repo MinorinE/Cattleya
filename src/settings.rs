@@ -1,6 +1,9 @@
 use crate::{
-    config::{color, CardStyle, Config, DockMode, FpsMode},
-    render::{card_rect, rasterize_text, Dib, GlyphMask, Image, RectF, Renderer, Spring, Surface},
+    config::{color, CardStyle, Config, DockMode, FontPreset, FpsMode, Theme},
+    render::{
+        card_rect, rasterize_text, resolve_font_family, Dib, GlyphMask, Image, RectF, Renderer,
+        Spring, Surface,
+    },
     smtc::MediaSnapshot,
 };
 use std::{
@@ -30,6 +33,8 @@ const RAIL: u32 = 0x0a0a0c;
 const WHITE: u32 = 0xffffff;
 const PAGES: [&str; 4] = ["外观", "字体", "位置与停靠", "播放与交互"];
 const PRESETS: [u32; 6] = [0x141416, 0x0b0b0c, 0x3a3a40, 0x8a8a93, 0xf2f2f4, WHITE];
+const THEME_WEIGHTS: [f32; 6] = [68., 56., 56., 56., 80., 68.];
+const FONT_WEIGHTS: [f32; 5] = [112., 40., 86., 84., 62.];
 const MODES: [DockMode; 5] = [
     DockMode::Floating,
     DockMode::Island,
@@ -103,11 +108,14 @@ enum Key {
     Height,
     Radius,
     Alpha,
+    ThemeKey,
     Bg,
     TitleColor,
     ArtistColor,
     Accent,
+    FontKey,
     Style,
+    UiScale,
     Family,
     TitleSize,
     ArtistSize,
@@ -117,17 +125,16 @@ enum Key {
     OffsetX,
     OffsetY,
     Snap,
-    Distance,
     Peek,
+    Distance,
     DurationSec,
+    IslandWidth,
     Fps,
     App,
     Fallback,
     Spectrum,
     Progress,
     Through,
-    UiScale,
-    IslandWidth,
     AlwaysOnTop,
     HideOnFullscreen,
 }
@@ -163,16 +170,19 @@ macro_rules! row {
         }
     };
 }
-const ROWS: [Row; 31] = [
+const ROWS: [Row; 33] = [
     row!(Width, "画布宽度", 0, 0, 1, Number),
     row!(Height, "画布高度", 0, 0, 2, Number),
     row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),
     row!(Alpha, "不透明度", 0, 2, 0, Slider(0., 255., 1.)),
-    row!(Bg, "背景色", 0, 3, 1, Color),
-    row!(TitleColor, "歌名色", 0, 3, 2, Color),
-    row!(ArtistColor, "歌手色", 0, 4, 1, Color),
-    row!(Accent, "强调色", 0, 4, 2, Color),
-    row!(Style, "主卡样式", 0, 5, 0, Segments),
+    row!(ThemeKey, "配色主题", 0, 3, 0, Segments),
+    row!(Bg, "背景色", 0, 4, 1, Color),
+    row!(TitleColor, "歌名色", 0, 4, 2, Color),
+    row!(ArtistColor, "歌手色", 0, 5, 1, Color),
+    row!(Accent, "强调色", 0, 5, 2, Color),
+    row!(FontKey, "字体预设", 0, 6, 0, Segments),
+    row!(Style, "主卡样式", 0, 7, 0, Segments),
+    row!(UiScale, "整体缩放", 0, 8, 0, Slider(0.75, 1.60, 0.01)),
     row!(Family, "字体名称", 1, 0, 0, Text),
     row!(TitleSize, "歌名字号", 1, 1, 0, Slider(10., 32., 0.5)),
     row!(ArtistSize, "歌手字号", 1, 2, 0, Slider(8., 24., 0.5)),
@@ -182,34 +192,37 @@ const ROWS: [Row; 31] = [
     row!(OffsetX, "岛偏移 X", 2, 2, 1, Number),
     row!(OffsetY, "岛偏移 Y", 2, 2, 2, Number),
     row!(Snap, "边缘吸附", 2, 3, 1, Switch),
-    row!(Distance, "吸附距离", 2, 4, 0, Slider(0., 96., 1.)),
     row!(Peek, "切歌展开", 2, 3, 2, Switch),
+    row!(Distance, "吸附距离", 2, 4, 0, Slider(0., 96., 1.)),
     row!(DurationSec, "展开时长", 2, 5, 0, Slider(0., 15., 0.1)),
+    row!(IslandWidth, "胶囊宽度", 2, 6, 0, Slider(176., 300., 1.)),
     row!(Fps, "帧率档位", 3, 0, 0, Segments),
     row!(App, "首选播放器", 3, 1, 0, Text),
     row!(Fallback, "允许回退到其他播放器", 3, 2, 0, Switch),
     row!(Spectrum, "显示频谱", 3, 3, 1, Switch),
     row!(Progress, "显示进度条", 3, 3, 2, Switch),
     row!(Through, "鼠标穿透", 3, 4, 0, Switch),
-    row!(UiScale, "整体缩放", 0, 6, 0, Slider(0.75, 1.60, 0.01)),
-    row!(IslandWidth, "胶囊宽度", 2, 6, 0, Slider(176., 300., 1.)),
     row!(AlwaysOnTop, "窗口置顶", 3, 5, 0, Switch),
     row!(HideOnFullscreen, "全屏时隐藏", 3, 6, 0, Switch),
 ];
 impl Row {
     fn boxes(self) -> (Box2, Box2) {
-        let y = 240. + 36. * self.line as f32;
+        let (y, h) = if self.page == 0 {
+            (238. + 29. * self.line as f32, 25.)
+        } else {
+            (240. + 36. * self.line as f32, 28.)
+        };
         let (x, label, field, w) = match self.col {
             1 => (200., 76., 284., 188.),
             2 => (488., 76., 572., 188.),
             _ => (200., 152., 368., 392.),
         };
-        (area(x, y, label, 28.), area(field, y, w, 28.))
+        (area(x, y, label, h), area(field, y, w, h))
     }
     fn edit(self) -> Box2 {
         let (_, r) = self.boxes();
         if matches!(self.kind, Color) {
-            area(r.x + 40., r.y, 148., 28.)
+            area(r.x + 40., r.y, 148., r.h)
         } else {
             r
         }
@@ -218,9 +231,31 @@ impl Row {
 impl Key {
     fn segment_names(self) -> &'static [&'static str] {
         match self {
+            ThemeKey => &Theme::LABELS,
+            FontKey => &FontPreset::LABELS,
             Dock => DOCK_NAMES,
             Style => STYLE_NAMES,
             _ => FPS_NAMES,
+        }
+    }
+
+    fn segment_weights(self) -> Option<&'static [f32]> {
+        match self {
+            ThemeKey => Some(&THEME_WEIGHTS),
+            FontKey => Some(&FONT_WEIGHTS),
+            _ => None,
+        }
+    }
+
+    fn segment_bounds(self, r: Box2, index: usize) -> (f32, f32) {
+        let inner = r.w - 8.;
+        if let Some(weights) = self.segment_weights() {
+            let total: f32 = weights.iter().sum();
+            let before: f32 = weights.iter().take(index).sum();
+            (r.x + 4. + inner * before / total, inner * weights[index] / total)
+        } else {
+            let width = inner / self.segment_names().len() as f32;
+            (r.x + 4. + width * index as f32, width)
         }
     }
 
@@ -233,11 +268,14 @@ impl Key {
             Height => c.height.to_string(),
             Radius => c.corner_radius.to_string(),
             Alpha => c.bg_alpha.to_string(),
+            ThemeKey => (c.theme as usize).to_string(),
             Bg => format!("#{:06X}", c.bg_color),
             TitleColor => format!("#{:06X}", c.title_color),
             ArtistColor => format!("#{:06X}", c.artist_color),
             Accent => format!("#{:06X}", c.accent_color),
+            FontKey => (c.font as usize).to_string(),
             Style => (c.card_style as usize).to_string(),
+            UiScale => format!("{:.2}", c.ui_scale),
             Family => c.font_family.to_string(),
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
@@ -247,17 +285,16 @@ impl Key {
             OffsetX => c.island_offset_x.to_string(),
             OffsetY => c.island_offset_y.to_string(),
             Snap => c.edge_snap_enabled.to_string(),
-            Distance => c.edge_snap_distance.to_string(),
             Peek => c.peek_on_track_change.to_string(),
+            Distance => c.edge_snap_distance.to_string(),
             DurationSec => c.peek_duration_sec.to_string(),
+            IslandWidth => c.island_width.to_string(),
             Fps => (c.fps_mode as usize).to_string(),
             App => c.preferred_app.clone().unwrap_or_default(),
             Fallback => c.fallback_any_player.to_string(),
             Spectrum => c.spectrum_enabled.to_string(),
             Progress => c.progress_enabled.to_string(),
             Through => c.click_through.to_string(),
-            UiScale => format!("{:.2}", c.ui_scale),
-            IslandWidth => c.island_width.to_string(),
             AlwaysOnTop => c.always_on_top.to_string(),
             HideOnFullscreen => c.hide_on_fullscreen.to_string(),
         }
@@ -286,21 +323,36 @@ impl Key {
             }
             Radius => c.corner_radius = v.parse().map_err(|_| bad())?,
             Alpha => c.bg_alpha = v.parse().map_err(|_| bad())?,
+            ThemeKey => {
+                let theme = *Theme::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+                c.apply_theme_preset(theme);
+            }
             Bg => c.bg_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
             TitleColor => c.title_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
             ArtistColor => c.artist_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
             Accent => c.accent_color = color(v).ok_or("颜色必须使用 #RRGGBB 格式。")?,
+            FontKey => {
+                let preset = *FontPreset::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+                c.apply_font_preset(preset);
+            }
             Style => {
                 c.card_style = *CardStyle::ALL
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?
             }
+            UiScale => {
+                c.ui_scale = v.parse::<f32>().ok().filter(|n| (0.75..=1.60).contains(n))
+                    .ok_or("整体缩放必须在 0.75 到 1.60 之间。")?;
+            }
             Family => {
-                c.font_family = if v.is_empty() || v.contains('\0') {
+                if v.is_empty() || v.contains('\0') {
                     return Err("请输入字体名称。".into());
-                } else {
-                    v.to_owned()
                 }
+                c.set_font_family(v.to_owned());
             }
             TitleSize => c.title_size = v.parse().map_err(|_| bad())?,
             ArtistSize => c.artist_size = v.parse().map_err(|_| bad())?,
@@ -314,9 +366,13 @@ impl Key {
             OffsetX => c.island_offset_x = v.parse().map_err(|_| bad())?,
             OffsetY => c.island_offset_y = v.parse().map_err(|_| bad())?,
             Snap => c.edge_snap_enabled = v.parse().map_err(|_| bad())?,
-            Distance => c.edge_snap_distance = v.parse().map_err(|_| bad())?,
             Peek => c.peek_on_track_change = v.parse().map_err(|_| bad())?,
+            Distance => c.edge_snap_distance = v.parse().map_err(|_| bad())?,
             DurationSec => c.peek_duration_sec = v.parse().map_err(|_| bad())?,
+            IslandWidth => {
+                c.island_width = v.parse::<i32>().ok().filter(|n| (176..=300).contains(n))
+                    .ok_or("胶囊宽度必须在 176 到 300 之间。")?;
+            }
             Fps => {
                 c.fps_mode = *FpsMode::ALL
                     .get(v.parse::<usize>().map_err(|_| bad())?)
@@ -327,14 +383,6 @@ impl Key {
             Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
             Through => c.click_through = v.parse().map_err(|_| bad())?,
-            UiScale => {
-                c.ui_scale = v.parse::<f32>().ok().filter(|n| (0.75..=1.60).contains(n))
-                    .ok_or("整体缩放必须在 0.75 到 1.60 之间。")?;
-            }
-            IslandWidth => {
-                c.island_width = v.parse::<i32>().ok().filter(|n| (176..=300).contains(n))
-                    .ok_or("胶囊宽度必须在 176 到 300 之间。")?;
-            }
             AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
             HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
         }
@@ -356,6 +404,7 @@ impl Key {
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
             Fallback => c.preferred_app.is_none(),
+            Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
             _ => false,
         }
     }
@@ -385,7 +434,7 @@ fn pop_box(key: Key) -> Box2 {
     let (_, r) = key.row().boxes();
     area(
         if r.x < 400. { r.x + 36. } else { r.x - 204. },
-        (r.y + 14. - 124.).clamp(48., 248.),
+        (r.y + r.h / 2. - 124.).clamp(48., 248.),
         200.,
         248.,
     )
@@ -527,10 +576,37 @@ impl Ui {
     }
     fn set(&mut self, k: Key, v: String) {
         let previous = k.value(&self.draft);
+        let prev_font = self.draft.effective_font_family().to_owned();
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
-            if matches!(k, Radius | Alpha | Bg | TitleColor | ArtistColor | Accent | Family | TitleSize | ArtistSize | Spectrum | Progress)
-                && k.value(&self.draft) != previous
+            if k == ThemeKey {
+                for ck in [Bg, TitleColor, ArtistColor, Accent] {
+                    self.raw.remove(&ck);
+                }
+                if let Some(pk) = self.popup {
+                    self.hsv = hsv(color(&pk.value(&self.draft)).unwrap_or(0), self.hsv[0]);
+                }
+            } else if k == FontKey {
+                self.raw.remove(&Family);
+            }
+            let changed = k.value(&self.draft) != previous
+                || (matches!(k, FontKey | Family)
+                    && self.draft.effective_font_family() != prev_font);
+            if matches!(
+                k,
+                Radius
+                    | Alpha
+                    | Bg
+                    | TitleColor
+                    | ArtistColor
+                    | Accent
+                    | FontKey
+                    | Family
+                    | TitleSize
+                    | ArtistSize
+                    | Spectrum
+                    | Progress
+            ) && changed
             {
                 self.restart_preview();
             }
@@ -562,8 +638,26 @@ impl Ui {
         }
     }
     fn dirty(&self) -> usize {
+        let theme_changed = self.value(ThemeKey) != ThemeKey.value(&self.base);
+        let theme_preset_only = theme_changed
+            && !self.draft.has_custom_colors()
+            && [Bg, TitleColor, ArtistColor, Accent]
+                .into_iter()
+                .all(|k| !self.raw.contains_key(&k));
+        let font_changed = self.value(FontKey) != FontKey.value(&self.base);
+        let font_preset_only = font_changed
+            && !self.raw.contains_key(&Family)
+            && self.value(Family) == self.draft.font.family();
         ROWS.iter()
-            .filter(|r| self.value(r.key) != r.key.value(&self.base))
+            .filter(|r| {
+                if theme_preset_only && matches!(r.key, Bg | TitleColor | ArtistColor | Accent) {
+                    return false;
+                }
+                if font_preset_only && r.key == Family {
+                    return false;
+                }
+                self.value(r.key) != r.key.value(&self.base)
+            })
             .count()
     }
     fn open_color(&mut self, key: Key) {
@@ -576,22 +670,23 @@ impl Ui {
         for row in ROWS.iter().filter(|r| r.page == self.page) {
             let (_, r) = row.boxes();
             match row.kind {
+                Color if row.key.dim(&self.draft) => (),
                 Color => {
-                    out.push((Hit::Swatch(row.key), area(r.x, r.y, 32., 28.)));
+                    out.push((Hit::Swatch(row.key), area(r.x, r.y, 32., r.h)));
                     out.push((Hit::Field(row.key), row.edit()));
                 }
                 Segments => {
                     let count = row.key.segment_names().len();
-                    let width = (r.w - 8.) / count as f32;
                     for i in 0..count {
-                        out.push((
-                            Hit::Segment(row.key, i),
-                            area(r.x + 4. + width * i as f32, r.y, width, 28.),
-                        ));
+                        let (sx, sw) = row.key.segment_bounds(r, i);
+                        out.push((Hit::Segment(row.key, i), area(sx, r.y, sw, r.h)));
                     }
                 }
-                Slider(..) => out.push((Hit::Field(row.key), area(r.x, r.y + 2., 320., 24.))),
-                Switch => out.push((Hit::Field(row.key), area(r.x + r.w - 40., r.y, 44., 28.))),
+                Slider(..) => out.push((
+                    Hit::Field(row.key),
+                    area(r.x, r.y + (r.h - 24.) / 2., 320., 24.),
+                )),
+                Switch => out.push((Hit::Field(row.key), area(r.x + r.w - 40., r.y, 44., r.h))),
                 _ => out.push((Hit::Field(row.key), r)),
             }
         }
@@ -908,7 +1003,7 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
     match row.kind {
         Text | Number => field_box(g, surf, u, k, Hit::Field(k), r),
         Color => {
-            let sw = area(r.x, r.y, 32., 28.);
+            let sw = area(r.x, r.y, 32., r.h);
             let (h, _, f) = effects(u, Hit::Swatch(k));
             g.fill(surf, sw, 6., color(&v).unwrap_or(0), 1.);
             g.stroke(surf, sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
@@ -918,7 +1013,7 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
             let (h, p, f) = effects(u, Hit::Field(k));
             let val = v.parse::<f32>().unwrap_or(min);
             let width = 320. * ((val - min) / (max - min)).clamp(0., 1.);
-            let cy = r.y + 14.;
+            let cy = r.y + r.h / 2.;
             g.fill(surf, area(368., cy - 2., 320., 4.), 2., WHITE, 0.14);
             g.fill(surf, area(368., cy - 2., width, 4.), 2., WHITE, 0.92);
             let radius = 7. * (1. + 0.18 * p);
@@ -932,7 +1027,7 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
             };
             g.text(
                 surf,
-                area(704., r.y, 56., 28.),
+                area(704., r.y, 56., r.h),
                 &read,
                 0,
                 DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -944,7 +1039,7 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
             let (h, p, f) = effects(u, Hit::Field(k));
             let to = flag(v == "true");
             let t = u.anim(Motion::Value(k), to, 30., to);
-            let track = area(r.x + r.w - 36., r.y + 4., 36., 20.);
+            let track = area(r.x + r.w - 36., r.y + (r.h - 20.) / 2., 36., 20.);
             g.fill(surf, track, 10., WHITE, 0.14 + 0.78 * t + 0.04 * h + 0.04 * p);
             let width = 16. + 4. * (1. - (2. * t - 1.).abs());
             let knob = area(
@@ -959,13 +1054,23 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
         }
         Segments => {
             let names = k.segment_names();
-            let width = (r.w - 8.) / names.len() as f32;
             let index = v.parse::<usize>().unwrap_or(0);
             let t = u.anim(Motion::Value(k), index as f32, 30., index as f32);
+            let pad = if r.h < 27. { 3. } else { 4. };
+            let seg_y = r.y + pad;
+            let seg_h = r.h - 2. * pad;
+            let font = if matches!(k, ThemeKey | FontKey) { 1 } else { 0 };
+            let max_idx = names.len().saturating_sub(1);
+            let clamped = t.clamp(0., max_idx as f32);
+            let lo = clamped.floor() as usize;
+            let hi = (lo + 1).min(max_idx);
+            let frac = clamped - lo as f32;
+            let (x0, w0) = k.segment_bounds(r, lo);
+            let (x1, w1) = k.segment_bounds(r, hi);
             g.fill(surf, r, 6., WHITE, 0.05);
             g.fill(
                 surf,
-                area(r.x + 4. + width * t, r.y + 4., width, 20.),
+                area(mix(x0, x1, frac), seg_y, mix(w0, w1, frac), seg_h),
                 6.,
                 WHITE,
                 0.92,
@@ -973,7 +1078,8 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
             for (i, name) in names.iter().enumerate() {
                 let id = Hit::Segment(k, i);
                 let (h, press, f) = effects(u, id);
-                let seg = area(r.x + 4. + width * i as f32, r.y + 4., width, 20.);
+                let (sx, sw) = k.segment_bounds(r, i);
+                let seg = area(sx, seg_y, sw, seg_h);
                 g.fill(
                     surf,
                     seg,
@@ -989,7 +1095,7 @@ unsafe fn row_draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, row: Row)
                     surf,
                     seg,
                     name,
-                    0,
+                    font,
                     CENTER,
                     if i == index { WIN } else { WHITE },
                     if i == index { 1. } else { 0.62 },
@@ -1023,7 +1129,7 @@ unsafe fn popup(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui) -> Result<()
     let (_, r) = k.row().boxes();
     g.layer(a, 0., 0.);
     g.fill(surf, area(176., 212., 608., 292.), 0., WIN, 0.30);
-    g.zoom(surf, 0.96 + 0.04 * a, r.x + 32., r.y + 14.);
+    g.zoom(surf, 0.96 + 0.04 * a, r.x + 32., r.y + r.h / 2.);
     g.fill(surf, p, 12., 0x1c1c20, 1.);
     g.stroke(surf, p, 12., WHITE, 0.16);
     let [h, s, v] = u.hsv;
@@ -1284,24 +1390,12 @@ impl Graphics {
         }
         c.card_style = u.preview_style;
         let preview = u.anim(Motion::Preview, 1., 32., 1.);
-        if font_check.as_ref().map(|(f, _)| f) != Some(&c.font_family) {
-            let mut list = None;
-            g.write.GetSystemFontCollection(&mut list, false)?;
-            let mut found = BOOL::default();
-            let mut index = 0;
-            if let Some(list) = list {
-                list.FindFamilyName(
-                    &HSTRING::from(c.font_family.as_str()),
-                    &mut index,
-                    &mut found,
-                )?;
-            }
-            *font_check = Some((c.font_family.clone(), found.as_bool()));
+        let requested_font = c.effective_font_family().to_owned();
+        if font_check.as_ref().map(|(f, _)| f) != Some(&requested_font) {
+            let (_, is_fallback) = resolve_font_family(&g.write, &requested_font)?;
+            *font_check = Some((requested_font.clone(), !is_fallback));
         }
         let fallback = font_check.as_ref().is_some_and(|(_, ok)| !*ok);
-        if fallback {
-            c.font_family = "Microsoft YaHei UI".into();
-        }
         let expanded = c.dock_mode.is_free() || u.manual.unwrap_or(u.page != 2);
         let m = u.anim(
             Motion::Stage,
@@ -1382,7 +1476,7 @@ impl Graphics {
             if fallback {
                 msg.push(format!(
                     "字体「{}」不可用，预览已回退。",
-                    u.draft.font_family
+                    u.draft.effective_font_family()
                 ));
             }
             if !u.notice.is_empty() {
@@ -1417,6 +1511,13 @@ impl Graphics {
         // The first and last frames use the main renderer's exact premultiplied pixels.
         let live = 1. - smooth(t / 0.36);
         if (live < 1. || desktop.is_none()) && style_alpha > 0. {
+            let mut preview_media = sample.clone();
+            if let (_, Some(current)) = crate::smtc::latest_snapshot() {
+                if !current.cover_bytes.is_empty() {
+                    preview_media.cover_bytes = current.cover_bytes;
+                    preview_media.cover_hash = current.cover_hash;
+                }
+            }
             surf.set_opacity(mix(1., style_alpha, t));
             let result = crate::RENDERER.with(|r| {
                 r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
@@ -1426,11 +1527,11 @@ impl Graphics {
                     m,
                     x * g.s - visible.left as f32,
                     y * g.s - visible.top as f32,
-                    sample,
+                    &preview_media,
                 )
             });
             surf.set_opacity(1.);
-            result?;
+            u.moving |= result?;
         }
         if let Some(image) = desktop.as_ref().filter(|_| live > 0.) {
             let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
@@ -1660,7 +1761,7 @@ impl Page {
             return;
         }
         self.blur();
-        {
+        let base = {
             let mut u = self.ui.borrow_mut();
             u.draft = u.base.clone();
             u.raw.clear();
@@ -1668,7 +1769,14 @@ impl Page {
             u.popup = None;
             u.closing = true;
             u.pressed = None;
-        }
+            u.base.clone()
+        };
+        let (_, live_media) = crate::smtc::latest_snapshot();
+        crate::RENDERER.with(|r| {
+            if let Some(card) = r.borrow_mut().as_mut() {
+                card.finish_theme_preview(&base, live_media.as_ref());
+            }
+        });
         // Refresh the hidden surface once so a saved dock/DPI/size change becomes the return target.
         HIDDEN.set(false);
         crate::warn("refresh return card", crate::redraw(self.main));
@@ -1702,7 +1810,7 @@ impl Page {
         self.programmatic.set(false);
         result?;
         let s = self.scale.get();
-        let r = area(r.x + 10., r.y + 5., r.w - 20., 20.).physical(s);
+        let r = area(r.x + 10., r.y + (r.h - 20.) / 2., r.w - 20., 20.).physical(s);
         SetWindowPos(
             h,
             HWND_TOP,
@@ -1816,6 +1924,37 @@ impl Page {
             self.ui.borrow_mut().notice = "配置已保存，主卡重载失败。".into();
         }
     }
+    unsafe fn select_segment(&self, key: Key, index: usize) {
+        let mut u = self.ui.borrow_mut();
+        u.set(key, index.to_string());
+        let result = match key {
+            ThemeKey => {
+                let (bg, title, artist, accent) = u.draft.theme.preset_colors();
+                crate::config::write_keys(&[
+                    ("theme", u.draft.theme.as_str()),
+                    ("bg_color", &format!("#{bg:06X}")),
+                    ("title_color", &format!("#{title:06X}")),
+                    ("artist_color", &format!("#{artist:06X}")),
+                    ("accent_color", &format!("#{accent:06X}")),
+                ])
+            }
+            FontKey => crate::config::write_keys(&[
+                ("font", u.draft.font.as_str()),
+                ("font_family", u.draft.font.family()),
+            ]),
+            _ => return,
+        };
+        if let Err(err) = result {
+            u.error = Some((key, format!("无法写入 config.ini：{err}")));
+            return;
+        }
+        let value = key.value(&u.draft);
+        let _ = key.assign(&mut u.base, &value);
+        drop(u);
+        if SendMessageW(self.main, crate::WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0)).0 == 0 {
+            self.ui.borrow_mut().notice = "配置已保存，主卡重载失败。".into();
+        }
+    }
     unsafe fn activate(&self, id: Hit) {
         match id {
             Hit::Close | Hit::Button(3) => self.close(),
@@ -1824,12 +1963,13 @@ impl Page {
                 let mut u = self.ui.borrow_mut();
                 u.draft = Config::default();
                 u.raw.clear();
+                u.popup_open = false;
                 u.error = None;
                 u.notice.clear();
             }
             Hit::Nav(i) => self.ui.borrow_mut().change_page(i),
             Hit::Stage(i) => self.ui.borrow_mut().manual = Some(i == 0),
-            Hit::Segment(k, i) => self.ui.borrow_mut().set(k, i.to_string()),
+            Hit::Segment(k, i) => self.select_segment(k, i),
             Hit::Swatch(k) => self.ui.borrow_mut().open_color(k),
             Hit::Hex => {
                 let key = self.ui.borrow().popup;
@@ -2082,6 +2222,11 @@ pub(super) unsafe fn sync_external() {
     }
     p.request();
 }
+pub(super) unsafe fn on_media_update() {
+    if let Some(p) = page() {
+        p.request();
+    }
+}
 pub(super) unsafe fn open(main: HWND) -> Result<()> {
     if let Some(p) = page() {
         {
@@ -2169,6 +2314,11 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
             )?;
             edits.push((key, edit));
         }
+        crate::RENDERER.with(|r| {
+            if let Some(card) = r.borrow_mut().as_mut() {
+                card.reset_preview_theme();
+            }
+        });
         let s = GetDpiForWindow(hwnd) as f32 / 96.;
         let p = Rc::new(Page {
             moved: Cell::new(false),

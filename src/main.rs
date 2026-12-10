@@ -1235,6 +1235,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             sync_audio();
             smtc::log_update(wparam.0 as u64);
             if let Some(tray) = TRAY.get() { notify(hwnd, tray, NIM_MODIFY); }
+            settings::on_media_update();
             if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
             return LRESULT(0);
         }

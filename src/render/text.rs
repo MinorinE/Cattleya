@@ -1,6 +1,6 @@
 use super::surface::div255;
 use std::ffi::c_void;
-use windows::core::{w, Error, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT, PCWSTR};
+use windows::core::{w, Error, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectWrite::*;
 
@@ -270,8 +270,26 @@ pub(crate) unsafe fn rasterize_text(
     rasterize_layout(write, &layout, w, h)
 }
 
+pub(crate) unsafe fn resolve_font_family(
+    write: &IDWriteFactory2,
+    requested: &str,
+) -> Result<(String, bool)> {
+    let mut collection = None;
+    write.GetSystemFontCollection(&mut collection, false)?;
+    if let Some(collection) = collection {
+        let mut exists = BOOL::default();
+        let mut index = 0;
+        collection.FindFamilyName(&HSTRING::from(requested), &mut index, &mut exists)?;
+        if exists.as_bool() {
+            return Ok((requested.to_owned(), false));
+        }
+    }
+    Ok(("Segoe UI".to_owned(), true))
+}
+
 pub(super) struct Fonts {
     pub(super) scale_bits: u32,
+    pub(super) requested: String,
     pub(super) family: String,
     pub(super) sizes: (u32, u32),
     pub(super) title: IDWriteTextFormat,

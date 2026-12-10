@@ -3,8 +3,9 @@ mod layout;
 mod portrait;
 mod surface;
 mod text;
+mod theme;
 
-use crate::config::{CardStyle, Config, DockMode};
+use crate::config::{CardStyle, Config, DockMode, Theme};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
@@ -17,11 +18,13 @@ use self::animation::Animation;
 use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, scaled_size, smooth};
 use self::surface::lerp_rgb;
 use self::text::{font, Fonts};
+use self::theme::{extract_ambient, ThemeAnimator};
 
 pub(crate) use self::animation::{Pace, Spring};
 pub(crate) use self::layout::{card_radius, card_rect, effective_scale, hit_test, in_resize_grip, physical_size, PILL_HEIGHT, TASKBAR_HEIGHT, ControlButton, ControlHit};
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
-pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
+pub(crate) use self::text::{rasterize_layout, rasterize_text, resolve_font_family, GlyphMask};
+pub(crate) use self::theme::ThemePalette;
 
 struct Apartment(bool);
 impl Apartment {
@@ -59,7 +62,22 @@ struct ArtistMask {
     mask: GlyphMask,
 }
 
-#[derive(PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct CoverId {
+    hash: u64,
+    len: usize,
+}
+
+impl CoverId {
+    fn of(media: &MediaSnapshot) -> Self {
+        Self {
+            hash: media.cover_hash,
+            len: media.cover_bytes.len(),
+        }
+    }
+}
+
+#[derive(PartialEq)]
 struct StaticKey<S> {
     dib_w: i32,
     dib_h: i32,
@@ -70,11 +88,8 @@ struct StaticKey<S> {
     dock_mode: DockMode,
     card_style: CardStyle,
     corner_radius_bits: u32,
-    bg_color: u32,
+    palette: ThemePalette,
     bg_alpha: u8,
-    title_color: u32,
-    artist_color: u32,
-    accent_color: u32,
     font_family: S,
     title_size_bits: u32,
     artist_size_bits: u32,
@@ -86,6 +101,7 @@ struct StaticKey<S> {
     app: S,
     has_cover: bool,
     cover_hash: u64,
+    cover_len: usize,
     order_mode: Option<Order>,
     order_enabled: bool,
 }
@@ -102,11 +118,8 @@ impl StaticKey<String> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             corner_radius_bits: self.corner_radius_bits,
-            bg_color: self.bg_color,
+            palette: self.palette,
             bg_alpha: self.bg_alpha,
-            title_color: self.title_color,
-            artist_color: self.artist_color,
-            accent_color: self.accent_color,
             font_family: self.font_family.as_str(),
             title_size_bits: self.title_size_bits,
             artist_size_bits: self.artist_size_bits,
@@ -118,6 +131,7 @@ impl StaticKey<String> {
             app: self.app.as_str(),
             has_cover: self.has_cover,
             cover_hash: self.cover_hash,
+            cover_len: self.cover_len,
             order_mode: self.order_mode,
             order_enabled: self.order_enabled,
         }
@@ -136,11 +150,8 @@ impl<'a> StaticKey<&'a str> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             corner_radius_bits: self.corner_radius_bits,
-            bg_color: self.bg_color,
+            palette: self.palette,
             bg_alpha: self.bg_alpha,
-            title_color: self.title_color,
-            artist_color: self.artist_color,
-            accent_color: self.accent_color,
             font_family: self.font_family.to_owned(),
             title_size_bits: self.title_size_bits,
             artist_size_bits: self.artist_size_bits,
@@ -152,6 +163,7 @@ impl<'a> StaticKey<&'a str> {
             app: self.app.to_owned(),
             has_cover: self.has_cover,
             cover_hash: self.cover_hash,
+            cover_len: self.cover_len,
             order_mode: self.order_mode,
             order_enabled: self.order_enabled,
         }
@@ -301,8 +313,9 @@ struct Cache {
     island_title: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
-    cover_hash: Option<u64>,
+    cover_id: Option<CoverId>,
     cover: Option<Image>,
+    ambient: Option<ThemePalette>,
     static_base: Option<StaticBase>,
 }
 
@@ -312,8 +325,9 @@ impl Cache {
             island_title: None,
             title: None,
             artist: None,
-            cover_hash: None,
+            cover_id: None,
             cover: None,
+            ambient: None,
             static_base: None,
         }
     }
@@ -383,18 +397,30 @@ impl Cache {
 
     unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>) {
         let cover = media.filter(|m| !m.cover_bytes.is_empty());
-        let hash = cover.map(|m| m.cover_hash);
-        if self.cover_hash == hash {
+        let id = cover.map(CoverId::of);
+        if self.cover_id == id {
             return;
         }
         self.cover = None;
+        self.ambient = None;
         if let Some(m) = cover {
             match Self::decode(&m.cover_bytes) {
-                Ok(decoded) => self.cover = Some(decoded),
+                Ok(decoded) => {
+                    self.ambient = Some(extract_ambient(&decoded));
+                    self.cover = Some(decoded);
+                }
                 Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
             }
         }
-        self.cover_hash = hash;
+        self.cover_id = id;
+    }
+
+    fn target_theme(&self, c: &Config) -> ThemePalette {
+        if c.theme == Theme::Ambient {
+            return self.ambient.unwrap_or(ThemePalette::preset(Theme::Graphite));
+        }
+        let preset = ThemePalette::preset(c.theme);
+        ThemePalette { card: c.bg_color, fg: c.title_color, mut_fg: c.artist_color, ac: c.accent_color, ..preset }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -402,6 +428,7 @@ impl Cache {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
+        tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
         s: f32,
@@ -410,7 +437,7 @@ impl Cache {
         write: &IDWriteFactory2,
         origin: Option<(f32, f32)>,
     ) -> Result<()> {
-        self.draw_inner(surf, c, media, fonts, s, a, m, write, origin, true, true, true)
+        self.draw_inner(surf, c, tokens, media, fonts, s, a, m, write, origin, true, true, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -418,6 +445,7 @@ impl Cache {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
+        tokens: &ThemePalette,
         media: &MediaSnapshot,
         fonts: &Fonts,
         dib_size: SIZE,
@@ -425,7 +453,9 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
     ) -> Result<()> {
-        let has_cover = self.cover.is_some() && !media.cover_bytes.is_empty();
+        let has_cover = self.cover.is_some()
+            && !media.cover_bytes.is_empty()
+            && self.cover_id == Some(CoverId::of(media));
         let key = StaticKey {
             dib_w: dib_size.cx,
             dib_h: dib_size.cy,
@@ -436,12 +466,9 @@ impl Cache {
             dock_mode: c.dock_mode,
             card_style: c.card_style,
             corner_radius_bits: c.corner_radius.to_bits(),
-            bg_color: c.bg_color,
+            palette: *tokens,
             bg_alpha: c.bg_alpha,
-            title_color: c.title_color,
-            artist_color: c.artist_color,
-            accent_color: c.accent_color,
-            font_family: c.font_family.as_str(),
+            font_family: fonts.family.as_str(),
             title_size_bits: c.title_size.to_bits(),
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
@@ -452,6 +479,7 @@ impl Cache {
             app: media.app.as_str(),
             has_cover,
             cover_hash: if has_cover { media.cover_hash } else { 0 },
+            cover_len: if has_cover { media.cover_bytes.len() } else { 0 },
             order_mode: a.order,
             order_enabled: media.order.next().is_some(),
         };
@@ -496,6 +524,7 @@ impl Cache {
             self.draw_inner(
                 surf,
                 c,
+                tokens,
                 Some(media),
                 fonts,
                 s,
@@ -535,6 +564,7 @@ impl Cache {
                 draw_horizontal_dynamic(
                     surf,
                     c,
+                    tokens,
                     Some(media),
                     fonts,
                     expanded,
@@ -545,7 +575,7 @@ impl Cache {
                 );
             }
             CardStyle::Portrait => {
-                portrait::draw_dynamic(surf, c, s, a);
+                portrait::draw_dynamic(surf, c, tokens, s, a);
             }
         }
         surf.reset_transform();
@@ -561,6 +591,7 @@ impl Cache {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
+        tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
         s: f32,
@@ -611,12 +642,12 @@ impl Cache {
 
         let bg_alpha = c.bg_alpha as f32 / 255.0;
         if island_top {
-            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, c.bg_color, bg_alpha);
-            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, 0xffffff, 0.08);
+            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, tokens.card, bg_alpha);
+            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, tokens.ln.rgb, tokens.ln.alpha);
         } else {
-            surf.fill_rounded_rect(plate, radius, c.bg_color, bg_alpha);
+            surf.fill_rounded_rect(plate, radius, tokens.card, bg_alpha);
             let stroke_width = if portrait { s } else { 1.0 };
-            surf.stroke_rounded_rect_width(plate, radius, 0xffffff, 0.08, stroke_width);
+            surf.stroke_rounded_rect_width(plate, radius, tokens.ln.rgb, tokens.ln.alpha, stroke_width);
         }
 
         let slot = geometry(c, m.max(0.60));
@@ -646,7 +677,10 @@ impl Cache {
         let r = (lerp(r0, expanded_radius, q) * s).min(side * 0.5);
         let tile = rect(pad, top, pad + side, top + side);
         let stroke_width = if portrait { s * slot.k } else { 1.0 };
-        let cover = self.cover.as_ref().filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()));
+        let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
+        let cover = self.cover.as_ref().filter(|_| {
+            media.is_some_and(|m| !m.cover_bytes.is_empty() && self.cover_id == Some(CoverId::of(m)))
+        });
         let zoom = cover.map_or(1.0, |_| a.zoom.value);
         if let Some(cover) = cover {
             let inset = (side - side * zoom) * 0.5;
@@ -654,11 +688,11 @@ impl Cache {
             let dst = rect(pad + inset, top + inset, pad + side - inset, top + side - inset);
             let cr = r * zoom;
             surf.blit_cover(cover, dst, cr, a.cover.value);
-            surf.stroke_rounded_rect_width(dst, cr, 0xffffff, 0.06, stroke_width);
+            surf.stroke_rounded_rect_width(dst, cr, tokens.ln.rgb, cover_line_alpha, stroke_width);
         } else {
-            surf.fill_rounded_rect(tile, r, 0xffffff, 0.05);
+            surf.fill_rounded_rect(tile, r, tokens.fg, 0.05);
             if portrait {
-                surf.stroke_rounded_rect_width(tile, r, 0xffffff, 0.06, stroke_width);
+                surf.stroke_rounded_rect_width(tile, r, tokens.ln.rgb, cover_line_alpha, stroke_width);
             }
             let z = (side / (72.0 * s)).clamp(0.5, 1.0);
             let span = side / z;
@@ -669,7 +703,7 @@ impl Cache {
                 shift,
                 shift,
                 rect(0.0, 0.0, span, span),
-                c.artist_color,
+                tokens.mut_fg,
                 0.55,
             );
         }
@@ -694,7 +728,7 @@ impl Cache {
                         tx,
                         ty,
                         rect(tx, ty, right, ty + title_h),
-                        c.title_color,
+                        tokens.fg,
                         ac,
                     );
                 }
@@ -719,17 +753,17 @@ impl Cache {
                         surf.fill_rounded_rect(
                             rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
                             s,
-                            c.accent_color,
+                            tokens.ac,
                             0.62 * ac * dot,
                         );
                     }
-                    surf.fill_circle(cx, cy, 2.0 * s, c.artist_color, 0.45 * (1.0 - dot) * ac);
+                    surf.fill_circle(cx, cy, 2.0 * s, tokens.mut_fg, 0.45 * (1.0 - dot) * ac);
                 } else {
                     if !island {
-                        surf.fill_circle(cx, cy, 5.0 * s, c.bg_color, (c.bg_alpha as f32 / 255.0) * ac);
+                        surf.fill_circle(cx, cy, 5.0 * s, tokens.card, (c.bg_alpha as f32 / 255.0) * ac);
                     }
-                    surf.fill_circle(cx, cy, 4.0 * s, c.accent_color, 0.14 * dot * ac);
-                    let rgb = lerp_rgb(c.artist_color, c.accent_color, dot);
+                    surf.fill_circle(cx, cy, 4.0 * s, tokens.ac, 0.14 * dot * ac);
+                    let rgb = lerp_rgb(tokens.mut_fg, tokens.ac, dot);
                     surf.fill_circle(cx, cy, 2.0 * s, rgb, lerp(0.45, 0.95, dot) * ac);
                 }
             }
@@ -742,6 +776,7 @@ impl Cache {
                 CardStyle::Horizontal => self.draw_horizontal(
                     surf,
                     c,
+                    tokens,
                     media,
                     fonts,
                     scaled_size(expanded_size(c), s),
@@ -755,6 +790,7 @@ impl Cache {
                 CardStyle::Portrait => self.draw_portrait(
                     surf,
                     c,
+                    tokens,
                     media,
                     fonts,
                     s,
@@ -781,6 +817,7 @@ impl Cache {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
+        tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
         size: SIZE,
@@ -859,7 +896,7 @@ impl Cache {
                     left,
                     artist_top,
                     rect(left, artist_top, right, artist_bottom),
-                    c.artist_color,
+                    tokens.mut_fg,
                     1.0,
                 );
             }
@@ -870,15 +907,15 @@ impl Cache {
                 left,
                 title_top,
                 rect(left, title_top, left + room, title_top + title_h),
-                c.title_color,
+                tokens.fg,
                 1.0,
             );
             if media.is_some() {
                 let px = left + title.width + 10.0 * s;
                 let py = title_top + title.dot_offset;
                 let k = a.dot.value;
-                surf.fill_circle(px, py, 4.0 * s, c.accent_color, 0.14 * k);
-                let rgb = lerp_rgb(c.artist_color, c.accent_color, k);
+                surf.fill_circle(px, py, 4.0 * s, tokens.ac, 0.14 * k);
+                let rgb = lerp_rgb(tokens.mut_fg, tokens.ac, k);
                 surf.fill_circle(px, py, 2.0 * s, rgb, lerp(0.45, 0.95, k));
             }
         }
@@ -889,15 +926,15 @@ impl Cache {
                 area.left,
                 area.top,
                 area,
-                c.accent_color,
+                tokens.ac,
                 if media.is_some() { 0.62 } else { 0.22 },
             );
         }
         if include_dynamic {
-            draw_horizontal_dynamic(surf, c, media, fonts, size, s, a, transform, false);
+            draw_horizontal_dynamic(surf, c, tokens, media, fonts, size, s, a, transform, false);
         }
         if include_controls {
-            draw_controls(surf, c, media, fonts, s, a, transform, buttons(size, s));
+            draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s));
         }
         Ok(())
     }
@@ -907,6 +944,7 @@ impl Cache {
 fn draw_horizontal_dynamic(
     surf: &mut Surface<'_>,
     c: &Config,
+    tokens: &ThemePalette,
     media: Option<&MediaSnapshot>,
     fonts: &Fonts,
     size: SIZE,
@@ -923,7 +961,7 @@ fn draw_horizontal_dynamic(
             surf.fill_rounded_rect(
                 rect(x, h - (12.0 + band.value) * s, x + 3.0 * s, h - 12.0 * s),
                 1.5 * s,
-                c.accent_color,
+                tokens.ac,
                 0.50,
             );
         }
@@ -933,7 +971,7 @@ fn draw_horizontal_dynamic(
         surf.fill_rounded_rect(
             rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
             s,
-            c.accent_color,
+            tokens.ac,
             0.10 * a.bar.value,
         );
         let played = (bar_right - bar_left) * a.progress;
@@ -941,20 +979,20 @@ fn draw_horizontal_dynamic(
             surf.fill_rounded_rect(
                 rect(bar_left, h - 8.0 * s, (bar_left + played.max(2.0 * s)).min(bar_right), h - 6.0 * s),
                 s,
-                c.accent_color,
+                tokens.ac,
                 0.82 * a.bar.value,
             );
         }
     }
     if include_controls {
-        draw_controls(surf, c, media, fonts, s, a, transform, buttons(size, s));
+        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s));
     }
 }
 
 #[allow(clippy::too_many_arguments)]
 fn draw_controls(
     surf: &mut Surface<'_>,
-    c: &Config,
+    tokens: &ThemePalette,
     media: Option<&MediaSnapshot>,
     fonts: &Fonts,
     s: f32,
@@ -974,7 +1012,7 @@ fn draw_controls(
             oy + k * cy * (1.0 - scale),
         );
         if media.is_some() {
-            surf.fill_rounded_rect(area, 8.0 * s, 0xffffff, 0.06 * hv + 0.04 * down);
+            surf.fill_rounded_rect(area, 8.0 * s, tokens.fg, 0.06 * hv + 0.04 * down);
         }
         let (mask, alpha) = match button {
             ControlButton::Order => {
@@ -984,11 +1022,11 @@ fn draw_controls(
                     if weight <= 0.0 { continue; }
                     let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
                     let (color, alpha) = if !enabled {
-                        (c.accent_color, 0.22)
+                        (tokens.ac, 0.22)
                     } else if mode == Some(Order::Sequential) {
-                        (lerp_rgb(c.artist_color, c.accent_color, hv), 0.45 + 0.55 * hv)
+                        (lerp_rgb(tokens.mut_fg, tokens.ac, hv), 0.45 + 0.55 * hv)
                     } else {
-                        (c.accent_color, 0.62 + 0.38 * hv)
+                        (tokens.ac, 0.62 + 0.38 * hv)
                     };
                     let z = scale * (0.92 + 0.08 * weight);
                     surf.set_transform(k * z, ox + k * cx * (1.0 - z),
@@ -1013,7 +1051,7 @@ fn draw_controls(
             area.left,
             area.top,
             area,
-            c.accent_color,
+            tokens.ac,
             if media.is_none() { 0.22 } else { alpha },
         );
     }
@@ -1022,6 +1060,8 @@ fn draw_controls(
 pub(crate) struct Renderer {
     animation: Animation,
     morph: Spring,
+    theme: ThemeAnimator,
+    preview_theme: ThemeAnimator,
     cache: Cache,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
@@ -1050,6 +1090,8 @@ impl Renderer {
         Ok(Self {
             animation: Animation::new(),
             morph: Spring::fixed(initial, Instant::now()),
+            theme: ThemeAnimator::new(),
+            preview_theme: ThemeAnimator::new(),
             cache: Cache::new(),
             dib: None,
             fonts: None,
@@ -1066,6 +1108,20 @@ impl Renderer {
 
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+        self.cache.clear_static_base();
+    }
+
+    pub(crate) fn reset_preview_theme(&mut self) {
+        self.preview_theme.reset();
+    }
+
+    pub(crate) unsafe fn finish_theme_preview(&mut self, c: &Config, media: Option<&MediaSnapshot>) {
+        self.cache.update_cover(media);
+        let target = self.cache.target_theme(c);
+        if self.preview_theme.targets(target) {
+            self.theme = self.preview_theme;
+        }
+        self.reset_preview_theme();
         self.cache.clear_static_base();
     }
 
@@ -1095,15 +1151,17 @@ impl Renderer {
             CardStyle::Portrait => (portrait::TITLE_SIZE, portrait::ARTIST_SIZE),
         };
         let sizes = (title_size.to_bits(), artist_size.to_bits());
+        let requested = c.effective_font_family();
         if self
             .fonts
             .as_ref()
-            .map(|f| (f.scale_bits, &f.family, f.sizes))
-            != Some((scale_bits, &c.font_family, sizes))
+            .map(|f| (f.scale_bits, f.requested.as_str(), f.sizes))
+            != Some((scale_bits, requested, sizes))
         {
             self.cache.clear_text();
             self.cache.clear_static_base();
-            let name = HSTRING::from(c.font_family.as_str());
+            let (resolved, _) = resolve_font_family(&self.write, requested)?;
+            let name = HSTRING::from(resolved.as_str());
             let family = PCWSTR(name.as_ptr());
             let title = font(
                 &self.write,
@@ -1151,7 +1209,8 @@ impl Renderer {
             let note_mask = rasterize_text(&self.write, "\u{E8D6}", &note_fmt, 72.0 * scale, 72.0 * scale)?;
             self.fonts = Some(Fonts {
                 scale_bits,
-                family: c.font_family.clone(),
+                requested: requested.to_owned(),
+                family: resolved,
                 sizes,
                 title,
                 artist,
@@ -1177,9 +1236,13 @@ impl Renderer {
         x: f32,
         y: f32,
         sample: &MediaSnapshot,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         self.cache.clear_static_base();
         self.ensure_fonts(c, s)?;
+        self.cache.update_cover(Some(sample));
+        let target = self.cache.target_theme(c);
+        let theme_moving = self.preview_theme.update(target, Instant::now());
+        let tokens = self.preview_theme.tokens();
         let mut a = Animation::new();
         a.playing = true;
         a.dot.value = 1.0;
@@ -1200,7 +1263,7 @@ impl Renderer {
         let top = ((y + card.top as f32).floor() as i32).max(clip.top);
         let right = ((x + card.right as f32).ceil() as i32).min(clip.right);
         let bottom = ((y + card.bottom as f32).ceil() as i32).min(clip.bottom);
-        if left >= right || top >= bottom { return Ok(()); }
+        if left >= right || top >= bottom { return Ok(theme_moving); }
         let layer = &mut self.preview_layer;
         layer.w = (right - left) as u32;
         layer.h = (bottom - top) as u32;
@@ -1209,6 +1272,7 @@ impl Renderer {
         self.cache.draw(
             &mut Surface::from_image(layer),
             c,
+            &tokens,
             Some(sample),
             self.fonts.as_ref().ok_or(E_FAIL)?,
             s,
@@ -1219,7 +1283,7 @@ impl Renderer {
         )?;
         let source = rect(0.0, 0.0, layer.w as f32, layer.h as f32);
         surf.blit_image_rect(layer, source, rect(left as f32, top as f32, right as f32, bottom as f32), 1.0);
-        Ok(())
+        Ok(theme_moving)
     }
 
     pub fn clear_static_cache(&mut self) {
@@ -1237,18 +1301,23 @@ impl Renderer {
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
+        let now = Instant::now();
+        self.cache.update_cover(media);
+        let target = self.cache.target_theme(c);
+        let theme_moving = self.theme.update(target, now);
+        let tokens = self.theme.tokens();
         let moving = if c.dock_mode.is_free() {
-            self.morph = Spring::fixed(1.0, Instant::now());
+            self.morph = Spring::fixed(1.0, now);
             false
         } else {
             self.morph.update(
                 if expanded { 1.0 } else { 0.0 },
                 if expanded { 24.0 } else { 18.0 },
-                Instant::now(),
+                now,
             )
         };
         let (tween, steady) = self.animation.update(c, media, hovered, pressed);
-        let pace = if moving || tween {
+        let pace = if moving || tween || theme_moving {
             Pace::High
         } else if steady {
             Pace::Steady
@@ -1286,13 +1355,13 @@ impl Renderer {
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
-        self.cache.update_cover(media);
         {
             let mut surf = Surface::new(dib);
             if let Some(media) = steady_media {
                 self.cache.draw_steady(
                     &mut surf,
                     c,
+                    &tokens,
                     media,
                     fonts,
                     size,
@@ -1304,6 +1373,7 @@ impl Renderer {
                 self.cache.draw(
                     &mut surf,
                     c,
+                    &tokens,
                     media,
                     fonts,
                     scale,
