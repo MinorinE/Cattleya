@@ -1,0 +1,185 @@
+use super::layout::ControlButton;
+use crate::config::Config;
+use crate::smtc::{MediaSnapshot, Order};
+use std::time::Instant;
+
+#[derive(Clone, Copy)]
+pub(crate) struct Spring {
+    from: f32,
+    to: f32,
+    pub(crate) value: f32,
+    omega: f32,
+    start: Instant,
+}
+
+impl Spring {
+    pub(crate) fn fixed(value: f32, now: Instant) -> Self {
+        Self {
+            from: value,
+            to: value,
+            value,
+            omega: 1.0,
+            start: now,
+        }
+    }
+
+    pub(crate) fn update(&mut self, target: f32, omega: f32, now: Instant) -> bool {
+        let phase = self.omega * now.duration_since(self.start).as_secs_f32();
+        self.value = if phase >= 8.0 {
+            self.to
+        } else {
+            self.to + (self.from - self.to) * (-phase).exp() * (1.0 + phase)
+        };
+        if target != self.to {
+            self.from = self.value;
+            self.to = target;
+            self.start = now;
+            self.omega = omega;
+        }
+        self.from != self.to && now.duration_since(self.start).as_secs_f32() * self.omega < 8.0
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Pace {
+    Idle,
+    Steady,
+    High,
+}
+
+pub(super) struct Animation {
+    last_sample: Instant,
+    track: Option<(String, String, String, String, u64)>,
+    pub(super) playing: bool,
+    pub(super) cover: Spring,
+    pub(super) zoom: Spring,
+    pub(super) dot: Spring,
+    pub(super) glyph: Spring,
+    pub(super) bar: Spring,
+    pub(super) progress: f32,
+    pub(super) order: Option<Order>,
+    pub(super) previous_order: Option<Order>,
+    pub(super) order_mix: Spring,
+    pub(super) hover: [Spring; 4],
+    pub(super) press: [Spring; 4],
+    pub(super) bands: [Spring; 12],
+}
+
+impl Animation {
+    pub(super) fn new() -> Self {
+        let now = Instant::now();
+        let fixed = |v| Spring::fixed(v, now);
+        Self {
+            last_sample: now,
+            track: None,
+            playing: false,
+            cover: fixed(1.0),
+            zoom: fixed(1.0),
+            dot: fixed(0.0),
+            glyph: fixed(1.0),
+            bar: fixed(0.0),
+            progress: 0.0,
+            order: None,
+            previous_order: None,
+            order_mix: fixed(1.0),
+            hover: [fixed(0.0); 4],
+            press: [fixed(0.0); 4],
+            bands: [fixed(2.0); 12],
+        }
+    }
+
+    pub(super) fn update(
+        &mut self,
+        c: &Config,
+        media: Option<&MediaSnapshot>,
+        hover: Option<ControlButton>,
+        press: Option<ControlButton>,
+    ) -> (bool, bool) {
+        let now = Instant::now();
+        let playing = media.is_some_and(|m| m.status == "Playing");
+        let progress = media.and_then(|m| m.timeline?.progress_at(now, playing));
+        if let Some(value) = progress {
+            self.progress = value;
+        }
+        match media {
+            Some(m) => {
+                let changed = !self.track.as_ref().is_some_and(|(app, title, artist, album, cover)| {
+                    app == &m.app
+                        && title == &m.title
+                        && artist == &m.artist
+                        && album == &m.album
+                        && *cover == m.cover_hash
+                });
+                if changed {
+                    self.track = Some((
+                        m.app.clone(),
+                        m.title.clone(),
+                        m.artist.clone(),
+                        m.album.clone(),
+                        m.cover_hash,
+                    ));
+                    if !m.cover_bytes.is_empty() {
+                        self.cover = Spring::fixed(0.0, now);
+                        self.zoom = Spring::fixed(0.97, now);
+                    }
+                }
+            }
+            None => self.track = None,
+        }
+        if playing != self.playing && media.is_some() {
+            self.glyph = Spring::fixed(0.0, now);
+        }
+        self.playing = playing;
+        let flag = |v: bool| if v { 1.0 } else { 0.0 };
+        let steady = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
+        let mut tween = self.cover.update(1.0, 24.0, now);
+        tween |= self.zoom.update(1.0, 26.0, now);
+        tween |= self.dot.update(flag(playing), 22.0, now);
+        tween |= self.glyph.update(1.0, 36.0, now);
+        tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);
+        let order = media.and_then(|m| m.order.mode);
+        if order != self.order {
+            self.previous_order = self.order;
+            self.order = order;
+            let animate = self.previous_order.is_some() && order.is_some();
+            self.order_mix = Spring::fixed(if animate { 0.0 } else { 1.0 }, now);
+        }
+        tween |= self.order_mix.update(1.0, 36.0, now);
+        for (i, button) in [
+            ControlButton::Order,
+            ControlButton::Previous,
+            ControlButton::PlayPause,
+            ControlButton::Next,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            let enabled = media.is_some_and(|m| button != ControlButton::Order || m.order.next().is_some());
+            let hot = enabled && hover == Some(button);
+            let down = hot && press == Some(button);
+            tween |= self.hover[i].update(flag(hot), if hot { 50.0 } else { 40.0 }, now);
+            tween |= self.press[i].update(flag(down), if down { 70.0 } else { 40.0 }, now);
+        }
+        let dt = now.duration_since(self.last_sample).as_secs_f32();
+        let sample = dt >= 0.002;
+        let frames = (dt * 30.0).clamp(0.05, 3.0);
+        if sample {
+            self.last_sample = now;
+        }
+        let levels = (sample && playing && c.spectrum_enabled).then(crate::audio::levels);
+        for (i, band) in self.bands.iter_mut().enumerate() {
+            if playing && c.spectrum_enabled {
+                if let Some(levels) = &levels {
+                    let delta = 2.0 + 20.0 * levels[i].clamp(0.0, 1.0) - band.value;
+                    let rate = 1.0 - (1.0_f32 - if delta > 0.0 { 0.30 } else { 0.10 }).powf(frames);
+                    *band = Spring::fixed(band.value + delta * rate, now);
+                }
+            } else if c.spectrum_enabled {
+                tween |= band.update(2.0, 26.0, now);
+            } else {
+                *band = Spring::fixed(2.0, now);
+            }
+        }
+        (tween, steady)
+    }
+}

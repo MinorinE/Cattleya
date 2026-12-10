@@ -1,0 +1,725 @@
+mod animation;
+mod layout;
+mod surface;
+mod text;
+
+use crate::config::{Config, DockMode};
+use crate::smtc::{MediaSnapshot, Order};
+use std::time::Instant;
+use windows::core::{w, Error, Result, HSTRING, PCWSTR};
+use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::{DirectWrite::*, Imaging::*};
+use windows::Win32::System::Com::*;
+use windows::Win32::UI::Shell::SHCreateMemStream;
+
+use self::animation::Animation;
+use self::layout::{buttons, favorite_rect, geometry, lerp, smooth};
+use self::surface::lerp_rgb;
+use self::text::{font, Fonts};
+
+pub(crate) use self::animation::{Pace, Spring};
+pub(crate) use self::layout::{card_rect, hit_test, physical_size, ControlButton, ControlHit};
+pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
+pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
+
+struct Apartment(bool);
+impl Apartment {
+    unsafe fn enter() -> Result<Self> {
+        let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+        if hr == RPC_E_CHANGED_MODE {
+            return Ok(Self(false));
+        }
+        hr.ok()?;
+        Ok(Self(true))
+    }
+}
+impl Drop for Apartment {
+    fn drop(&mut self) {
+        if self.0 {
+            unsafe { CoUninitialize() };
+        }
+    }
+}
+
+struct TitleMask {
+    text: String,
+    room: f32,
+    height: f32,
+    mask: GlyphMask,
+    width: f32,
+    dot_offset: f32,
+}
+
+struct ArtistMask {
+    text: String,
+    width: f32,
+    height: f32,
+    mask: GlyphMask,
+}
+
+struct Cache {
+    island_title: Option<(String, f32, GlyphMask)>,
+    title: Option<TitleMask>,
+    artist: Option<ArtistMask>,
+    cover_hash: Option<u64>,
+    cover: Option<Image>,
+}
+
+impl Cache {
+    fn new() -> Self {
+        Self {
+            island_title: None,
+            title: None,
+            artist: None,
+            cover_hash: None,
+            cover: None,
+        }
+    }
+
+    fn clear_text(&mut self) {
+        self.title = None;
+        self.island_title = None;
+        self.artist = None;
+    }
+
+    unsafe fn decode(bytes: &[u8]) -> Result<Image> {
+        let wic: IWICImagingFactory =
+            CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
+        let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+        let decoder =
+            wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
+        let frame = decoder.GetFrame(0)?;
+        let (mut fw, mut fh) = (0u32, 0u32);
+        frame.GetSize(&mut fw, &mut fh)?;
+        if fw == 0 || fh == 0 {
+            return Err(Error::new(E_INVALIDARG, "Empty cover dimensions"));
+        }
+        let converter = wic.CreateFormatConverter()?;
+        if fw > 256 || fh > 256 {
+            let longest = u64::from(fw.max(fh));
+            let scaled = |n: u32| ((u64::from(n) * 256 + longest / 2) / longest).max(1) as u32;
+            let scaler = wic.CreateBitmapScaler()?;
+            scaler.Initialize(
+                &frame,
+                scaled(fw),
+                scaled(fh),
+                WICBitmapInterpolationModeHighQualityCubic,
+            )?;
+            converter.Initialize(
+                &scaler,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+        } else {
+            converter.Initialize(
+                &frame,
+                &GUID_WICPixelFormat32bppPBGRA,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )?;
+        }
+        let (mut w, mut h) = (0u32, 0u32);
+        converter.GetSize(&mut w, &mut h)?;
+        let count = (w as usize)
+            .checked_mul(h as usize)
+            .filter(|n| n.checked_mul(4).is_some())
+            .ok_or(E_OUTOFMEMORY)?;
+        let mut pixels = vec![0u32; count];
+        let bytes_out = std::slice::from_raw_parts_mut(pixels.as_mut_ptr().cast::<u8>(), count * 4);
+        converter.CopyPixels(std::ptr::null(), w * 4, bytes_out)?;
+        Ok(Image { w, h, pixels })
+    }
+
+    unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>) {
+        let cover = media.filter(|m| !m.cover_bytes.is_empty());
+        let hash = cover.map(|m| m.cover_hash);
+        if self.cover_hash == hash {
+            return;
+        }
+        self.cover = None;
+        if let Some(m) = cover {
+            match Self::decode(&m.cover_bytes) {
+                Ok(decoded) => self.cover = Some(decoded),
+                Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
+            }
+        }
+        self.cover_hash = hash;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    unsafe fn draw(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        media: Option<&MediaSnapshot>,
+        fonts: &Fonts,
+        size: SIZE,
+        s: f32,
+        a: &Animation,
+        m: f32,
+        write: &IDWriteFactory2,
+        origin: Option<(f32, f32)>,
+    ) -> Result<()> {
+        let (w, h) = (size.cx as f32, size.cy as f32);
+        let g = geometry(c, m);
+        let radius = g.radius * s;
+        let card = card_rect(c, m, s);
+        let (l, t, rr, b) = (
+            card.left as f32,
+            card.top as f32,
+            card.right as f32,
+            card.bottom as f32,
+        );
+        let ac = 1.0 - smooth(m / 0.30);
+        let ae = smooth((m - 0.60) / 0.40);
+        let left = 98.0 * s;
+        let right = w - 12.0 * s;
+        let artist_bottom = h - 46.0 * s;
+        let artist_h = (c.artist_size * 1.5).ceil() * s;
+        let artist_top = artist_bottom - artist_h;
+        let title_h = (c.title_size * 1.4).ceil() * s;
+        let title_top = artist_top - s - title_h;
+        let favorite = favorite_rect(size, s);
+        let title_right = favorite.map_or(right, |area| area.left - 2.0 * s);
+        let room = title_right - left - if media.is_some() { 14.0 * s } else { 0.0 };
+        let title = media.map_or("Floatune", |m| m.title.as_str());
+
+        if room <= 0.0 {
+            self.title = None;
+        } else if !self
+            .title
+            .as_ref()
+            .is_some_and(|t| t.text == title && t.room == room && t.height == title_h)
+        {
+            let text: Vec<_> = title.encode_utf16().collect();
+            let layout = write.CreateTextLayout(&text, &fonts.title, room, title_h)?;
+            let mut metrics = DWRITE_TEXT_METRICS::default();
+            layout.GetMetrics(&mut metrics)?;
+            let mut lines = [DWRITE_LINE_METRICS::default()];
+            let mut count = 0;
+            let dot_offset = if layout.GetLineMetrics(Some(&mut lines), &mut count).is_ok() && count == 1 {
+                metrics.top + lines[0].baseline - 0.37 * c.title_size * s
+            } else {
+                title_h * 0.5
+            };
+            let mask = rasterize_layout(write, &layout, room, title_h)?;
+            self.title = Some(TitleMask {
+                text: title.to_owned(),
+                room,
+                height: title_h,
+                mask,
+                width: metrics.widthIncludingTrailingWhitespace.min(room),
+                dot_offset,
+            });
+        }
+        if c.dock_mode == DockMode::Island
+            && ac > 0.001
+            && !self
+                .island_title
+                .as_ref()
+                .is_some_and(|(old, old_h, _)| old == title && *old_h == title_h)
+        {
+            let mask = rasterize_text(write, title, &fonts.title, 96.0 * s, title_h)?;
+            self.island_title = Some((title.to_owned(), title_h, mask));
+        }
+
+        let (ox, oy) = origin.unwrap_or_default();
+        if origin.is_none() {
+            surf.clear();
+        }
+        surf.set_opacity(1.0);
+        surf.set_transform(1.0, ox, oy);
+        surf.fill_rounded_rect(rect(l, t, rr, b), radius, c.bg_color, c.bg_alpha as f32 / 255.0);
+        surf.stroke_rounded_rect(rect(l, t, rr, b), radius, 0xffffff, 0.08);
+
+        let slot = geometry(c, m.max(0.60));
+        let lh = c.height.max(96) as f32;
+        let lw = c.width.max(176) as f32;
+        let (x0, y0, d0, r0) = match c.dock_mode {
+            DockMode::Island => (4.0, lh - 32.0, 28.0, 14.0),
+            DockMode::MiniRight => (lw - 48.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+            _ => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
+        };
+        let q = (m / 0.60).clamp(0.0, 1.0);
+        let pad = (lerp(x0, slot.ox + 12.0 * slot.k, q) * s).round();
+        let top = (lerp(y0, slot.oy + 12.0 * slot.k, q) * s).round();
+        let side = (lerp(d0, 72.0 * slot.k, q) * s).round();
+        let r = (lerp(r0, (slot.radius - 12.0 * slot.k).min(12.0 * slot.k).max(2.0), q) * s)
+            .min(side * 0.5);
+        let tile = rect(pad, top, pad + side, top + side);
+        if let Some(cover) = self
+            .cover
+            .as_ref()
+            .filter(|_| media.is_some_and(|m| !m.cover_bytes.is_empty()))
+        {
+            let inset = ((side - side * a.zoom.value) * 0.5).round();
+            let dst = rect(pad + inset, top + inset, pad + side - inset, top + side - inset);
+            let cr = r * a.zoom.value;
+            surf.blit_cover(cover, dst, cr, a.cover.value);
+            surf.stroke_rounded_rect(dst, cr, 0xffffff, 0.06);
+        } else {
+            surf.fill_rounded_rect(tile, r, 0xffffff, 0.05);
+            let z = (side / (72.0 * s)).clamp(0.5, 1.0);
+            let span = side / z;
+            let shift = (span - 72.0 * s) * 0.5;
+            surf.set_transform(z, ox + pad, oy + top);
+            surf.draw_mask(
+                &fonts.note_mask,
+                shift,
+                shift,
+                rect(0.0, 0.0, span, span),
+                c.artist_color,
+                0.55,
+            );
+        }
+
+        surf.set_transform(1.0, ox, oy);
+        if ac > 0.001 {
+            let island = c.dock_mode == DockMode::Island;
+            let dx = pad + side - 32.0 * s;
+            let cy = if island {
+                top + side * 0.5
+            } else {
+                top + side - 8.0 * s
+            };
+            if island {
+                if let Some((_, _, mask)) = &self.island_title {
+                    let tx = 44.0 * s + dx;
+                    let ty = cy - title_h * 0.5;
+                    surf.draw_mask(
+                        mask,
+                        tx,
+                        ty,
+                        rect(tx, ty, tx + 96.0 * s, ty + title_h),
+                        c.title_color,
+                        ac,
+                    );
+                }
+            }
+            if media.is_some() {
+                let cx = if island {
+                    158.0 * s + dx
+                } else {
+                    pad + side - 8.0 * s
+                };
+                let dot = a.dot.value;
+                if island && c.spectrum_enabled {
+                    for (j, bands) in a.bands.chunks_exact(3).enumerate() {
+                        let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
+                        let x = ((151.0 + 4.0 * j as f32) * s + dx).round();
+                        surf.fill_rounded_rect(
+                            rect(x, (cy - height * s * 0.5).round(), x + (2.0 * s).round(), (cy + height * s * 0.5).round()),
+                            s,
+                            c.accent_color,
+                            0.62 * ac * dot,
+                        );
+                    }
+                    surf.fill_circle(cx, cy, 2.0 * s, c.artist_color, 0.45 * (1.0 - dot) * ac);
+                } else {
+                    if !island {
+                        surf.fill_circle(cx, cy, 5.0 * s, c.bg_color, (c.bg_alpha as f32 / 255.0) * ac);
+                    }
+                    surf.fill_circle(cx, cy, 4.0 * s, c.accent_color, 0.14 * dot * ac);
+                    let rgb = lerp_rgb(c.artist_color, c.accent_color, dot);
+                    surf.fill_circle(cx, cy, 2.0 * s, rgb, lerp(0.45, 0.95, dot) * ac);
+                }
+            }
+        }
+        if ae <= 0.001 {
+            surf.reset_transform();
+            surf.set_opacity(1.0);
+            return Ok(());
+        }
+
+        surf.set_transform(g.k, ox + g.ox * s, oy + g.oy * s);
+        surf.set_opacity(ae);
+        let artist = media.map_or("等待媒体播放", |m| {
+            if m.artist.is_empty() {
+                &m.app
+            } else {
+                &m.artist
+            }
+        });
+        let artist_w = (right - left).max(0.0);
+        if artist_w > 0.0 && artist_h > 0.0 {
+            if !self.artist.as_ref().is_some_and(|a| {
+                a.text == artist && a.width == artist_w && a.height == artist_h
+            }) {
+                let mask = rasterize_text(write, artist, &fonts.artist, artist_w, artist_h)?;
+                self.artist = Some(ArtistMask {
+                    text: artist.to_owned(),
+                    width: artist_w,
+                    height: artist_h,
+                    mask,
+                });
+            }
+            if let Some(a_mask) = &self.artist {
+                surf.draw_mask(
+                    &a_mask.mask,
+                    left,
+                    artist_top,
+                    rect(left, artist_top, right, artist_bottom),
+                    c.artist_color,
+                    1.0,
+                );
+            }
+        }
+        if let Some(title) = &self.title {
+            surf.draw_mask(
+                &title.mask,
+                left,
+                title_top,
+                rect(left, title_top, left + room, title_top + title_h),
+                c.title_color,
+                1.0,
+            );
+            if media.is_some() {
+                let px = left + title.width + 10.0 * s;
+                let py = title_top + title.dot_offset;
+                let k = a.dot.value;
+                surf.fill_circle(px, py, 4.0 * s, c.accent_color, 0.14 * k);
+                let rgb = lerp_rgb(c.artist_color, c.accent_color, k);
+                surf.fill_circle(px, py, 2.0 * s, rgb, lerp(0.45, 0.95, k));
+            }
+        }
+        // SMTC exposes neither the favorite state nor a command to change it.
+        if let Some(area) = favorite {
+            surf.draw_mask(
+                &fonts.favorite_mask,
+                area.left,
+                area.top,
+                area,
+                c.accent_color,
+                if media.is_some() { 0.62 } else { 0.22 },
+            );
+        }
+        if c.spectrum_enabled {
+            for (i, band) in a.bands.iter().enumerate() {
+                let x = left + i as f32 * 6.0 * s;
+                surf.fill_rounded_rect(
+                    rect(x, h - (12.0 + band.value) * s, x + 3.0 * s, h - 12.0 * s),
+                    1.5 * s,
+                    c.accent_color,
+                    0.50,
+                );
+            }
+        }
+        if right > left && a.bar.value > 0.0 {
+            surf.fill_rounded_rect(
+                rect(left, h - 8.0 * s, right, h - 6.0 * s),
+                s,
+                c.accent_color,
+                0.10 * a.bar.value,
+            );
+            let played = (right - left) * a.progress;
+            if played.round() > 0.0 {
+                surf.fill_rounded_rect(
+                    rect(left, h - 8.0 * s, (left + played.max(2.0 * s)).min(right), h - 6.0 * s),
+                    s,
+                    c.accent_color,
+                    0.82 * a.bar.value,
+                );
+            }
+        }
+        for (i, (button, area)) in buttons(size, s) {
+            let hv = a.hover[i].value;
+            let down = a.press[i].value;
+            let scale = 1.0 - 0.06 * down;
+            let cx = (area.left + area.right) * 0.5;
+            let cy = (area.top + area.bottom) * 0.5;
+            surf.set_transform(
+                g.k * scale,
+                ox + g.ox * s + g.k * cx * (1.0 - scale),
+                oy + g.oy * s + g.k * cy * (1.0 - scale),
+            );
+            if media.is_some() {
+                surf.fill_rounded_rect(area, 8.0 * s, 0xffffff, 0.06 * hv + 0.04 * down);
+            }
+            let (mask, alpha) = match button {
+                ControlButton::Order => {
+                    let mix = a.order_mix.value.clamp(0.0, 1.0);
+                    let enabled = media.is_some_and(|m| m.order.next().is_some());
+                    for (mode, weight) in [(a.previous_order, 1.0 - mix), (a.order, mix)] {
+                        if weight <= 0.0 { continue; }
+                        let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
+                        let (color, alpha) = if !enabled {
+                            (c.accent_color, 0.22)
+                        } else if mode == Some(Order::Sequential) {
+                            (lerp_rgb(c.artist_color, c.accent_color, hv), 0.45 + 0.55 * hv)
+                        } else {
+                            (c.accent_color, 0.62 + 0.38 * hv)
+                        };
+                        let z = scale * (0.92 + 0.08 * weight);
+                        surf.set_transform(g.k * z, ox + g.ox * s + g.k * cx * (1.0 - z),
+                            oy + g.oy * s + g.k * cy * (1.0 - z));
+                        surf.draw_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight);
+                    }
+                    continue;
+                }
+                ControlButton::Previous => (&fonts.prev_mask, 0.62 * (1.0 + 0.6 * hv)),
+                ControlButton::Next => (&fonts.next_mask, 0.62 * (1.0 + 0.6 * hv)),
+                ControlButton::PlayPause => (
+                    if a.playing {
+                        &fonts.pause_mask
+                    } else {
+                        &fonts.play_mask
+                    },
+                    a.glyph.value,
+                ),
+            };
+            surf.draw_mask(
+                mask,
+                area.left,
+                area.top,
+                area,
+                c.accent_color,
+                if media.is_none() { 0.22 } else { alpha },
+            );
+        }
+        surf.reset_transform();
+        surf.set_opacity(1.0);
+        Ok(())
+    }
+}
+
+pub(crate) struct Renderer {
+    animation: Animation,
+    morph: Spring,
+    cache: Cache,
+    dib: Option<Dib>,
+    fonts: Option<Fonts>,
+    icon_family: PCWSTR,
+    write: IDWriteFactory2,
+    _apartment: Apartment,
+}
+
+impl Renderer {
+    pub unsafe fn new(initial: f32) -> Result<Self> {
+        let apartment = Apartment::enter()?;
+        let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_SHARED)?;
+        let mut collection = None;
+        write.GetSystemFontCollection(&mut collection, false)?;
+        let mut exists = BOOL::default();
+        if let Some(collection) = collection {
+            let mut index = 0;
+            collection.FindFamilyName(w!("Segoe Fluent Icons"), &mut index, &mut exists)?;
+        }
+        let icon_family = if exists.as_bool() {
+            w!("Segoe Fluent Icons")
+        } else {
+            w!("Segoe MDL2 Assets")
+        };
+        Ok(Self {
+            animation: Animation::new(),
+            morph: Spring::fixed(initial, Instant::now()),
+            cache: Cache::new(),
+            dib: None,
+            fonts: None,
+            icon_family,
+            write,
+            _apartment: apartment,
+        })
+    }
+
+    pub fn morph(&self) -> f32 {
+        self.morph.value
+    }
+
+    pub(crate) fn reset_morph(&mut self, expanded: bool) {
+        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+    }
+
+    pub(crate) fn writer(&self) -> &IDWriteFactory2 {
+        &self.write
+    }
+
+    pub(crate) fn symbols(&self) -> PCWSTR {
+        self.icon_family
+    }
+
+    pub(crate) unsafe fn snapshot(&self) -> Result<Image> {
+        let dib = self.dib.as_ref().ok_or(E_FAIL)?;
+        let len = (dib.size.cx as usize) * (dib.size.cy as usize);
+        let pixels = std::slice::from_raw_parts(dib.pixels, len).to_vec();
+        Ok(Image {
+            w: dib.size.cx as u32,
+            h: dib.size.cy as u32,
+            pixels,
+        })
+    }
+
+    unsafe fn ensure_fonts(&mut self, c: &Config, scale: f32) -> Result<()> {
+        let scale_bits = scale.to_bits();
+        let sizes = (c.title_size.to_bits(), c.artist_size.to_bits());
+        if self
+            .fonts
+            .as_ref()
+            .map(|f| (f.scale_bits, &f.family, f.sizes))
+            != Some((scale_bits, &c.font_family, sizes))
+        {
+            self.cache.clear_text();
+            let name = HSTRING::from(c.font_family.as_str());
+            let family = PCWSTR(name.as_ptr());
+            let title = font(
+                &self.write,
+                family,
+                c.title_size * scale,
+                DWRITE_FONT_WEIGHT_SEMI_BOLD,
+                false,
+            )?;
+            let artist = font(
+                &self.write,
+                family,
+                c.artist_size * scale,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                false,
+            )?;
+            let main_fmt = font(
+                &self.write,
+                self.icon_family,
+                20.0 * scale,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                true,
+            )?;
+            let note_fmt = font(
+                &self.write,
+                self.icon_family,
+                24.0 * scale,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                true,
+            )?;
+            let icon_fmt = font(
+                &self.write,
+                self.icon_family,
+                16.0 * scale,
+                DWRITE_FONT_WEIGHT_NORMAL,
+                true,
+            )?;
+            let btn = 32.0 * scale;
+            let icon = |symbol: &str| rasterize_text(&self.write, symbol, &icon_fmt, btn, btn);
+            let favorite_mask = icon("\u{EB51}")?;
+            let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
+            let prev_mask = rasterize_text(&self.write, "\u{E892}", &icon_fmt, btn, btn)?;
+            let next_mask = rasterize_text(&self.write, "\u{E893}", &icon_fmt, btn, btn)?;
+            let play_mask = rasterize_text(&self.write, "\u{E768}", &main_fmt, btn, btn)?;
+            let pause_mask = rasterize_text(&self.write, "\u{E769}", &main_fmt, btn, btn)?;
+            let note_mask = rasterize_text(&self.write, "\u{E8D6}", &note_fmt, 72.0 * scale, 72.0 * scale)?;
+            self.fonts = Some(Fonts {
+                scale_bits,
+                family: c.font_family.clone(),
+                sizes,
+                title,
+                artist,
+                favorite_mask,
+                order_masks,
+                prev_mask,
+                next_mask,
+                play_mask,
+                pause_mask,
+                note_mask,
+            });
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) unsafe fn preview(
+        &mut self,
+        surf: &mut Surface<'_>,
+        c: &Config,
+        s: f32,
+        m: f32,
+        x: f32,
+        y: f32,
+        sample: &MediaSnapshot,
+    ) -> Result<()> {
+        self.ensure_fonts(c, s)?;
+        let mut a = Animation::new();
+        a.playing = true;
+        a.dot.value = 1.0;
+        a.progress = 0.42;
+        a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
+        for (band, height) in a
+            .bands
+            .iter_mut()
+            .zip([6., 10., 14., 8., 18., 12., 5., 9., 15., 7., 11., 4.])
+        {
+            band.value = height;
+        }
+        self.cache.draw(
+            surf,
+            c,
+            Some(sample),
+            self.fonts.as_ref().ok_or(E_FAIL)?,
+            physical_size(c, s),
+            s,
+            &a,
+            m,
+            &self.write,
+            Some((x, y)),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn paint(
+        &mut self,
+        hwnd: HWND,
+        c: &Config,
+        dpi: u32,
+        media: Option<&MediaSnapshot>,
+        expanded: bool,
+        hovered: Option<ControlButton>,
+        pressed: Option<ControlButton>,
+    ) -> Result<Pace> {
+        let scale = dpi as f32 / 96.0;
+        let size = physical_size(c, scale);
+        if self.dib.as_ref().map(|d| d.size) != Some(size) {
+            self.dib = Some(Dib::new(size)?);
+        }
+        self.ensure_fonts(c, scale)?;
+        let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
+            return Err(Error::from(E_FAIL));
+        };
+        let moving = if c.dock_mode == DockMode::Floating {
+            self.morph = Spring::fixed(1.0, Instant::now());
+            false
+        } else {
+            self.morph.update(
+                if expanded { 1.0 } else { 0.0 },
+                if expanded { 24.0 } else { 18.0 },
+                Instant::now(),
+            )
+        };
+        let (tween, steady) = self.animation.update(c, media, hovered, pressed);
+        let pace = if moving || tween {
+            Pace::High
+        } else if steady {
+            Pace::Steady
+        } else {
+            Pace::Idle
+        };
+        self.cache.update_cover(media);
+        {
+            let mut surf = Surface::new(dib);
+            self.cache.draw(
+                &mut surf,
+                c,
+                media,
+                fonts,
+                size,
+                scale,
+                &self.animation,
+                self.morph.value,
+                &self.write,
+                None,
+            )?;
+        }
+        dib.present_alpha(hwnd, 255)?;
+        Ok(pace)
+    }
+}
