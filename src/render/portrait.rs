@@ -102,15 +102,12 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
         transform: (f32, f32, f32),
-        cover_zoom: f32,
         include_dynamic: bool,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-        let inset = COVER_SIZE * (1.0 - cover_zoom) * 0.5;
-        let edge = 12.0 + COVER_SIZE - inset;
-        let tile = area(12.0 + inset, 12.0 + inset, edge, edge);
-        let radius = COVER_RADIUS * s * cover_zoom;
-        let shade_top = tile.bottom - 40.0 * s * cover_zoom;
+        let tile = area(12.0, 12.0, 12.0 + COVER_SIZE, 12.0 + COVER_SIZE);
+        let radius = COVER_RADIUS * s;
+        let shade_top = tile.bottom - 40.0 * s;
         // Start the clip above the transparent stop so only its bottom corners affect the gradient.
         surf.fill_linear_gradient(
             rect(tile.left, shade_top - radius, tile.right, tile.bottom),
@@ -147,7 +144,7 @@ impl Cache {
             });
         }
         if let Some(title) = &self.title {
-            surf.draw_mask(&title.mask, title_box.left, title_box.top, title_box, tokens.fg, 1.0);
+            surf.draw_mask(&title.mask, title_box.left, title_box.top, title_box, tokens.fg, a.text_alpha);
             if media.is_some() {
                 let x = title_box.left + title.width + 8.0 * s;
                 let y = title_box.top + title.dot_offset;
@@ -183,7 +180,7 @@ impl Cache {
         }
         if let Some(artist) = &self.artist {
             let clip = area(12.0, 216.0, 180.0, 234.0);
-            surf.draw_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, 1.0);
+            surf.draw_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha);
         }
 
         if include_dynamic {

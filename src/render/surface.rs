@@ -754,6 +754,47 @@ impl<'a> Surface<'a> {
         }
     }
 
+    // Invert the image transform around the cover's center. The rounded aperture
+    // stays in destination space while the sampled square moves underneath it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blit_cover_layer(&mut self, img: &Image, tile: RectF, radius: f32,
+        scale: f32, angle: f32, shift: f32, alpha: f32, reveal: f32) {
+        if alpha <= 0.0 || reveal <= 0.0 || img.w == 0 || img.h == 0 { return; }
+        let q = self.xform_rect(tile);
+        let half = (q.right - q.left) * 0.5;
+        if half <= 0.0 { return; }
+        let rad = (radius * self.scale).clamp(0.0, half);
+        let cx = (q.left + q.right) * 0.5;
+        let cy = (q.top + q.bottom) * 0.5;
+        let (sin, cos) = angle.sin_cos();
+        let inv_sin = sin / scale;
+        let inv_cos = cos / scale;
+        let offset = shift * 2.0 * half;
+        let source_scale = (img.w.min(img.h) as f32) / (2.0 * half);
+        let opacity = self.opacity * alpha;
+        for py in (q.top.floor() as i32).max(self.clip.top)..(q.bottom.ceil() as i32).min(self.clip.bottom) {
+            let y = py as f32 + 0.5 - cy;
+            let shutter = (half * reveal - y.abs() + 0.5).clamp(0.0, 1.0);
+            if shutter <= 0.0 { continue; }
+            for px in (q.left.floor() as i32).max(self.clip.left)..(q.right.ceil() as i32).min(self.clip.right) {
+                let x = px as f32 + 0.5 - cx;
+                let d = rrect_sdf(x, y, 0.0, 0.0, half - rad, half - rad, rad);
+                let dx = x - offset;
+                let u = inv_cos * dx + inv_sin * y;
+                let v = -inv_sin * dx + inv_cos * y;
+                let edge = (half - u.abs().max(v.abs())) * scale + 0.5;
+                let cov = (0.5 - d).min(edge).min(shutter).clamp(0.0, 1.0);
+                let k = (opacity * cov * 255.0 + 0.5) as u32;
+                if k == 0 { continue; }
+                let sx = u * source_scale + (img.w as f32 - 1.0) * 0.5;
+                let sy = v * source_scale + (img.h as f32 - 1.0) * 0.5;
+                let (a, r, g, b) = sample_bilinear_premul(img, sx, sy);
+                let dst = &mut self.pixels[py as usize * self.w as usize + px as usize];
+                blend_premul_over(dst, div255(a*k), div255(r*k), div255(g*k), div255(b*k));
+            }
+        }
+    }
+
     pub(crate) fn blit_image_rect(&mut self, img: &Image, src: RectF, dst: RectF, opacity: f32) {
         let eff = (opacity * self.opacity).clamp(0.0, 1.0);
         if eff <= 0.0 || img.w == 0 || img.h == 0 {

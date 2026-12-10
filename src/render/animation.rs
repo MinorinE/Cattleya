@@ -1,5 +1,5 @@
 use super::layout::ControlButton;
-use crate::config::{CardStyle, Config};
+use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 
@@ -49,10 +49,10 @@ pub(crate) enum Pace {
 
 pub(super) struct Animation {
     last_sample: Instant,
-    track: Option<(String, String, String, String, u64, usize)>,
+    text: Option<(String, String)>,
+    text_start: Option<Instant>,
+    pub(super) text_alpha: f32,
     pub(super) playing: bool,
-    pub(super) cover: Spring,
-    pub(super) zoom: Spring,
     pub(super) dot: Spring,
     pub(super) glyph: Spring,
     pub(super) bar: Spring,
@@ -67,15 +67,21 @@ pub(super) struct Animation {
 }
 
 impl Animation {
+    pub(super) fn reset_text(&mut self) {
+        self.text = None;
+        self.text_start = None;
+        self.text_alpha = 1.0;
+    }
+
     pub(super) fn new() -> Self {
         let now = Instant::now();
         let fixed = |v| Spring::fixed(v, now);
         Self {
             last_sample: now,
-            track: None,
+            text: None,
+            text_start: None,
+            text_alpha: 1.0,
             playing: false,
-            cover: fixed(1.0),
-            zoom: fixed(1.0),
             dot: fixed(0.0),
             glyph: fixed(1.0),
             bar: fixed(0.0),
@@ -94,6 +100,7 @@ impl Animation {
         &mut self,
         c: &Config,
         media: Option<&MediaSnapshot>,
+        morph: f32,
         hover: Option<ControlButton>,
         press: Option<ControlButton>,
     ) -> (bool, bool) {
@@ -103,32 +110,24 @@ impl Animation {
         if let Some(value) = progress {
             self.progress = value;
         }
-        match media {
-            Some(m) => {
-                let changed = !self.track.as_ref().is_some_and(|(app, title, artist, album, cover, len)| {
-                    app == &m.app
-                        && title == &m.title
-                        && artist == &m.artist
-                        && album == &m.album
-                        && *cover == m.cover_hash
-                        && *len == m.cover_bytes.len()
-                });
-                if changed {
-                    self.track = Some((
-                        m.app.clone(),
-                        m.title.clone(),
-                        m.artist.clone(),
-                        m.album.clone(),
-                        m.cover_hash,
-                        m.cover_bytes.len(),
-                    ));
-                    if !m.cover_bytes.is_empty() {
-                        self.cover = Spring::fixed(0.0, now);
-                        self.zoom = Spring::fixed(0.97, now);
-                    }
-                }
+        let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
+        let visible = super::layout::smooth((morph - 0.60) / 0.40) > 0.001
+            || (island && 1.0 - super::layout::smooth(morph / 0.30) > 0.001);
+        if let Some(m) = media {
+            if !self.text.as_ref().is_some_and(|(title, artist)| title == &m.title && artist == &m.artist) {
+                self.text_start = (visible && self.text.is_some()).then_some(now);
+                self.text = Some((m.title.clone(), m.artist.clone()));
             }
-            None => self.track = None,
+        } else {
+            self.text = None;
+        }
+        if !visible || self.text.is_none() {
+            self.text_start = None;
+        }
+        let t = self.text_start.map_or(1.0, |start| (now.duration_since(start).as_secs_f32() / 0.160).min(1.0));
+        self.text_alpha = 1.0 - (1.0 - t).powi(3);
+        if t >= 1.0 {
+            self.text_start = None;
         }
         if playing != self.playing && media.is_some() {
             self.glyph = Spring::fixed(0.0, now);
@@ -136,8 +135,7 @@ impl Animation {
         self.playing = playing;
         let flag = |v: bool| if v { 1.0 } else { 0.0 };
         let steady = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
-        let mut tween = self.cover.update(1.0, 24.0, now);
-        tween |= self.zoom.update(1.0, 26.0, now);
+        let mut tween = self.text_start.is_some();
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
         tween |= self.bar.update(flag(progress.is_some() && c.progress_enabled), 30.0, now);

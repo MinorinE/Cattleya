@@ -1,6 +1,6 @@
 use crate::{
     config::{
-        color, CardStyle, Config, DockMode, FontPreset, FpsMode, Theme, MAX_ARTIST_SIZE,
+        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, Theme, MAX_ARTIST_SIZE,
         MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
         MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH, MIN_ARTIST_SIZE,
         MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_HEIGHT, MIN_ISLAND_WIDTH,
@@ -149,6 +149,7 @@ enum Key {
     Through,
     AlwaysOnTop,
     HideOnFullscreen,
+    Transition,
 }
 use Key::*;
 #[derive(Clone, Copy)]
@@ -182,7 +183,7 @@ macro_rules! row {
         }
     };
 }
-const ROWS: [Row; 33] = [
+const ROWS: [Row; 34] = [
     row!(Width, "画布宽度", 0, 0, 1, Number),
     row!(Height, "画布高度", 0, 0, 2, Number),
     row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),
@@ -216,11 +217,12 @@ const ROWS: [Row; 33] = [
     row!(Through, "鼠标穿透", 3, 4, 0, Switch),
     row!(AlwaysOnTop, "窗口置顶", 3, 5, 0, Switch),
     row!(HideOnFullscreen, "全屏时隐藏", 3, 6, 0, Switch),
+    row!(Transition, "封面转场", 0, 9, 0, Segments),
 ];
 impl Row {
     fn boxes(self) -> (Box2, Box2) {
         let (y, h) = if self.page == 0 {
-            (238. + 29. * self.line as f32, 25.)
+            (238. + 26. * self.line as f32, 25.)
         } else {
             (240. + 36. * self.line as f32, 28.)
         };
@@ -246,6 +248,7 @@ impl Key {
             ThemeKey => &Theme::LABELS,
             FontKey => &FontPreset::LABELS,
             Dock => DOCK_NAMES,
+            Transition => &CoverTransition::LABELS,
             Style => STYLE_NAMES,
             _ => FPS_NAMES,
         }
@@ -276,6 +279,7 @@ impl Key {
     }
     fn value(self, c: &Config) -> String {
         match self {
+            Transition => (c.cover_transition as usize).to_string(),
             Width => c.width.to_string(),
             Height => c.height.to_string(),
             Radius => c.corner_radius.to_string(),
@@ -356,6 +360,9 @@ impl Key {
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?;
                 c.apply_font_preset(preset);
+            }
+            Transition => {
+                c.cover_transition = *CoverTransition::ALL.get(v.parse::<usize>().map_err(|_| bad())?).ok_or_else(bad)?;
             }
             Style => {
                 c.card_style = *CardStyle::ALL
@@ -539,6 +546,7 @@ struct Ui {
     draft: Config,
     base: Config,
     preview_style: CardStyle,
+    alternate_cover: bool,
     raw: HashMap<Key, String>,
     error: Option<(Key, String)>,
     notice: String,
@@ -569,6 +577,7 @@ impl Ui {
         Self {
             base: c.clone(),
             preview_style: c.card_style,
+            alternate_cover: false,
             draft: c,
             raw: HashMap::new(),
             error: None,
@@ -1233,10 +1242,29 @@ unsafe fn popup(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui) -> Result<()
     Ok(())
 }
 
+// Two diagonal color studies keep the settings demonstration available without media.
+fn preview_cover(colors: [[u8; 3]; 4]) -> std::sync::Arc<[u8]> {
+    let mut bmp = [0u8; 70];
+    bmp[..2].copy_from_slice(b"BM");
+    bmp[2] = 70;
+    bmp[10] = 54;
+    bmp[14] = 40;
+    bmp[18] = 2;
+    bmp[22] = 2;
+    bmp[26] = 1;
+    bmp[28] = 24;
+    for (i, [r, g, b]) in colors.into_iter().enumerate() {
+        let offset = 54 + (i / 2) * 8 + (i % 2) * 3;
+        bmp[offset..offset + 3].copy_from_slice(&[b, g, r]);
+    }
+    std::sync::Arc::from(&bmp[..])
+}
+
 struct Graphics {
     canvas: Canvas,
     dib: Dib,
     sample: MediaSnapshot,
+    alternate: std::sync::Arc<[u8]>,
     desktop: Option<Image>,
     source: RectF,
     font_check: Option<(String, bool)>,
@@ -1260,13 +1288,14 @@ impl Graphics {
             title: "ヒッチコック".into(),
             artist: "ヨルシカ".into(),
             album: String::new(),
-            cover_bytes: std::sync::Arc::from([]),
-            cover_hash: 0,
+            cover_bytes: preview_cover([[35, 62, 76], [50, 95, 105], [89, 146, 157], [194, 204, 169]]),
+            cover_hash: 1,
         };
         Ok(Self {
             canvas,
             dib,
             sample,
+            alternate: preview_cover([[102, 37, 45], [205, 101, 72], [244, 189, 130], [63, 44, 71]]),
             desktop: None,
             source: RectF::default(),
             font_check: None,
@@ -1322,6 +1351,7 @@ impl Graphics {
             &mut surf,
             &mut self.canvas,
             &self.sample,
+            &self.alternate,
             &self.desktop,
             self.source,
             &mut self.font_check,
@@ -1344,6 +1374,7 @@ impl Graphics {
         surf: &mut Surface<'_>,
         g: &mut Canvas,
         sample: &MediaSnapshot,
+        alternate: &std::sync::Arc<[u8]>,
         desktop: &Option<Image>,
         source: RectF,
         font_check: &mut Option<(String, bool)>,
@@ -1561,12 +1592,14 @@ impl Graphics {
         // The first and last frames use the main renderer's exact premultiplied pixels.
         let live = 1. - smooth(t / 0.36);
         if (live < 1. || desktop.is_none()) && style_alpha > 0. {
+            let (_, current) = crate::smtc::latest_snapshot();
             let mut preview_media = sample.clone();
-            if let (_, Some(current)) = crate::smtc::latest_snapshot() {
-                if !current.cover_bytes.is_empty() {
-                    preview_media.cover_bytes = current.cover_bytes;
-                    preview_media.cover_hash = current.cover_hash;
-                }
+            if u.alternate_cover && !u.closing {
+                preview_media.cover_bytes = alternate.clone();
+                preview_media.cover_hash = 2;
+            } else if let Some(current) = current.as_ref().filter(|m| !m.cover_bytes.is_empty()) {
+                preview_media.cover_bytes = current.cover_bytes.clone();
+                preview_media.cover_hash = current.cover_hash;
             }
             let (dx, dy) = if t >= 1. && (p - goal).abs() < 1e-4 {
                 ((x * g.s).round(), (y * g.s).round())
@@ -1588,6 +1621,7 @@ impl Graphics {
                     m,
                     preview_dst,
                     &preview_media,
+                    current.as_ref(),
                 )
             });
             surf.set_opacity(1.);
@@ -1998,6 +2032,7 @@ impl Page {
     unsafe fn select_segment(&self, key: Key, index: usize) {
         let mut u = self.ui.borrow_mut();
         u.set(key, index.to_string());
+        if key == Transition { u.alternate_cover = !u.alternate_cover; }
         let result = match key {
             ThemeKey => {
                 let (bg, title, artist, accent) = u.draft.theme.preset_colors();
@@ -2266,6 +2301,7 @@ fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         ArtistColor => dst.artist_color = src.artist_color,
         Accent => dst.accent_color = src.accent_color,
         FontKey => dst.font = src.font,
+        Transition => dst.cover_transition = src.cover_transition,
         Style => dst.card_style = src.card_style,
         UiScale => dst.ui_scale = src.ui_scale,
         Family => dst.font_family = src.font_family.clone(),

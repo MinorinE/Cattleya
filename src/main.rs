@@ -238,7 +238,7 @@ unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
         RENDERER.with(|slot| {
             if let Ok(mut state) = slot.try_borrow_mut() {
                 if let Some(renderer) = state.as_mut() {
-                    renderer.clear_static_cache();
+                    renderer.suspend();
                 }
             }
         });
@@ -441,6 +441,11 @@ unsafe fn run() -> Result<()> {
 unsafe fn redraw(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() || settings::holds_main() {
         PACE.set(Pace::Idle);
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() { renderer.suspend(); }
+            }
+        });
         return sync_window_timer(hwnd);
     }
     let dpi = GetDpiForWindow(hwnd);
@@ -493,9 +498,9 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
             MORPH.set(renderer.morph());
             let pace = match &frame {
-                _ if FULLSCREEN_HIDDEN.get() => {
+                _ if FULLSCREEN_HIDDEN.get() || settings::holds_main() => {
                     // A fullscreen notification can arrive while paint holds the renderer.
-                    renderer.clear_static_cache();
+                    renderer.suspend();
                     Pace::Idle
                 }
                 Ok(_) if pending => Pace::High,
@@ -1298,6 +1303,15 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                         ControlButton::PlayPause => smtc::MediaCommand::PlayPause,
                         ControlButton::Next => smtc::MediaCommand::Next,
                     };
+                    if matches!(pressed, ControlButton::Previous | ControlButton::Next) {
+                        RENDERER.with(|slot| {
+                            if let Ok(mut state) = slot.try_borrow_mut() {
+                                if let Some(renderer) = state.as_mut() {
+                                    renderer.record_navigation(pressed == ControlButton::Previous);
+                                }
+                            }
+                        });
+                    }
                     WORKER.with(|slot| {
                         if let Some(worker) = slot.borrow().as_ref() { worker.command(command); }
                     });

@@ -6,7 +6,7 @@ mod text;
 mod theme;
 
 use crate::config::{
-    CardStyle, Config, DockMode, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH, MIN_HEIGHT,
+    CardStyle, Config, CoverTransition, DockMode, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH, MIN_HEIGHT,
     MIN_ISLAND_WIDTH, MIN_WIDTH,
 };
 use crate::smtc::{MediaSnapshot, Order};
@@ -315,12 +315,69 @@ fn dynamic_clears_corners(
     }
 }
 
+struct CoverFade {
+    old: Image,
+    style: CoverTransition,
+    direction: f32,
+    start: Instant,
+    progress: f32,
+}
+
+impl CoverFade {
+    fn advance(&mut self, now: Instant) -> bool {
+        let x = now.saturating_duration_since(self.start).as_secs_f32() / 0.300;
+        if x >= 1.0 { return false; }
+        // Invert the Bezier x coordinate before evaluating its y coordinate.
+        let (mut lo, mut hi) = (0.0, 1.0);
+        for _ in 0..16 {
+            let u = (lo + hi) * 0.5;
+            let v = 1.0 - u;
+            if 0.6 * v * u + u * u * u < x { lo = u; } else { hi = u; }
+        }
+        let u = if x == 0.0 { 0.0 } else { (lo + hi) * 0.5 };
+        let v = 1.0 - u;
+        self.progress = 2.4 * v * v * u + 3.0 * v * u * u + u * u * u;
+        true
+    }
+
+    fn draw(&self, surf: &mut Surface<'_>, new: &Image, tile: RectF, radius: f32) {
+        let p = self.progress;
+        let q = 1.0 - p;
+        let d = self.direction;
+        let mut layer = |img: &Image, scale, angle, shift, alpha, reveal| {
+            surf.blit_cover_layer(img, tile, radius, scale, angle, shift, alpha, reveal);
+        };
+        match self.style {
+            CoverTransition::Lens => {
+                layer(&self.old, 1.0 - 0.06*p, 0.0, 0.0, q, 1.0);
+                layer(new, 1.0 + 0.14*q, 0.0, 0.0, p, 1.0);
+            }
+            CoverTransition::Push => {
+                layer(&self.old, 1.0, 0.0, -0.6*p*d, 1.0 - 0.8*p, 1.0);
+                layer(new, 1.0, 0.0, q*d, 1.0, 1.0);
+            }
+            CoverTransition::Swap => {
+                let angle = std::f32::consts::FRAC_PI_4 * d;
+                layer(&self.old, 1.0 - 0.28*p, -angle*p, 0.0, q, 1.0);
+                layer(new, 1.0 - 0.28*q, angle*q, 0.0, p, 1.0);
+            }
+            CoverTransition::Shutter => {
+                layer(&self.old, 1.0, 0.0, 0.0, 1.0 - 0.5*p, 1.0);
+                layer(new, 1.0, 0.0, 0.0, 1.0, p);
+            }
+        }
+    }
+}
+
 struct Cache {
     island_title: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
     cover_id: Option<CoverId>,
+    attempted_cover: Option<CoverId>,
     cover: Option<Image>,
+    fade: Option<CoverFade>,
+    previous_click: Option<Instant>,
     ambient: Option<ThemePalette>,
     static_base: Option<StaticBase>,
 }
@@ -332,7 +389,10 @@ impl Cache {
             title: None,
             artist: None,
             cover_id: None,
+            attempted_cover: None,
             cover: None,
+            fade: None,
+            previous_click: None,
             ambient: None,
             static_base: None,
         }
@@ -401,24 +461,40 @@ impl Cache {
         Ok(Image { w, h, pixels })
     }
 
-    unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>) {
-        let cover = media.filter(|m| !m.cover_bytes.is_empty());
-        let id = cover.map(CoverId::of);
-        if self.cover_id == id {
+    unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>, style: CoverTransition, animate: bool, now: Instant) {
+        let Some(m) = media.filter(|m| !m.cover_bytes.is_empty()) else {
+            self.cover = None;
+            self.cover_id = None;
+            self.attempted_cover = None;
+            self.ambient = None;
+            self.fade = None;
+            if media.is_none() { self.previous_click = None; }
             return;
-        }
-        self.cover = None;
-        self.ambient = None;
-        if let Some(m) = cover {
-            match Self::decode(&m.cover_bytes) {
-                Ok(decoded) => {
-                    self.ambient = Some(extract_ambient(&decoded));
-                    self.cover = Some(decoded);
-                }
-                Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
+        };
+        // Metadata and thumbnail notifications can arrive in different snapshots.
+        let id = Some(CoverId::of(m));
+        if self.attempted_cover == id { return; }
+        self.attempted_cover = id;
+        if self.cover_id == id { return; }
+        match Self::decode(&m.cover_bytes) {
+            Ok(decoded) => {
+                let previous = self.previous_click.take().is_some_and(|click|
+                    now.saturating_duration_since(click).as_millis() < 2500);
+                self.ambient = Some(extract_ambient(&decoded));
+                self.fade = self.cover.replace(decoded).filter(|_| animate).map(|old| CoverFade {
+                    old, style, direction: if previous { -1.0 } else { 1.0 },
+                    start: Instant::now(), progress: 0.0,
+                });
+                self.cover_id = id;
             }
+            Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
         }
-        self.cover_id = id;
+    }
+
+    fn advance_cover(&mut self, now: Instant) -> bool {
+        if self.fade.as_mut().is_some_and(|fade| fade.advance(now)) { return true; }
+        self.fade = None;
+        false
     }
 
     fn target_theme(&self, c: &Config) -> ThemePalette {
@@ -459,9 +535,7 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
     ) -> Result<()> {
-        let has_cover = self.cover.is_some()
-            && !media.cover_bytes.is_empty()
-            && self.cover_id == Some(CoverId::of(media));
+        let has_cover = self.cover.is_some();
         let key = StaticKey {
             dib_w: dib_size.cx,
             dib_h: dib_size.cy,
@@ -484,8 +558,8 @@ impl Cache {
             artist: media.artist.as_str(),
             app: media.app.as_str(),
             has_cover,
-            cover_hash: if has_cover { media.cover_hash } else { 0 },
-            cover_len: if has_cover { media.cover_bytes.len() } else { 0 },
+            cover_hash: self.cover_id.map_or(0, |id| id.hash),
+            cover_len: self.cover_id.map_or(0, |id| id.len),
             order_mode: a.order,
             order_enabled: media.order.next().is_some(),
         };
@@ -694,17 +768,13 @@ impl Cache {
         let tile = rect(pad, top, pad + side, top + side);
         let stroke_width = if portrait { s * slot.k } else { 1.0 };
         let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
-        let cover = self.cover.as_ref().filter(|_| {
-            media.is_some_and(|m| !m.cover_bytes.is_empty() && self.cover_id == Some(CoverId::of(m)))
-        });
-        let zoom = cover.map_or(1.0, |_| a.zoom.value);
-        if let Some(cover) = cover {
-            let inset = (side - side * zoom) * 0.5;
-            let inset = if portrait { inset } else { inset.round() };
-            let dst = rect(pad + inset, top + inset, pad + side - inset, top + side - inset);
-            let cr = r * zoom;
-            surf.blit_cover(cover, dst, cr, a.cover.value);
-            surf.stroke_rounded_rect_width(dst, cr, tokens.ln.rgb, cover_line_alpha, stroke_width);
+        if let Some(cover) = &self.cover {
+            if let Some(fade) = &self.fade {
+                fade.draw(surf, cover, tile, r);
+            } else {
+                surf.blit_cover(cover, tile, r, 1.0);
+            }
+            surf.stroke_rounded_rect_width(tile, r, tokens.ln.rgb, cover_line_alpha, stroke_width);
         } else {
             surf.fill_rounded_rect(tile, r, tokens.fg, 0.05);
             if portrait {
@@ -745,7 +815,7 @@ impl Cache {
                         ty,
                         rect(tx, ty, right, ty + title_h),
                         tokens.fg,
-                        ac,
+                        ac * a.text_alpha,
                     );
                 }
             }
@@ -813,7 +883,6 @@ impl Cache {
                     a,
                     write,
                     transform,
-                    zoom,
                     include_dynamic,
                 ),
             }
@@ -822,7 +891,7 @@ impl Cache {
         };
         surf.reset_transform();
         surf.set_opacity(1.0);
-        if ae > 0.001 && apply_mask {
+        if apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(bounds, radius, island_top);
         }
         result
@@ -913,7 +982,7 @@ impl Cache {
                     artist_top,
                     rect(left, artist_top, right, artist_bottom),
                     tokens.mut_fg,
-                    1.0,
+                    a.text_alpha,
                 );
             }
         }
@@ -924,7 +993,7 @@ impl Cache {
                 title_top,
                 rect(left, title_top, left + room, title_top + title_h),
                 tokens.fg,
-                1.0,
+                a.text_alpha,
             );
             if media.is_some() {
                 let px = left + title.width + 10.0 * s;
@@ -1159,6 +1228,7 @@ impl PreviewSteadyKey<&'_ str> {
 
 struct PreviewState {
     theme: ThemeAnimator,
+    live_palette: Option<(CoverId, Option<ThemePalette>)>,
     cache: Cache,
     fonts: Option<Fonts>,
     layer: Image,
@@ -1169,6 +1239,7 @@ impl PreviewState {
     fn new() -> Self {
         Self {
             theme: ThemeAnimator::new(),
+            live_palette: None,
             cache: Cache::new(),
             fonts: None,
             layer: Image {
@@ -1270,6 +1341,7 @@ unsafe fn ensure_fonts_for(
 }
 
 pub(crate) struct Renderer {
+    suspended: bool,
     animation: Animation,
     morph: Spring,
     theme: ThemeAnimator,
@@ -1299,6 +1371,7 @@ impl Renderer {
             w!("Segoe MDL2 Assets")
         };
         Ok(Self {
+            suspended: false,
             animation: Animation::new(),
             morph: Spring::fixed(initial, Instant::now()),
             theme: ThemeAnimator::new(),
@@ -1333,7 +1406,7 @@ impl Renderer {
     }
 
     pub(crate) unsafe fn finish_theme_preview(&mut self, c: &Config, media: Option<&MediaSnapshot>) {
-        self.cache.update_cover(media);
+        self.cache.update_cover(media, c.cover_transition, false, Instant::now());
         let target = self.cache.target_theme(c);
         if let Some(preview) = self.preview.as_mut() {
             if preview.theme.targets(target) {
@@ -1391,6 +1464,7 @@ impl Renderer {
         m: f32,
         dst: RectF,
         sample: &MediaSnapshot,
+        live: Option<&MediaSnapshot>,
     ) -> Result<bool> {
         if !render_scale.is_finite() || render_scale <= 0.0 {
             return Ok(false);
@@ -1404,15 +1478,35 @@ impl Renderer {
             c,
             render_scale,
         )?;
-        preview.cache.update_cover(Some(sample));
-        let target = preview.cache.target_theme(c);
-        let theme_moving = preview.theme.update(target, Instant::now());
+        let now = Instant::now();
+        preview.cache.update_cover(Some(sample), c.cover_transition, true, now);
+        let cover_moving = preview.cache.advance_cover(now);
+        let target = if c.theme == Theme::Ambient {
+            if let Some(live) = live.filter(|m| !m.cover_bytes.is_empty()) {
+                let id = CoverId::of(live);
+                if !preview.live_palette.is_some_and(|(cached, _)| cached == id) {
+                    let palette = if preview.cache.cover_id == Some(id) {
+                        preview.cache.ambient
+                    } else {
+                        Cache::decode(&live.cover_bytes).ok().as_ref().map(extract_ambient)
+                    };
+                    preview.live_palette = Some((id, palette));
+                }
+            } else {
+                preview.live_palette = None;
+            }
+            preview.live_palette.and_then(|(_, palette)| palette)
+                .unwrap_or(ThemePalette::preset(Theme::Graphite))
+        } else {
+            preview.cache.target_theme(c)
+        };
+        let theme_moving = preview.theme.update(target, now);
         let tokens = preview.theme.tokens();
         let card = card_rect(c, m, render_scale);
         let lw = (card.right - card.left).max(0);
         let lh = (card.bottom - card.top).max(0);
         if lw == 0 || lh == 0 {
-            return Ok(theme_moving);
+            return Ok(theme_moving || cover_moving);
         }
         let Some(count) = check_dib_budget(SIZE { cx: lw, cy: lh }, MAX_CARD_DIB_BYTES) else {
             return Err(Error::new(E_INVALIDARG, "Preview layer exceeds budget"));
@@ -1445,7 +1539,7 @@ impl Renderer {
             layer_w: lw as u32,
             layer_h: lh as u32,
         };
-        let hit = preview
+        let hit = !cover_moving && !theme_moving && preview
             .steady_key
             .as_ref()
             .is_some_and(|cached| cached.as_borrowed() == key)
@@ -1494,11 +1588,25 @@ impl Renderer {
                 &self.write,
                 Some((-card.left as f32, -card.top as f32)),
             )?;
-            preview.steady_key = Some(key.into_owned());
+            if !cover_moving && !theme_moving {
+                preview.steady_key = Some(key.into_owned());
+            }
         }
         let source = rect(0.0, 0.0, preview.layer.w as f32, preview.layer.h as f32);
         surf.blit_image_rect(&preview.layer, source, dst, 1.0);
-        Ok(theme_moving)
+        Ok(theme_moving || cover_moving)
+    }
+
+    pub(crate) fn suspend(&mut self) {
+        self.suspended = true;
+        self.cache.fade = None;
+        self.cache.previous_click = None;
+        self.animation.reset_text();
+        self.clear_static_cache();
+    }
+
+    pub(crate) fn record_navigation(&mut self, previous: bool) {
+        self.cache.previous_click = previous.then(Instant::now);
     }
 
     pub fn clear_static_cache(&mut self) {
@@ -1517,7 +1625,9 @@ impl Renderer {
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
         let now = Instant::now();
-        self.cache.update_cover(media);
+        self.cache.update_cover(media, c.cover_transition, !self.suspended, now);
+        self.suspended = false;
+        let cover_moving = self.cache.advance_cover(now);
         let target = self.cache.target_theme(c);
         let theme_moving = self.theme.update(target, now);
         let tokens = self.theme.tokens();
@@ -1531,8 +1641,8 @@ impl Renderer {
                 now,
             )
         };
-        let (tween, steady) = self.animation.update(c, media, hovered, pressed);
-        let pace = if moving || tween || theme_moving {
+        let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
+        let pace = if moving || tween || theme_moving || cover_moving {
             Pace::High
         } else if steady {
             Pace::Steady
@@ -1545,8 +1655,6 @@ impl Renderer {
                 && hovered.is_none()
                 && pressed.is_none()
                 && self.morph.value == 1.0
-                && self.animation.cover.value == 1.0
-                && self.animation.zoom.value == 1.0
                 && self.animation.dot.value == 1.0
                 && self.animation.glyph.value == 1.0
                 && self.animation.order_mix.value == 1.0
