@@ -5,7 +5,10 @@ mod surface;
 mod text;
 mod theme;
 
-use crate::config::{CardStyle, Config, DockMode, Theme};
+use crate::config::{
+    CardStyle, Config, DockMode, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH, MIN_HEIGHT,
+    MIN_ISLAND_WIDTH, MIN_WIDTH,
+};
 use crate::smtc::{MediaSnapshot, Order};
 use std::time::Instant;
 use windows::core::{w, Error, Result, HSTRING, PCWSTR};
@@ -16,12 +19,15 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use self::animation::Animation;
 use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, scaled_size, smooth};
-use self::surface::lerp_rgb;
+use self::surface::{check_dib_budget, lerp_rgb, MAX_CARD_DIB_BYTES};
 use self::text::{font, Fonts};
 use self::theme::{extract_ambient, ThemeAnimator};
 
 pub(crate) use self::animation::{Pace, Spring};
-pub(crate) use self::layout::{card_radius, card_rect, effective_scale, hit_test, in_resize_grip, physical_size, PILL_HEIGHT, TASKBAR_HEIGHT, ControlButton, ControlHit};
+pub(crate) use self::layout::{
+    card_radius, card_rect, card_size_within_budget, effective_scale, hit_test, in_resize_grip,
+    physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+};
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, resolve_font_family, GlyphMask};
 pub(crate) use self::theme::ThemePalette;
@@ -459,9 +465,9 @@ impl Cache {
         let key = StaticKey {
             dib_w: dib_size.cx,
             dib_h: dib_size.cy,
-            width: c.width.max(176),
-            height: c.height.max(96),
-            island_width: c.island_width.clamp(176, 300),
+            width: c.width.clamp(MIN_WIDTH, MAX_WIDTH),
+            height: c.height.clamp(MIN_HEIGHT, MAX_HEIGHT),
+            island_width: c.island_width.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH),
             scale_bits: s.to_bits(),
             dock_mode: c.dock_mode,
             card_style: c.card_style,
@@ -542,17 +548,27 @@ impl Cache {
                 .take()
                 .map(|b| b.pixels)
                 .unwrap_or_default();
-            if pixels.len() == src.len() {
+            let cloned = if pixels.len() == src.len() {
                 pixels.copy_from_slice(src);
+                true
             } else {
-                pixels = src.to_vec();
+                pixels.clear();
+                if pixels.capacity() >= src.len() || pixels.try_reserve_exact(src.len()).is_ok() {
+                    pixels.extend_from_slice(src);
+                    true
+                } else {
+                    crate::log(format_args!("WARN steady static base allocation skipped"));
+                    false
+                }
+            };
+            if cloned {
+                self.static_base = Some(StaticBase {
+                    key: key.into_owned(),
+                    pixels,
+                    controls_dynamic,
+                    masked,
+                });
             }
-            self.static_base = Some(StaticBase {
-                key: key.into_owned(),
-                pixels,
-                controls_dynamic,
-                masked,
-            });
             (controls_dynamic, masked)
         };
 
@@ -1057,15 +1073,210 @@ fn draw_controls(
     }
 }
 
+#[derive(PartialEq)]
+struct PreviewSteadyKey<S> {
+    width: i32,
+    height: i32,
+    island_width: i32,
+    dock_mode: DockMode,
+    card_style: CardStyle,
+    corner_radius_bits: u32,
+    palette: ThemePalette,
+    bg_alpha: u8,
+    font_family: S,
+    title_size_bits: u32,
+    artist_size_bits: u32,
+    spectrum_enabled: bool,
+    progress_enabled: bool,
+    render_scale_bits: u32,
+    morph_bits: u32,
+    has_cover: bool,
+    cover_hash: u64,
+    cover_len: usize,
+    title: S,
+    artist: S,
+    layer_w: u32,
+    layer_h: u32,
+}
+
+impl PreviewSteadyKey<String> {
+    fn as_borrowed(&self) -> PreviewSteadyKey<&'_ str> {
+        PreviewSteadyKey {
+            width: self.width,
+            height: self.height,
+            island_width: self.island_width,
+            dock_mode: self.dock_mode,
+            card_style: self.card_style,
+            corner_radius_bits: self.corner_radius_bits,
+            palette: self.palette,
+            bg_alpha: self.bg_alpha,
+            font_family: self.font_family.as_str(),
+            title_size_bits: self.title_size_bits,
+            artist_size_bits: self.artist_size_bits,
+            spectrum_enabled: self.spectrum_enabled,
+            progress_enabled: self.progress_enabled,
+            render_scale_bits: self.render_scale_bits,
+            morph_bits: self.morph_bits,
+            has_cover: self.has_cover,
+            cover_hash: self.cover_hash,
+            cover_len: self.cover_len,
+            title: self.title.as_str(),
+            artist: self.artist.as_str(),
+            layer_w: self.layer_w,
+            layer_h: self.layer_h,
+        }
+    }
+}
+
+impl PreviewSteadyKey<&'_ str> {
+    fn into_owned(self) -> PreviewSteadyKey<String> {
+        PreviewSteadyKey {
+            width: self.width,
+            height: self.height,
+            island_width: self.island_width,
+            dock_mode: self.dock_mode,
+            card_style: self.card_style,
+            corner_radius_bits: self.corner_radius_bits,
+            palette: self.palette,
+            bg_alpha: self.bg_alpha,
+            font_family: self.font_family.to_owned(),
+            title_size_bits: self.title_size_bits,
+            artist_size_bits: self.artist_size_bits,
+            spectrum_enabled: self.spectrum_enabled,
+            progress_enabled: self.progress_enabled,
+            render_scale_bits: self.render_scale_bits,
+            morph_bits: self.morph_bits,
+            has_cover: self.has_cover,
+            cover_hash: self.cover_hash,
+            cover_len: self.cover_len,
+            title: self.title.to_owned(),
+            artist: self.artist.to_owned(),
+            layer_w: self.layer_w,
+            layer_h: self.layer_h,
+        }
+    }
+}
+
+struct PreviewState {
+    theme: ThemeAnimator,
+    cache: Cache,
+    fonts: Option<Fonts>,
+    layer: Image,
+    steady_key: Option<PreviewSteadyKey<String>>,
+}
+
+impl PreviewState {
+    fn new() -> Self {
+        Self {
+            theme: ThemeAnimator::new(),
+            cache: Cache::new(),
+            fonts: None,
+            layer: Image {
+                w: 0,
+                h: 0,
+                pixels: Vec::new(),
+            },
+            steady_key: None,
+        }
+    }
+}
+
+unsafe fn ensure_fonts_for(
+    write: &IDWriteFactory2,
+    icon_family: PCWSTR,
+    slot: &mut Option<Fonts>,
+    cache: &mut Cache,
+    c: &Config,
+    scale: f32,
+) -> Result<()> {
+    let scale_bits = scale.to_bits();
+    let (title_size, artist_size) = match c.card_style {
+        CardStyle::Horizontal => (c.title_size, c.artist_size),
+        CardStyle::Portrait => (portrait::TITLE_SIZE, portrait::ARTIST_SIZE),
+    };
+    let sizes = (title_size.to_bits(), artist_size.to_bits());
+    let requested = c.effective_font_family();
+    if slot
+        .as_ref()
+        .map(|f| (f.scale_bits, f.requested.as_str(), f.sizes))
+        != Some((scale_bits, requested, sizes))
+    {
+        cache.clear_text();
+        cache.clear_static_base();
+        let (resolved, _) = resolve_font_family(write, requested)?;
+        let name = HSTRING::from(resolved.as_str());
+        let family = PCWSTR(name.as_ptr());
+        let title = font(
+            write,
+            family,
+            title_size * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+        )?;
+        let artist = font(
+            write,
+            family,
+            artist_size * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        )?;
+        let main_fmt = font(
+            write,
+            icon_family,
+            20.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let note_fmt = font(
+            write,
+            icon_family,
+            24.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let icon_fmt = font(
+            write,
+            icon_family,
+            16.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let btn = 32.0 * scale;
+        let icon = |symbol: &str| rasterize_text(write, symbol, &icon_fmt, btn, btn);
+        let favorite_mask = icon("\u{EB51}")?;
+        let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
+        let prev_mask = rasterize_text(write, "\u{E892}", &icon_fmt, btn, btn)?;
+        let next_mask = rasterize_text(write, "\u{E893}", &icon_fmt, btn, btn)?;
+        let play_mask = rasterize_text(write, "\u{E768}", &main_fmt, btn, btn)?;
+        let pause_mask = rasterize_text(write, "\u{E769}", &main_fmt, btn, btn)?;
+        let note_mask = rasterize_text(write, "\u{E8D6}", &note_fmt, 72.0 * scale, 72.0 * scale)?;
+        *slot = Some(Fonts {
+            scale_bits,
+            requested: requested.to_owned(),
+            family: resolved,
+            sizes,
+            title,
+            artist,
+            favorite_mask,
+            order_masks,
+            prev_mask,
+            next_mask,
+            play_mask,
+            pause_mask,
+            note_mask,
+        });
+    }
+    Ok(())
+}
+
 pub(crate) struct Renderer {
     animation: Animation,
     morph: Spring,
     theme: ThemeAnimator,
-    preview_theme: ThemeAnimator,
     cache: Cache,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
-    preview_layer: Image,
+    preview: Option<PreviewState>,
     icon_family: PCWSTR,
     write: IDWriteFactory2,
     _apartment: Apartment,
@@ -1091,11 +1302,10 @@ impl Renderer {
             animation: Animation::new(),
             morph: Spring::fixed(initial, Instant::now()),
             theme: ThemeAnimator::new(),
-            preview_theme: ThemeAnimator::new(),
             cache: Cache::new(),
             dib: None,
             fonts: None,
-            preview_layer: Image { w: 0, h: 0, pixels: Vec::new() },
+            preview: None,
             icon_family,
             write,
             _apartment: apartment,
@@ -1112,16 +1322,26 @@ impl Renderer {
     }
 
     pub(crate) fn reset_preview_theme(&mut self) {
-        self.preview_theme.reset();
+        if let Some(preview) = self.preview.as_mut() {
+            preview.theme.reset();
+            preview.steady_key = None;
+        }
+    }
+
+    pub(crate) fn release_preview(&mut self) {
+        self.preview = None;
     }
 
     pub(crate) unsafe fn finish_theme_preview(&mut self, c: &Config, media: Option<&MediaSnapshot>) {
         self.cache.update_cover(media);
         let target = self.cache.target_theme(c);
-        if self.preview_theme.targets(target) {
-            self.theme = self.preview_theme;
+        if let Some(preview) = self.preview.as_mut() {
+            if preview.theme.targets(target) {
+                self.theme = preview.theme;
+            }
+            preview.theme.reset();
+            preview.steady_key = None;
         }
-        self.reset_preview_theme();
         self.cache.clear_static_base();
     }
 
@@ -1133,97 +1353,33 @@ impl Renderer {
         self.icon_family
     }
 
-    pub(crate) unsafe fn snapshot(&self) -> Result<Image> {
+    pub(crate) unsafe fn snapshot_rect(&self, src: RECT) -> Result<Image> {
         let dib = self.dib.as_ref().ok_or(E_FAIL)?;
-        let len = (dib.size.cx as usize) * (dib.size.cy as usize);
-        let pixels = std::slice::from_raw_parts(dib.pixels, len).to_vec();
+        let x0 = src.left.clamp(0, dib.size.cx);
+        let y0 = src.top.clamp(0, dib.size.cy);
+        let x1 = src.right.clamp(x0, dib.size.cx);
+        let y1 = src.bottom.clamp(y0, dib.size.cy);
+        let w = (x1 - x0) as usize;
+        let h = (y1 - y0) as usize;
+        if w == 0 || h == 0 {
+            return Err(Error::new(E_INVALIDARG, "Empty snapshot rect"));
+        }
+        let count = w.checked_mul(h).ok_or(E_OUTOFMEMORY)?;
+        let mut pixels = Vec::new();
+        pixels
+            .try_reserve_exact(count)
+            .map_err(|_| Error::from(E_OUTOFMEMORY))?;
+        let stride = dib.size.cx as usize;
+        let all = std::slice::from_raw_parts(dib.pixels, stride * dib.size.cy as usize);
+        for y in y0 as usize..y1 as usize {
+            let row = &all[y * stride + x0 as usize..y * stride + x1 as usize];
+            pixels.extend_from_slice(row);
+        }
         Ok(Image {
-            w: dib.size.cx as u32,
-            h: dib.size.cy as u32,
+            w: w as u32,
+            h: h as u32,
             pixels,
         })
-    }
-
-    unsafe fn ensure_fonts(&mut self, c: &Config, scale: f32) -> Result<()> {
-        let scale_bits = scale.to_bits();
-        let (title_size, artist_size) = match c.card_style {
-            CardStyle::Horizontal => (c.title_size, c.artist_size),
-            CardStyle::Portrait => (portrait::TITLE_SIZE, portrait::ARTIST_SIZE),
-        };
-        let sizes = (title_size.to_bits(), artist_size.to_bits());
-        let requested = c.effective_font_family();
-        if self
-            .fonts
-            .as_ref()
-            .map(|f| (f.scale_bits, f.requested.as_str(), f.sizes))
-            != Some((scale_bits, requested, sizes))
-        {
-            self.cache.clear_text();
-            self.cache.clear_static_base();
-            let (resolved, _) = resolve_font_family(&self.write, requested)?;
-            let name = HSTRING::from(resolved.as_str());
-            let family = PCWSTR(name.as_ptr());
-            let title = font(
-                &self.write,
-                family,
-                title_size * scale,
-                DWRITE_FONT_WEIGHT_SEMI_BOLD,
-                false,
-            )?;
-            let artist = font(
-                &self.write,
-                family,
-                artist_size * scale,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                false,
-            )?;
-            let main_fmt = font(
-                &self.write,
-                self.icon_family,
-                20.0 * scale,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                true,
-            )?;
-            let note_fmt = font(
-                &self.write,
-                self.icon_family,
-                24.0 * scale,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                true,
-            )?;
-            let icon_fmt = font(
-                &self.write,
-                self.icon_family,
-                16.0 * scale,
-                DWRITE_FONT_WEIGHT_NORMAL,
-                true,
-            )?;
-            let btn = 32.0 * scale;
-            let icon = |symbol: &str| rasterize_text(&self.write, symbol, &icon_fmt, btn, btn);
-            let favorite_mask = icon("\u{EB51}")?;
-            let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
-            let prev_mask = rasterize_text(&self.write, "\u{E892}", &icon_fmt, btn, btn)?;
-            let next_mask = rasterize_text(&self.write, "\u{E893}", &icon_fmt, btn, btn)?;
-            let play_mask = rasterize_text(&self.write, "\u{E768}", &main_fmt, btn, btn)?;
-            let pause_mask = rasterize_text(&self.write, "\u{E769}", &main_fmt, btn, btn)?;
-            let note_mask = rasterize_text(&self.write, "\u{E8D6}", &note_fmt, 72.0 * scale, 72.0 * scale)?;
-            self.fonts = Some(Fonts {
-                scale_bits,
-                requested: requested.to_owned(),
-                family: resolved,
-                sizes,
-                title,
-                artist,
-                favorite_mask,
-                order_masks,
-                prev_mask,
-                next_mask,
-                play_mask,
-                pause_mask,
-                note_mask,
-            });
-        }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -1231,58 +1387,117 @@ impl Renderer {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
-        s: f32,
+        render_scale: f32,
         m: f32,
-        x: f32,
-        y: f32,
+        dst: RectF,
         sample: &MediaSnapshot,
     ) -> Result<bool> {
-        self.cache.clear_static_base();
-        self.ensure_fonts(c, s)?;
-        self.cache.update_cover(Some(sample));
-        let target = self.cache.target_theme(c);
-        let theme_moving = self.preview_theme.update(target, Instant::now());
-        let tokens = self.preview_theme.tokens();
-        let mut a = Animation::new();
-        a.playing = true;
-        a.dot.value = 1.0;
-        a.progress = 0.42;
-        a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
-        a.cover_shade.value = if c.spectrum_enabled { 1.0 } else { 0.0 };
-        for (band, height) in a
-            .bands
-            .iter_mut()
-            .zip([6., 10., 14., 8., 18., 12., 5., 9., 15., 7., 11., 4.])
-        {
-            band.value = height;
+        if !render_scale.is_finite() || render_scale <= 0.0 {
+            return Ok(false);
         }
-        // Mask the preview on transparent pixels before compositing over the settings page.
-        let card = card_rect(c, m, s);
-        let clip = surf.bounds();
-        let left = ((x + card.left as f32).floor() as i32).max(clip.left);
-        let top = ((y + card.top as f32).floor() as i32).max(clip.top);
-        let right = ((x + card.right as f32).ceil() as i32).min(clip.right);
-        let bottom = ((y + card.bottom as f32).ceil() as i32).min(clip.bottom);
-        if left >= right || top >= bottom { return Ok(theme_moving); }
-        let layer = &mut self.preview_layer;
-        layer.w = (right - left) as u32;
-        layer.h = (bottom - top) as u32;
-        layer.pixels.resize(layer.w as usize * layer.h as usize, 0);
-        layer.pixels.fill(0);
-        self.cache.draw(
-            &mut Surface::from_image(layer),
-            c,
-            &tokens,
-            Some(sample),
-            self.fonts.as_ref().ok_or(E_FAIL)?,
-            s,
-            &a,
-            m,
+        let preview = self.preview.get_or_insert_with(PreviewState::new);
+        ensure_fonts_for(
             &self.write,
-            Some((x - left as f32, y - top as f32)),
+            self.icon_family,
+            &mut preview.fonts,
+            &mut preview.cache,
+            c,
+            render_scale,
         )?;
-        let source = rect(0.0, 0.0, layer.w as f32, layer.h as f32);
-        surf.blit_image_rect(layer, source, rect(left as f32, top as f32, right as f32, bottom as f32), 1.0);
+        preview.cache.update_cover(Some(sample));
+        let target = preview.cache.target_theme(c);
+        let theme_moving = preview.theme.update(target, Instant::now());
+        let tokens = preview.theme.tokens();
+        let card = card_rect(c, m, render_scale);
+        let lw = (card.right - card.left).max(0);
+        let lh = (card.bottom - card.top).max(0);
+        if lw == 0 || lh == 0 {
+            return Ok(theme_moving);
+        }
+        let Some(count) = check_dib_budget(SIZE { cx: lw, cy: lh }, MAX_CARD_DIB_BYTES) else {
+            return Err(Error::new(E_INVALIDARG, "Preview layer exceeds budget"));
+        };
+        let fonts = preview.fonts.as_ref().ok_or(E_FAIL)?;
+        let has_cover = preview.cache.cover.is_some()
+            && !sample.cover_bytes.is_empty()
+            && preview.cache.cover_id == Some(CoverId::of(sample));
+        let key = PreviewSteadyKey {
+            width: c.width.clamp(MIN_WIDTH, MAX_WIDTH),
+            height: c.height.clamp(MIN_HEIGHT, MAX_HEIGHT),
+            island_width: c.island_width.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH),
+            dock_mode: c.dock_mode,
+            card_style: c.card_style,
+            corner_radius_bits: c.corner_radius.to_bits(),
+            palette: tokens,
+            bg_alpha: c.bg_alpha,
+            font_family: fonts.family.as_str(),
+            title_size_bits: c.title_size.to_bits(),
+            artist_size_bits: c.artist_size.to_bits(),
+            spectrum_enabled: c.spectrum_enabled,
+            progress_enabled: c.progress_enabled,
+            render_scale_bits: render_scale.to_bits(),
+            morph_bits: m.to_bits(),
+            has_cover,
+            cover_hash: if has_cover { sample.cover_hash } else { 0 },
+            cover_len: if has_cover { sample.cover_bytes.len() } else { 0 },
+            title: sample.title.as_str(),
+            artist: sample.artist.as_str(),
+            layer_w: lw as u32,
+            layer_h: lh as u32,
+        };
+        let hit = preview
+            .steady_key
+            .as_ref()
+            .is_some_and(|cached| cached.as_borrowed() == key)
+            && preview.layer.w == lw as u32
+            && preview.layer.h == lh as u32
+            && preview.layer.pixels.len() == count;
+        if !hit {
+            preview.steady_key = None;
+            let mut a = Animation::new();
+            a.playing = true;
+            a.dot.value = 1.0;
+            a.progress = 0.42;
+            a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
+            a.cover_shade.value = if c.spectrum_enabled { 1.0 } else { 0.0 };
+            for (band, height) in a
+                .bands
+                .iter_mut()
+                .zip([6., 10., 14., 8., 18., 12., 5., 9., 15., 7., 11., 4.])
+            {
+                band.value = height;
+            }
+            let layer = &mut preview.layer;
+            layer.w = lw as u32;
+            layer.h = lh as u32;
+            if layer.pixels.len() != count {
+                layer.pixels.clear();
+                if layer.pixels.capacity() < count {
+                    layer
+                        .pixels
+                        .try_reserve_exact(count)
+                        .map_err(|_| Error::from(E_OUTOFMEMORY))?;
+                }
+                layer.pixels.resize(count, 0);
+            } else {
+                layer.pixels.fill(0);
+            }
+            preview.cache.draw(
+                &mut Surface::from_image(layer),
+                c,
+                &tokens,
+                Some(sample),
+                fonts,
+                render_scale,
+                &a,
+                m,
+                &self.write,
+                Some((-card.left as f32, -card.top as f32)),
+            )?;
+            preview.steady_key = Some(key.into_owned());
+        }
+        let source = rect(0.0, 0.0, preview.layer.w as f32, preview.layer.h as f32);
+        surf.blit_image_rect(&preview.layer, source, dst, 1.0);
         Ok(theme_moving)
     }
 
@@ -1348,10 +1563,18 @@ impl Renderer {
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
         if self.dib.as_ref().map(|d| d.size) != Some(size) {
+            let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
             self.clear_static_cache();
-            self.dib = Some(Dib::new(size)?);
+            self.dib = Some(next);
         }
-        self.ensure_fonts(c, scale)?;
+        ensure_fonts_for(
+            &self.write,
+            self.icon_family,
+            &mut self.fonts,
+            &mut self.cache,
+            c,
+            scale,
+        )?;
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };

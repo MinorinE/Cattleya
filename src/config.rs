@@ -3,6 +3,25 @@ use std::{fs, io::{self, Write}};
 const LEGACY_DEFAULT_COLORS: (u32, u32, u32, u32) = (0x141416, 0xFFFFFF, 0x8A8A93, 0xF2F2F4);
 const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
 
+pub(crate) const MIN_WIDTH: i32 = 176;
+pub(crate) const MAX_WIDTH: i32 = 1600;
+pub(crate) const MIN_HEIGHT: i32 = 96;
+pub(crate) const MAX_HEIGHT: i32 = 800;
+pub(crate) const MIN_UI_SCALE: f32 = 0.75;
+pub(crate) const MAX_UI_SCALE: f32 = 1.60;
+pub(crate) const MIN_ISLAND_WIDTH: i32 = 176;
+pub(crate) const MAX_ISLAND_WIDTH: i32 = 300;
+pub(crate) const MIN_CORNER_RADIUS: f32 = 0.0;
+pub(crate) const MAX_CORNER_RADIUS: f32 = 48.0;
+pub(crate) const MIN_TITLE_SIZE: f32 = 10.0;
+pub(crate) const MAX_TITLE_SIZE: f32 = 32.0;
+pub(crate) const MIN_ARTIST_SIZE: f32 = 8.0;
+pub(crate) const MAX_ARTIST_SIZE: f32 = 24.0;
+pub(crate) const MIN_EDGE_SNAP_DISTANCE: i32 = 0;
+pub(crate) const MAX_EDGE_SNAP_DISTANCE: i32 = 96;
+pub(crate) const MIN_PEEK_DURATION_SEC: f32 = 0.0;
+pub(crate) const MAX_PEEK_DURATION_SEC: f32 = 15.0;
+
 const TEMPLATE: &str = "\
 # 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）
 x=100
@@ -393,11 +412,11 @@ impl Config {
                 "fps_mode" => field!(fps_mode, FpsMode::ALL.into_iter().find(|mode| mode.as_str() == value)),
                 "x" => field!(x, value.parse::<i32>().ok()),
                 "y" => field!(y, value.parse::<i32>().ok()),
-                "width" => field!(width, value.parse::<i32>().ok().filter(|n| *n > 0)),
-                "height" => field!(height, value.parse::<i32>().ok().filter(|n| *n > 0)),
-                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.60))),
-                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(176, 300))),
-                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
+                "width" => field!(width, value.parse::<i32>().ok().filter(|n| (MIN_WIDTH..=MAX_WIDTH).contains(n))),
+                "height" => field!(height, value.parse::<i32>().ok().filter(|n| (MIN_HEIGHT..=MAX_HEIGHT).contains(n))),
+                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_UI_SCALE, MAX_UI_SCALE))),
+                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH))),
+                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n))),
                 "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
                 "bg_color" => {
                     if let Some(c) = color(value) {
@@ -460,8 +479,8 @@ impl Config {
                         has_font_family = false;
                     }
                 }
-                "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
-                "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
+                "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))),
+                "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
                 "dock_mode" => {
@@ -473,11 +492,11 @@ impl Config {
                     field!(card_style, CardStyle::ALL.into_iter().find(|style| style.as_str() == value));
                 }
                 "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
-                "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
+                "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| (MIN_EDGE_SNAP_DISTANCE..=MAX_EDGE_SNAP_DISTANCE).contains(n))),
                 "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),
                 "island_offset_y" => field!(island_offset_y, value.parse::<i32>().ok()),
                 "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
-                "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
+                "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
                 "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),

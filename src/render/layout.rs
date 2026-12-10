@@ -1,6 +1,6 @@
 use super::portrait;
-use super::surface::{rect, RectF};
-use crate::config::{CardStyle, Config, DockMode};
+use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES};
+use crate::config::{CardStyle, Config, DockMode, MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_UI_SCALE, MIN_WIDTH, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_UI_SCALE, MAX_WIDTH};
 use windows::Win32::Foundation::{RECT, SIZE};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -20,8 +20,8 @@ thread_local! {
 
 pub(crate) fn effective_scale(c: &Config, dpi: u32) -> f32 {
     let user = match c.dock_mode {
-        DockMode::Island => c.ui_scale.clamp(0.75, 1.25),
-        _ => c.ui_scale.clamp(0.75, 1.60),
+        DockMode::Island => c.ui_scale.clamp(MIN_UI_SCALE, 1.25),
+        _ => c.ui_scale.clamp(MIN_UI_SCALE, MAX_UI_SCALE),
     };
     let scale = (dpi as f32 / 96.0) * user;
     if c.dock_mode == DockMode::Island {
@@ -32,12 +32,15 @@ pub(crate) fn effective_scale(c: &Config, dpi: u32) -> f32 {
 }
 
 pub(super) fn island_width(c: &Config) -> f32 {
-    c.island_width.clamp(176, 300) as f32
+    c.island_width.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH) as f32
 }
 
 pub(super) fn expanded_size(c: &Config) -> (f32, f32) {
     match c.card_style {
-        CardStyle::Horizontal => (c.width.max(176) as f32, c.height.max(96) as f32),
+        CardStyle::Horizontal => (
+            c.width.clamp(MIN_WIDTH, MAX_WIDTH) as f32,
+            c.height.clamp(MIN_HEIGHT, MAX_HEIGHT) as f32,
+        ),
         CardStyle::Portrait => (portrait::WIDTH, portrait::HEIGHT),
     }
 }
@@ -52,6 +55,17 @@ pub(super) fn canvas_size(c: &Config) -> (f32, f32) {
 
 pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
     scaled_size(canvas_size(c), scale)
+}
+
+pub(crate) fn card_size_within_budget(c: &Config, dpi: u32) -> bool {
+    if dpi == 0 {
+        return false;
+    }
+    let scale = effective_scale(c, dpi);
+    if !scale.is_finite() || scale <= 0.0 {
+        return false;
+    }
+    check_dib_budget(physical_size(c, scale), MAX_CARD_DIB_BYTES).is_some()
 }
 
 pub(super) fn scaled_size((w, h): (f32, f32), scale: f32) -> SIZE {

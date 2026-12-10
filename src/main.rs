@@ -17,11 +17,14 @@ use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINF
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use windows::core::{w, Error, Result, PCWSTR};
+use windows::core::{w, Error, Result, PCWSTR, PWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, WAIT_OBJECT_0};
 use windows::Win32::Graphics::Gdi::{EnumDisplaySettingsW, ENUM_CURRENT_SETTINGS, DEVMODEW, MONITORINFOEXW};
-use windows::Win32::System::Threading::{CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS,
-    SetWaitableTimer, CancelWaitableTimer, INFINITE};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, TIMER_ALL_ACCESS, SetWaitableTimer, CancelWaitableTimer,
+    INFINITE, OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 
 #[link(name = "kernel32")]
 extern "system" {
@@ -39,6 +42,14 @@ extern "system" {
     fn SetWinEventHook(min: u32, max: u32, module: HINSTANCE, proc: WinEventProc, pid: u32, tid: u32, flags: u32) -> HANDLE;
     fn UnhookWinEvent(hook: HANDLE) -> i32;
 }
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut core::ffi::c_void, size: u32) -> i32;
+}
+
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_CLOAKED: u32 = 14;
 
 const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
 const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
@@ -98,26 +109,120 @@ unsafe fn apply_topmost(hwnd: HWND, enabled: bool) -> Result<()> {
     SetWindowPos(hwnd, order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
 }
 
+unsafe fn is_explorer_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    let shell = GetShellWindow();
+    if !shell.0.is_null() {
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        if shell_pid != 0 && pid == shell_pid {
+            return true;
+        }
+    }
+    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut path = [0u16; 512];
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        process,
+        PROCESS_NAME_WIN32,
+        PWSTR(path.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(process);
+    if !ok {
+        return false;
+    }
+    let slice = &path[..(len as usize).min(path.len())];
+    let start = slice
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .map_or(0, |i| i + 1);
+    let base = &slice[start..];
+    base.len() == "explorer.exe".len()
+        && base
+            .iter()
+            .zip("explorer.exe".bytes())
+            .all(|(&w, b)| w <= 0x7f && (w as u8).to_ascii_lowercase() == b)
+}
+
 unsafe fn foreground_fullscreen(main: HWND) -> bool {
     let fg = GetForegroundWindow();
-    if fg.0.is_null() || fg == main || !IsWindowVisible(fg).as_bool() || IsIconic(fg).as_bool() {
+    if fg.0.is_null()
+        || fg == main
+        || fg == GetDesktopWindow()
+        || fg == GetShellWindow()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        return false;
+    }
+    let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        fg,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+    {
         return false;
     }
     let mut name = [0u16; 256];
     let len = GetClassNameW(fg, &mut name) as usize;
-    if ["FloatuneSettingsClass", "Progman", "WorkerW", "Shell_TrayWnd", "Shell_SecondaryTrayWnd"]
-        .iter().any(|class| name[..len].iter().copied().eq(class.encode_utf16())) {
+    if [
+        "FloatuneSettingsClass",
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.Core.CoreWindow",
+    ]
+    .iter()
+    .any(|class| name[..len].iter().copied().eq(class.encode_utf16()))
+    {
         return false;
     }
     let mut bounds = RECT::default();
-    let mut info = MONITORINFO { cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default() };
-    if GetWindowRect(fg, &mut bounds).is_err()
-        || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool() {
+    let has_bounds = DwmGetWindowAttribute(
+        fg,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut bounds as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    ) >= 0
+        || GetWindowRect(fg, &mut bounds).is_ok();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !has_bounds
+        || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    {
         return false;
     }
     let screen = info.rcMonitor;
-    bounds.left <= screen.left && bounds.top <= screen.top
-        && bounds.right >= screen.right && bounds.bottom >= screen.bottom
+    if !(bounds.left <= screen.left
+        && bounds.top <= screen.top
+        && bounds.right >= screen.right
+        && bounds.bottom >= screen.bottom)
+    {
+        return false;
+    }
+    !is_explorer_window(fg)
 }
 
 unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
@@ -471,12 +576,31 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     result
 }
 
-fn sync_audio() {
-    let active = !FULLSCREEN_HIDDEN.get() && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
+pub(crate) fn sync_audio() {
+    let active = !FULLSCREEN_HIDDEN.get()
+        && !settings::holds_main()
+        && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
         && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
     });
+}
+
+pub(crate) unsafe fn resume_from_settings(hwnd: HWND) {
+    if !IsWindow(hwnd).as_bool() {
+        sync_audio();
+        return;
+    }
+    warn("fullscreen visibility", sync_fullscreen(hwnd));
+    sync_audio();
+    if !FULLSCREEN_HIDDEN.get() {
+        let _ = ShowWindow(hwnd, SW_SHOWNA);
+        if CONFIG.with(|slot| slot.borrow().always_on_top) {
+            warn("restore topmost", apply_topmost(hwnd, true));
+        }
+        raise_above_taskbar(hwnd);
+        warn("resume main card", redraw(hwnd));
+    }
 }
 
 unsafe fn refresh_hz(hwnd: HWND) -> u32 {
@@ -625,6 +749,10 @@ unsafe fn badge() -> Result<HICON> {
     };
     let mut pixels = std::ptr::null_mut();
     let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
+    if pixels.is_null() {
+        let _ = DeleteObject(bitmap);
+        return Err(Error::new(windows::Win32::Foundation::E_FAIL, "Null tray DIB"));
+    }
     let pixels = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), 32*32);
     for (i, pixel) in pixels.iter_mut().enumerate() {
         let x = (i % 32) as f32 + 0.5;
@@ -1250,6 +1378,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 notify(hwnd, tray, NIM_DELETE);
                 if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }
             }
+            if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
             PostQuitMessage(0);
             return LRESULT(0);
         }

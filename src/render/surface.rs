@@ -4,6 +4,21 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+pub(crate) const MAX_DIB_EDGE: i32 = 4096;
+pub(crate) const MAX_DIB_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CARD_DIB_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn check_dib_budget(size: SIZE, max_bytes: usize) -> Option<usize> {
+    if size.cx <= 0 || size.cy <= 0 || size.cx > MAX_DIB_EDGE || size.cy > MAX_DIB_EDGE {
+        return None;
+    }
+    let pixels = usize::try_from(size.cx)
+        .ok()?
+        .checked_mul(usize::try_from(size.cy).ok()?)?;
+    let bytes = pixels.checked_mul(4)?;
+    (bytes <= max_bytes && bytes <= isize::MAX as usize).then_some(pixels)
+}
+
 pub(crate) struct Dib {
     pub(crate) pixels: *mut u32,
     pub(crate) dc: HDC,
@@ -14,11 +29,12 @@ pub(crate) struct Dib {
 
 impl Dib {
     pub(crate) unsafe fn new(size: SIZE) -> Result<Self> {
-        if size.cx <= 0
-            || size.cy <= 0
-            || size.cx.checked_mul(size.cy).and_then(|n| n.checked_mul(4)).is_none()
-        {
-            return Err(Error::new(E_INVALIDARG, "Invalid DIB dimensions"));
+        Self::new_with_budget(size, MAX_DIB_BYTES)
+    }
+
+    pub(crate) unsafe fn new_with_budget(size: SIZE, max_bytes: usize) -> Result<Self> {
+        if check_dib_budget(size, max_bytes).is_none() {
+            return Err(Error::new(E_INVALIDARG, "DIB dimensions exceed budget"));
         }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -44,6 +60,11 @@ impl Dib {
                 return Err(err);
             }
         };
+        if pixels.is_null() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            return Err(Error::new(E_FAIL, "Null DIB pixel pointer"));
+        }
         let old = SelectObject(dc, bitmap);
         if old.is_invalid() {
             let _ = DeleteObject(bitmap);
@@ -244,8 +265,6 @@ impl<'a> Surface<'a> {
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
             scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
     }
-
-    pub(super) fn bounds(&self) -> RECT { self.clip }
 
     pub(super) fn pixels(&self) -> &[u32] {
         self.pixels
@@ -758,6 +777,88 @@ impl<'a> Surface<'a> {
         let k = (eff * 255.0 + 0.5) as u32;
         if k == 0 {
             return;
+        }
+        let is_int = |v: f32| (v - v.round()).abs() < 1e-4;
+        if is_int(src.left)
+            && is_int(src.top)
+            && is_int(src.right)
+            && is_int(src.bottom)
+            && is_int(q.left)
+            && is_int(q.top)
+            && is_int(q.right)
+            && is_int(q.bottom)
+        {
+            let sl = src.left.round() as i32;
+            let st = src.top.round() as i32;
+            let sr = src.right.round() as i32;
+            let sb = src.bottom.round() as i32;
+            let dl = q.left.round() as i32;
+            let dt = q.top.round() as i32;
+            let dr = q.right.round() as i32;
+            let db = q.bottom.round() as i32;
+            let img_ok = (img.w as usize)
+                .checked_mul(img.h as usize)
+                .is_some_and(|n| img.pixels.len() >= n);
+            if img_ok
+                && (sr - sl) == (dr - dl)
+                && (sb - st) == (db - dt)
+                && sl >= 0
+                && st >= 0
+                && sr >= sl
+                && sb >= st
+                && (sr as u32) <= img.w
+                && (sb as u32) <= img.h
+            {
+                let cx0 = dl.max(self.clip.left);
+                let cy0 = dt.max(self.clip.top);
+                let cx1 = dr.min(self.clip.right);
+                let cy1 = db.min(self.clip.bottom);
+                if cx0 >= cx1 || cy0 >= cy1 {
+                    return;
+                }
+                let src_stride = img.w as usize;
+                let dst_stride = self.w as usize;
+                let src_x0 = (sl + (cx0 - dl)) as usize;
+                let width = (cx1 - cx0) as usize;
+                if k >= 255 {
+                    for py in cy0..cy1 {
+                        let sy = (st + (py - dt)) as usize;
+                        let srow = &img.pixels[sy * src_stride + src_x0..][..width];
+                        let drow = &mut self.pixels[py as usize * dst_stride + cx0 as usize..][..width];
+                        for (dst_px, &p) in drow.iter_mut().zip(srow) {
+                            let pa = p >> 24;
+                            if pa == 0 {
+                                continue;
+                            }
+                            if pa == 255 {
+                                *dst_px = p;
+                            } else {
+                                blend_premul_over(dst_px, pa, (p >> 16) & 255, (p >> 8) & 255, p & 255);
+                            }
+                        }
+                    }
+                } else {
+                    for py in cy0..cy1 {
+                        let sy = (st + (py - dt)) as usize;
+                        let srow = &img.pixels[sy * src_stride + src_x0..][..width];
+                        let drow = &mut self.pixels[py as usize * dst_stride + cx0 as usize..][..width];
+                        for (dst_px, &p) in drow.iter_mut().zip(srow) {
+                            let pa = p >> 24;
+                            if pa == 0 {
+                                continue;
+                            }
+                            blend_premul_over(
+                                dst_px,
+                                div255(pa * k),
+                                div255(((p >> 16) & 255) * k),
+                                div255(((p >> 8) & 255) * k),
+                                div255((p & 255) * k),
+                            );
+                        }
+                    }
+                }
+                return;
+            }
         }
         let sx_scale = sw / dw;
         let sy_scale = sh / dh;

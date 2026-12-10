@@ -1,8 +1,14 @@
 use crate::{
-    config::{color, CardStyle, Config, DockMode, FontPreset, FpsMode, Theme},
+    config::{
+        color, CardStyle, Config, DockMode, FontPreset, FpsMode, Theme, MAX_ARTIST_SIZE,
+        MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
+        MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH, MIN_ARTIST_SIZE,
+        MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_HEIGHT, MIN_ISLAND_WIDTH,
+        MIN_PEEK_DURATION_SEC, MIN_TITLE_SIZE, MIN_UI_SCALE, MIN_WIDTH,
+    },
     render::{
-        card_rect, rasterize_text, resolve_font_family, Dib, GlyphMask, Image, RectF, Renderer,
-        Spring, Surface,
+        card_rect, card_size_within_budget, rasterize_text, resolve_font_family, Dib, GlyphMask,
+        Image, RectF, Renderer, Spring, Surface,
     },
     smtc::MediaSnapshot,
 };
@@ -46,7 +52,13 @@ const DOCK_NAMES: &[&str] = &["自由悬浮", "任务栏灵动岛", "左吸边 M
 const STYLE_NAMES: &[&str] = &["横向卡片", "大封面主卡"];
 const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
 fn mix(a: f32, b: f32, t: f32) -> f32 {
-    a + (b - a) * t
+    if t <= 0. {
+        a
+    } else if t >= 1. {
+        b
+    } else {
+        a + (b - a) * t
+    }
 }
 fn smooth(t: f32) -> f32 {
     let v = t.clamp(0., 1.);
@@ -306,8 +318,8 @@ impl Key {
             Width => {
                 c.width = {
                     let n = v.parse().map_err(|_| bad())?;
-                    if n < 176 {
-                        return Err("画布宽度至少为 176。".into());
+                    if !(MIN_WIDTH..=MAX_WIDTH).contains(&n) {
+                        return Err(format!("画布宽度必须在 {MIN_WIDTH} 到 {MAX_WIDTH} 之间。"));
                     }
                     n
                 }
@@ -315,13 +327,19 @@ impl Key {
             Height => {
                 c.height = {
                     let n = v.parse().map_err(|_| bad())?;
-                    if n < 96 {
-                        return Err("画布高度至少为 96。".into());
+                    if !(MIN_HEIGHT..=MAX_HEIGHT).contains(&n) {
+                        return Err(format!("画布高度必须在 {MIN_HEIGHT} 到 {MAX_HEIGHT} 之间。"));
                     }
                     n
                 }
             }
-            Radius => c.corner_radius = v.parse().map_err(|_| bad())?,
+            Radius => {
+                c.corner_radius = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n))
+                    .ok_or_else(|| format!("圆角必须在 {MIN_CORNER_RADIUS} 到 {MAX_CORNER_RADIUS} 之间。"))?;
+            }
             Alpha => c.bg_alpha = v.parse().map_err(|_| bad())?,
             ThemeKey => {
                 let theme = *Theme::ALL
@@ -345,8 +363,11 @@ impl Key {
                     .ok_or_else(bad)?
             }
             UiScale => {
-                c.ui_scale = v.parse::<f32>().ok().filter(|n| (0.75..=1.60).contains(n))
-                    .ok_or("整体缩放必须在 0.75 到 1.60 之间。")?;
+                c.ui_scale = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(n))
+                    .ok_or_else(|| format!("整体缩放必须在 {MIN_UI_SCALE:.2} 到 {MAX_UI_SCALE:.2} 之间。"))?;
             }
             Family => {
                 if v.is_empty() || v.contains('\0') {
@@ -354,8 +375,20 @@ impl Key {
                 }
                 c.set_font_family(v.to_owned());
             }
-            TitleSize => c.title_size = v.parse().map_err(|_| bad())?,
-            ArtistSize => c.artist_size = v.parse().map_err(|_| bad())?,
+            TitleSize => {
+                c.title_size = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))
+                    .ok_or_else(|| format!("歌名字号必须在 {MIN_TITLE_SIZE} 到 {MAX_TITLE_SIZE} 之间。"))?;
+            }
+            ArtistSize => {
+                c.artist_size = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))
+                    .ok_or_else(|| format!("歌手字号必须在 {MIN_ARTIST_SIZE} 到 {MAX_ARTIST_SIZE} 之间。"))?;
+            }
             Dock => {
                 c.dock_mode = *MODES
                     .get(v.parse::<usize>().map_err(|_| bad())?)
@@ -367,11 +400,26 @@ impl Key {
             OffsetY => c.island_offset_y = v.parse().map_err(|_| bad())?,
             Snap => c.edge_snap_enabled = v.parse().map_err(|_| bad())?,
             Peek => c.peek_on_track_change = v.parse().map_err(|_| bad())?,
-            Distance => c.edge_snap_distance = v.parse().map_err(|_| bad())?,
-            DurationSec => c.peek_duration_sec = v.parse().map_err(|_| bad())?,
+            Distance => {
+                c.edge_snap_distance = v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (MIN_EDGE_SNAP_DISTANCE..=MAX_EDGE_SNAP_DISTANCE).contains(n))
+                    .ok_or_else(|| format!("吸附距离必须在 {MIN_EDGE_SNAP_DISTANCE} 到 {MAX_EDGE_SNAP_DISTANCE} 之间。"))?;
+            }
+            DurationSec => {
+                c.peek_duration_sec = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))
+                    .ok_or_else(|| format!("展开时长必须在 {MIN_PEEK_DURATION_SEC} 到 {MAX_PEEK_DURATION_SEC} 之间。"))?;
+            }
             IslandWidth => {
-                c.island_width = v.parse::<i32>().ok().filter(|n| (176..=300).contains(n))
-                    .ok_or("胶囊宽度必须在 176 到 300 之间。")?;
+                c.island_width = v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (MIN_ISLAND_WIDTH..=MAX_ISLAND_WIDTH).contains(n))
+                    .ok_or_else(|| format!("胶囊宽度必须在 {MIN_ISLAND_WIDTH} 到 {MAX_ISLAND_WIDTH} 之间。"))?;
             }
             Fps => {
                 c.fps_mode = *FpsMode::ALL
@@ -616,7 +664,7 @@ impl Ui {
         self.notice.clear();
         self.error = None;
     }
-    fn invalid(&self, scale: f32) -> Option<(Key, String)> {
+    fn invalid(&self, main_dpi: u32) -> Option<(Key, String)> {
         let mut checked = self.draft.clone();
         for row in ROWS {
             let value = self.value(row.key);
@@ -629,10 +677,12 @@ impl Ui {
                 }
             }
         }
-        let w = (self.draft.width as f32 * scale).round() as i32;
-        let h = (self.draft.height as f32 * scale).round() as i32;
-        if w.checked_mul(h).and_then(|n| n.checked_mul(4)).is_none() {
-            Some((Width, "画布尺寸超过当前 DPI 可用的位图范围。".into()))
+        let mut horiz = checked.clone();
+        horiz.card_style = CardStyle::Horizontal;
+        if !card_size_within_budget(&checked, main_dpi)
+            || !card_size_within_budget(&horiz, main_dpi)
+        {
+            Some((Width, "画布尺寸在当前缩放与 DPI 下超过位图预算。".into()))
         } else {
             None
         }
@@ -1223,16 +1273,10 @@ impl Graphics {
         })
     }
     unsafe fn capture(&mut self, src: RECT) {
-        self.source = RectF {
-            left: src.left as f32,
-            top: src.top as f32,
-            right: src.right as f32,
-            bottom: src.bottom as f32,
-        };
         self.desktop = crate::RENDERER.with(|r| {
             r.try_borrow().ok().and_then(|v| {
                 v.as_ref()
-                    .and_then(|card| match card.snapshot() {
+                    .and_then(|card| match card.snapshot_rect(src) {
                         Ok(bitmap) => Some(bitmap),
                         Err(e) => {
                             crate::log(format_args!("WARN settings handoff bitmap: {e}"));
@@ -1240,6 +1284,12 @@ impl Graphics {
                         }
                     })
             })
+        });
+        self.source = self.desktop.as_ref().map_or(RectF::default(), |img| RectF {
+            left: 0.,
+            top: 0.,
+            right: img.w as f32,
+            bottom: img.h as f32,
         });
     }
     unsafe fn draw(&mut self, u: &mut Ui, opening_frame: bool) -> Result<u8> {
@@ -1518,15 +1568,25 @@ impl Graphics {
                     preview_media.cover_hash = current.cover_hash;
                 }
             }
+            let (dx, dy) = if t >= 1. && (p - goal).abs() < 1e-4 {
+                ((x * g.s).round(), (y * g.s).round())
+            } else {
+                (x * g.s, y * g.s)
+            };
+            let preview_dst = RectF {
+                left: dx,
+                top: dy,
+                right: dx + (visible.right - visible.left) as f32,
+                bottom: dy + (visible.bottom - visible.top) as f32,
+            };
             surf.set_opacity(mix(1., style_alpha, t));
             let result = crate::RENDERER.with(|r| {
                 r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
                     surf,
                     &c,
-                    g.s * p,
+                    g.s * goal,
                     m,
-                    x * g.s - visible.left as f32,
-                    y * g.s - visible.top as f32,
+                    preview_dst,
                     &preview_media,
                 )
             });
@@ -1750,10 +1810,17 @@ impl Page {
         }
         Ok(())
     }
+    unsafe fn main_dpi(&self) -> u32 {
+        let dpi = GetDpiForWindow(self.main);
+        if dpi != 0 {
+            dpi
+        } else {
+            (self.scale.get() * 96.).round().max(96.) as u32
+        }
+    }
     unsafe fn restore(&self) {
-        if HIDDEN.replace(false) && IsWindow(self.main).as_bool() {
-            let _ = ShowWindow(self.main, SW_SHOWNA);
-            crate::warn("resume main card", crate::redraw(self.main));
+        if HIDDEN.replace(false) {
+            crate::resume_from_settings(self.main);
         }
     }
     unsafe fn close(&self) {
@@ -1850,7 +1917,7 @@ impl Page {
                 }
             }
             if validate {
-                u.error = u.invalid(self.scale.get());
+                u.error = u.invalid(self.main_dpi());
             }
             if finish {
                 u.editing = None;
@@ -1872,7 +1939,7 @@ impl Page {
     }
     unsafe fn apply(&self, close: bool) {
         self.blur();
-        let err = self.ui.borrow().invalid(self.scale.get());
+        let err = self.ui.borrow().invalid(self.main_dpi());
         if let Some((k, msg)) = err {
             {
                 let mut u = self.ui.borrow_mut();
@@ -1894,7 +1961,11 @@ impl Page {
             return;
         }
         // No RefCell borrow crosses the synchronous reload and its external-sync callback.
-        self.ui.borrow_mut().base = draft;
+        {
+            let mut u = self.ui.borrow_mut();
+            u.base = draft;
+            u.raw.clear();
+        }
         if SendMessageW(self.main, crate::WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0)).0 == 0 {
             self.ui.borrow_mut().notice = "配置已保存，主卡重载失败。".into();
             self.request();
@@ -2183,35 +2254,112 @@ impl Page {
     }
 }
 
+fn copy_field(dst: &mut Config, src: &Config, key: Key) {
+    match key {
+        Width => dst.width = src.width,
+        Height => dst.height = src.height,
+        Radius => dst.corner_radius = src.corner_radius,
+        Alpha => dst.bg_alpha = src.bg_alpha,
+        ThemeKey => dst.theme = src.theme,
+        Bg => dst.bg_color = src.bg_color,
+        TitleColor => dst.title_color = src.title_color,
+        ArtistColor => dst.artist_color = src.artist_color,
+        Accent => dst.accent_color = src.accent_color,
+        FontKey => dst.font = src.font,
+        Style => dst.card_style = src.card_style,
+        UiScale => dst.ui_scale = src.ui_scale,
+        Family => dst.font_family = src.font_family.clone(),
+        TitleSize => dst.title_size = src.title_size,
+        ArtistSize => dst.artist_size = src.artist_size,
+        Dock => dst.dock_mode = src.dock_mode,
+        X => dst.x = src.x,
+        Y => dst.y = src.y,
+        OffsetX => dst.island_offset_x = src.island_offset_x,
+        OffsetY => dst.island_offset_y = src.island_offset_y,
+        Snap => dst.edge_snap_enabled = src.edge_snap_enabled,
+        Peek => dst.peek_on_track_change = src.peek_on_track_change,
+        Distance => dst.edge_snap_distance = src.edge_snap_distance,
+        DurationSec => dst.peek_duration_sec = src.peek_duration_sec,
+        IslandWidth => dst.island_width = src.island_width,
+        Fps => dst.fps_mode = src.fps_mode,
+        App => dst.preferred_app = src.preferred_app.clone(),
+        Fallback => dst.fallback_any_player = src.fallback_any_player,
+        Spectrum => dst.spectrum_enabled = src.spectrum_enabled,
+        Progress => dst.progress_enabled = src.progress_enabled,
+        Through => dst.click_through = src.click_through,
+        AlwaysOnTop => dst.always_on_top = src.always_on_top,
+        HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
+    }
+}
+
 pub(super) unsafe fn sync_external() {
     let Some(p) = page() else { return };
     let c = crate::CONFIG.with(|slot| slot.borrow().clone());
     let mut replace_edit = None;
+    let mut should_redraw = false;
     {
         let mut u = p.ui.borrow_mut();
-        for k in [Dock, Style, X, Y, Through, UiScale, IslandWidth, AlwaysOnTop, HideOnFullscreen] {
-            let value = k.value(&c);
-            if k.value(&u.base) == value && (k.live_ini_key().is_some() || u.value(k) == value) {
+        let now = Instant::now();
+        let mut conflicts = 0usize;
+        for row in ROWS {
+            let k = row.key;
+            let base_val = k.value(&u.base);
+            let ext_val = k.value(&c);
+            if ext_val == base_val {
                 continue;
             }
-            if k == Style && u.value(k) != value {
+            let has_raw = u.raw.contains_key(&k);
+            let draft_val = k.value(&u.draft);
+            let same_as_draft = !has_raw && draft_val == ext_val;
+            let field_dirty = has_raw || draft_val != base_val;
+            copy_field(&mut u.base, &c, k);
+            should_redraw = true;
+            if same_as_draft {
+                continue;
+            }
+            if field_dirty {
+                conflicts += 1;
+                continue;
+            }
+            copy_field(&mut u.draft, &c, k);
+            if matches!(
+                k,
+                Style
+                    | Radius
+                    | Alpha
+                    | ThemeKey
+                    | Bg
+                    | TitleColor
+                    | ArtistColor
+                    | Accent
+                    | FontKey
+                    | Family
+                    | TitleSize
+                    | ArtistSize
+                    | Spectrum
+                    | Progress
+            ) {
                 u.restart_preview();
             }
-            u.raw.remove(&k);
-            let _ = k.assign(&mut u.base, &value);
-            let _ = k.assign(&mut u.draft, &value);
-            let now = Instant::now();
+            if u.popup == Some(k) {
+                u.hsv = hsv(color(&ext_val).unwrap_or(0), u.hsv[0]);
+            }
             u.pulses.insert(k, now + Duration::from_millis(200));
             if matches!(k, Dock | X | Y | IslandWidth) && u.page != 2 {
                 u.hint = Some(now + Duration::from_millis(1200));
             }
-            if u.editing == Some((k, false)) {
-                replace_edit = Some((k, value));
+            if let Some((ek, pop)) = u.editing {
+                if ek == k {
+                    replace_edit = Some((k, pop, ext_val));
+                }
             }
         }
+        if conflicts > 0 {
+            u.notice = format!("外部配置已变更，已保留 {conflicts} 项未保存草稿。");
+        }
     }
-    if let Some((k, value)) = replace_edit {
-        if let Some(h) = p.edit(k, false) {
+    if let Some((k, pop, value)) = replace_edit {
+        if let Some(h) = p.edit(k, pop) {
             p.programmatic.set(true);
             crate::warn(
                 "sync settings edit",
@@ -2220,7 +2368,9 @@ pub(super) unsafe fn sync_external() {
             p.programmatic.set(false);
         }
     }
-    p.request();
+    if should_redraw {
+        p.request();
+    }
 }
 pub(super) unsafe fn on_media_update() {
     if let Some(p) = page() {
@@ -2341,6 +2491,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         HIDDEN.set(true);
         let _ = ShowWindow(main, SW_HIDE);
+        crate::sync_audio();
         crate::warn("pause hidden card", crate::redraw(main));
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
@@ -2372,6 +2523,7 @@ pub(super) unsafe fn is_dialog_message(msg: &MSG) -> bool {
 }
 pub(super) unsafe fn shutdown() {
     HIDDEN.set(false);
+    crate::sync_audio();
     if let Some(p) = page() {
         crate::warn("close settings", DestroyWindow(p.hwnd));
     }
@@ -2483,6 +2635,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_NCDESTROY => {
             PAGE.with(|slot| slot.borrow_mut().take());
             drop(p);
+            crate::RENDERER.with(|r| {
+                if let Ok(mut slot) = r.try_borrow_mut() {
+                    if let Some(card) = slot.as_mut() {
+                        card.release_preview();
+                    }
+                }
+            });
             crate::trim_memory();
             crate::log(format_args!("Settings closed"));
             return DefWindowProcW(hwnd, msg, w, l);
