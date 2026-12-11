@@ -1050,8 +1050,11 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
+    apply_settings(hwnd, config::Config::load())
+}
+
+unsafe fn apply_settings(hwnd: HWND, c: config::Config) -> Result<()> {
     finish_resize(hwnd);
-    let c = config::Config::load();
     let keep_monitor = CONFIG.with(|slot| {
         let old = slot.borrow();
         (c.card_style != old.card_style || c.mini_style != old.mini_style || c.mini_scale != old.mini_scale)

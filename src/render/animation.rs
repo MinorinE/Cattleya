@@ -79,7 +79,7 @@ fn parameter(x: f32, a: f32, b: f32) -> f32 {
     (lo + hi) * 0.5
 }
 
-pub(super) fn shape_ease(x: f32) -> f32 { cubic(parameter(x, 0.3, 0.4), 1.0, 1.0) }
+pub(crate) fn shape_ease(x: f32) -> f32 { cubic(parameter(x, 0.3, 0.4), 1.0, 1.0) }
 fn ease_in(x: f32) -> f32 { cubic(parameter(x, 0.0, 0.58), 0.0, 1.0) }
 
 pub(super) struct Handoff {

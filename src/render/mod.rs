@@ -24,7 +24,7 @@ use self::surface::{check_dib_budget, lerp_rgb, MAX_CARD_DIB_BYTES};
 use self::text::{font, FontCatalog, Fonts};
 use self::theme::{extract_ambient, ThemeAnimator};
 
-pub(crate) use self::animation::{Pace, Spring};
+pub(crate) use self::animation::{shape_ease, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
     card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip,
