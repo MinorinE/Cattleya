@@ -11,7 +11,7 @@ use std::io::{self, Write};
 use std::process::ExitCode;
 use std::cell::{Cell, RefCell};
 use render::{ControlButton, ControlHit, Pace};
-use config::{CardStyle, DockMode, MiniStyle};
+use config::{CardStyle, DockMode, MiniStyle, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_UI_SCALE, MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_UI_SCALE};
 use std::time::{Instant,Duration};
 use windows::Win32::Graphics::Gdi::{GetMonitorInfoW,MonitorFromWindow,MONITORINFO,MONITOR_DEFAULTTONEAREST,ScreenToClient};
 use std::sync::{Mutex, OnceLock};
@@ -293,6 +293,26 @@ mod peek_tests {
     use super::*;
 
     #[test]
+    fn dock_resize_hits_only_the_folded_inward_mini_edge_or_either_island_edge() {
+        let dpi = 144;
+        for (dock_mode, left, right) in [
+            (DockMode::MiniLeft, false, true),
+            (DockMode::MiniRight, true, false),
+            (DockMode::Island, true, true),
+            (DockMode::IslandTop, true, true),
+        ] {
+            let c = config::Config { dock_mode, ..Default::default() };
+            let r = render::card_rect(&c, 0.0, render::effective_scale(&c, dpi));
+            let y = (r.top + r.bottom) / 2;
+            let hit = |m, x| dock_resize_edge(&c, dpi, m, x, y).is_some();
+            assert_eq!(hit(0.0, r.left + 8), left);
+            assert_eq!(hit(0.0, r.right - 9), right);
+            assert!(!hit(0.0, (r.left + r.right) / 2));
+            assert!(!hit(0.1, r.left + 8));
+        }
+    }
+
+    #[test]
     fn mini_peek_expires_at_deadline_or_yields_to_hover_or_pin() {
         let c = config::Config { dock_mode: DockMode::MiniRight, ..Default::default() };
         let now = Instant::now();
@@ -353,12 +373,25 @@ impl DockInteraction {
         (self.hover_expanded || self.peek > 0.0, deadline)
     }
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ResizeEdge {
+    Corner,
+    Left,
+    Right,
+}
+
+#[derive(Clone, Copy)]
+enum ResizeTarget {
+    Main { scale: f32, width: f32, height: f32 },
+    Island { width: i32, offset: i32, scale: f32, dpi_scale: f32, centered: bool },
+    Mini { scale: f32, width: f32 },
+}
+
 #[derive(Clone, Copy)]
 struct ResizeDrag {
     origin: POINT,
-    start_scale: f32,
-    base_w: f32,
-    base_h: f32,
+    edge: ResizeEdge,
+    target: ResizeTarget,
     last_frame: Instant,
 }
 
@@ -492,11 +525,13 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = CONFIG.with(|slot| slot.borrow().clone());
     let (generation, media) = smtc::latest_snapshot();
     let mut cursor=POINT::default();
-    let inside=!config.dock_mode.is_free() && !config.click_through &&
+    let resizing = RESIZING.get().is_some_and(|drag| drag.edge != ResizeEdge::Corner);
+    let inside=!resizing && !config.dock_mode.is_free() && !config.click_through &&
         GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
         {
             let scale = render::effective_scale(&config, dpi);
-            contains(&config, scale, cursor.x, cursor.y) || (config.dock_mode.is_mini()
+            (contains(&config, scale, cursor.x, cursor.y)
+                && dock_resize_edge(&config, dpi, MORPH.get(), cursor.x, cursor.y).is_none()) || (config.dock_mode.is_mini()
                 && DOCK.with(|slot| slot.borrow().inside)
                 && render::contains(&config, 0.0, scale, cursor.x, cursor.y))
         };
@@ -521,7 +556,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             if let Some(snapshot)=media.as_ref() {
                 let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
                 if changed {
-                    if state.initialized && !config.dock_mode.is_free() && config.peek_on_track_change {
+                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change {
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
                         state.peek_end=None;
@@ -1019,7 +1054,7 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     let c = config::Config::load();
     let keep_monitor = CONFIG.with(|slot| {
         let old = slot.borrow();
-        (c.card_style != old.card_style || c.mini_style != old.mini_style)
+        (c.card_style != old.card_style || c.mini_style != old.mini_style || c.mini_scale != old.mini_scale)
             && (c.dock_mode, c.x, c.y) == (old.dock_mode, old.x, old.y)
     });
     clear_pointer(hwnd);
@@ -1216,38 +1251,97 @@ unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
     }
 }
 
-unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> bool {
-    let dpi = GetDpiForWindow(hwnd);
-    CONFIG.with(|slot| render::in_resize_grip(&slot.borrow(), dpi, MORPH.get(), x, y))
+fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<ResizeEdge> {
+    if morph != 0.0 || c.click_through || c.dock_mode.is_free() { return None; }
+    let scale = render::effective_scale(c, dpi);
+    if !render::contains(c, morph, scale, x, y) { return None; }
+    let bounds = render::card_rect(c, morph, scale);
+    let zone = (7.0 * dpi as f32 / 96.0).round() as i32;
+    if c.dock_mode != DockMode::MiniLeft && x - bounds.left < zone {
+        Some(ResizeEdge::Left)
+    } else if c.dock_mode != DockMode::MiniRight && bounds.right - 1 - x < zone {
+        Some(ResizeEdge::Right)
+    } else {
+        None
+    }
 }
 
-unsafe fn resize_origin(hwnd: HWND) -> Option<ResizeDrag> {
+unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> Option<ResizeEdge> {
+    let dpi = GetDpiForWindow(hwnd);
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        let morph = MORPH.get();
+        if render::in_resize_grip(&c, dpi, morph, x, y) {
+            Some(ResizeEdge::Corner)
+        } else {
+            dock_resize_edge(&c, dpi, morph, x, y)
+        }
+    })
+}
+
+unsafe fn resize_origin(hwnd: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
     let mut origin = POINT::default();
     GetCursorPos(&mut origin).ok()?;
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return None; }
     CONFIG.with(|slot| {
         let c = slot.borrow();
-        let size = render::physical_size(&c, render::effective_scale(&c, dpi));
-        Some(ResizeDrag {
-            origin, start_scale: c.ui_scale,
-            base_w: size.cx as f32 / c.ui_scale,
-            base_h: size.cy as f32 / c.ui_scale,
-            last_frame: Instant::now(),
-        })
+        let scale = render::effective_scale(&c, dpi);
+        let dpi_scale = dpi as f32 / 96.0;
+        let target = match c.dock_mode {
+            DockMode::Floating => {
+                let size = render::physical_size(&c, scale);
+                ResizeTarget::Main { scale: c.ui_scale, width: size.cx as f32 / c.ui_scale, height: size.cy as f32 / c.ui_scale }
+            }
+            DockMode::Island | DockMode::IslandTop => ResizeTarget::Island {
+                width: c.island_width, offset: c.island_offset_x, scale, dpi_scale,
+                centered: c.dock_mode == DockMode::IslandTop,
+            },
+            DockMode::MiniLeft | DockMode::MiniRight => ResizeTarget::Mini {
+                scale: c.mini_scale, width: render::mini_base_width(&c) * dpi_scale,
+            },
+        };
+        Some(ResizeDrag { origin, edge, target, last_frame: Instant::now() })
     })
 }
 
-unsafe fn update_resize(drag: ResizeDrag) -> Result<()> {
+unsafe fn update_resize(hwnd: HWND, drag: ResizeDrag) -> Result<bool> {
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
     let dx = point.x as f32 - drag.origin.x as f32;
     let dy = point.y as f32 - drag.origin.y as f32;
-    let delta = (dx * drag.base_w + dy * drag.base_h)
-        / (drag.base_w * drag.base_w + drag.base_h * drag.base_h);
-    let scale = ((drag.start_scale + delta).clamp(0.75, 1.60) * 100.0).round() / 100.0;
-    CONFIG.with(|slot| slot.borrow_mut().ui_scale = scale);
-    Ok(())
+    let outward = if drag.edge == ResizeEdge::Left { -dx } else { dx };
+    let hundredths = |v: f32| (v * 100.0).round() / 100.0;
+    let changed = CONFIG.with(|slot| {
+        let mut c = slot.borrow_mut();
+        match drag.target {
+            ResizeTarget::Main { scale, width, height } => {
+                let delta = (dx * width + dy * height) / (width * width + height * height);
+                let next = hundredths((scale + delta).clamp(MIN_UI_SCALE, MAX_UI_SCALE));
+                std::mem::replace(&mut c.ui_scale, next) != next
+            }
+            ResizeTarget::Island { width, offset, scale, dpi_scale, centered } => {
+                let multiplier = if centered { 2.0 } else { 1.0 };
+                let next = (width as f32 + multiplier * outward / scale).round() as i32;
+                let next = next.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH);
+                if !centered && drag.edge == ResizeEdge::Left {
+                    // Hold the opposite edge until the island reaches the taskbar's left edge.
+                    let shift = ((width - next) as f32 * scale / dpi_scale).round() as i32;
+                    c.island_offset_x = offset.saturating_add(shift).max(offset.min(0));
+                }
+                std::mem::replace(&mut c.island_width, next) != next
+            }
+            ResizeTarget::Mini { scale, width } => {
+                let next = hundredths((scale + outward / width).clamp(MIN_MINI_SCALE, MAX_MINI_SCALE));
+                std::mem::replace(&mut c.mini_scale, next) != next
+            }
+        }
+    });
+    if changed && drag.edge != ResizeEdge::Corner {
+        let c = CONFIG.with(|slot| slot.borrow().clone());
+        position(hwnd, &c, false)?;
+    }
+    Ok(changed)
 }
 
 unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
@@ -1261,10 +1355,23 @@ unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
 }
 
 unsafe fn finish_resize(hwnd: HWND) {
-    if RESIZING.take().is_none() { return; }
+    let Some(drag) = RESIZING.take() else { return; };
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-    let scale = CONFIG.with(|slot| slot.borrow().ui_scale);
-    config::update_keys(&[("ui_scale", &format!("{:.2}", scale))]);
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        match drag.target {
+            ResizeTarget::Main { .. } => config::update_keys(&[("ui_scale", &format!("{:.2}", c.ui_scale))]),
+            ResizeTarget::Mini { .. } => config::update_keys(&[("mini_scale", &format!("{:.2}", c.mini_scale))]),
+            ResizeTarget::Island { centered, .. } => {
+                let width = c.island_width.to_string();
+                if !centered && drag.edge == ResizeEdge::Left {
+                    config::update_keys(&[("island_width", &width), ("island_offset_x", &c.island_offset_x.to_string())]);
+                } else {
+                    config::update_keys(&[("island_width", &width)]);
+                }
+            }
+        }
+    });
     settings::sync_external();
     warn("resize complete", redraw(hwnd));
 }
@@ -1303,9 +1410,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
-            if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool()
-                && resize_grip(hwnd, point.x, point.y) {
-                if let Ok(cursor) = LoadCursorW(None, IDC_SIZENWSE) {
+            let edge = RESIZING.get().map(|drag| drag.edge).or_else(|| {
+                (GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool())
+                    .then(|| resize_grip(hwnd, point.x, point.y)).flatten()
+            });
+            if let Some(edge) = edge {
+                let icon = if edge == ResizeEdge::Corner { IDC_SIZENWSE } else { IDC_SIZEWE };
+                if let Ok(cursor) = LoadCursorW(None, icon) {
                     SetCursor(cursor);
                     return LRESULT(1);
                 }
@@ -1314,8 +1425,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_MOUSEMOVE => {
             if let Some(drag) = RESIZING.get() {
-                warn("resize", update_resize(drag));
-                warn("resize frame", redraw_frame(hwnd));
+                let result = update_resize(hwnd, drag).and_then(|changed| {
+                    if drag.edge == ResizeEdge::Corner { redraw_frame(hwnd) }
+                    else if changed { redraw(hwnd) }
+                    else { Ok(()) }
+                });
+                warn("resize", result);
                 return LRESULT(0);
             }
             if let Some(origin) = MINI_PRESS.get() {
@@ -1341,6 +1456,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_LBUTTONDOWN => {
             if !on_card(hwnd,lparam) {return LRESULT(0);}
             let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
+            let edge = resize_grip(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32);
+            if let Some(drag) = edge.and_then(|edge| resize_origin(hwnd, edge)) {
+                SetCapture(hwnd);
+                RESIZING.set(Some(drag));
+                MINI_PRESS.set(None);
+                if !mode.is_free() {
+                    DOCK.with(|slot| {
+                        let mut dock = slot.borrow_mut();
+                        dock.peek = 0.0;
+                        dock.peek_end = None;
+                        dock.transition = None;
+                    });
+                }
+                return LRESULT(0);
+            }
             if !mode.is_free() && MORPH.get()<0.90 {
                 DOCK.with(|slot|{let mut d=slot.borrow_mut();d.hover_expanded=true;d.transition=None;});
                 if matches!(mode, DockMode::MiniLeft | DockMode::MiniRight) {
@@ -1364,11 +1494,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if resize_grip(hwnd, lparam.0 as i16 as i32, (lparam.0 >> 16) as i16 as i32) {
-                if let Some(drag) = resize_origin(hwnd) {
-                    SetCapture(hwnd);
-                    RESIZING.set(Some(drag));
-                }
             } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
                 drag_card(hwnd);
             }
@@ -1376,7 +1501,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_LBUTTONUP => {
             if let Some(drag) = RESIZING.get() {
-                warn("final resize", update_resize(drag));
+                warn("final resize", update_resize(hwnd, drag).map(|_| ()));
                 finish_resize(hwnd);
                 return LRESULT(0);
             }
@@ -1443,8 +1568,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             REFRESH_HZ.set(refresh_hz(hwnd));
             // Defer painting until the DPI transition and any synchronous messages finish.
-            if RESIZING.get().is_some() {
-                if let Some(drag) = resize_origin(hwnd) { RESIZING.set(Some(drag)); }
+            if let Some(active) = RESIZING.get() {
+                if let Some(drag) = resize_origin(hwnd, active.edge) { RESIZING.set(Some(drag)); }
             }
             if let Err(err) = PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0)) {
                 log(format_args!("WARN DPI redraw notification: {err}"));

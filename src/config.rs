@@ -9,6 +9,8 @@ pub(crate) const MIN_HEIGHT: i32 = 96;
 pub(crate) const MAX_HEIGHT: i32 = 800;
 pub(crate) const MIN_UI_SCALE: f32 = 0.75;
 pub(crate) const MAX_UI_SCALE: f32 = 1.60;
+pub(crate) const MIN_MINI_SCALE: f32 = 0.75;
+pub(crate) const MAX_MINI_SCALE: f32 = 1.60;
 pub(crate) const MIN_ISLAND_WIDTH: i32 = 176;
 pub(crate) const MAX_ISLAND_WIDTH: i32 = 300;
 pub(crate) const MIN_CORNER_RADIUS: f32 = 0.0;
@@ -55,6 +57,7 @@ fps_mode=adaptive
 card_style=horizontal
 # 贴边 Mini 形态（mini_style: capsule | tab | half_disc | vinyl）
 mini_style=capsule
+mini_scale=1.00
 cover_transition=lens
 
 # 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
@@ -272,6 +275,7 @@ pub(crate) struct Config {
     pub cover_transition: CoverTransition,
     pub card_style: CardStyle,
     pub mini_style: MiniStyle,
+    pub mini_scale: f32,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: i32,
     pub island_offset_x: i32,
@@ -312,6 +316,7 @@ impl Default for Config {
             cover_transition: CoverTransition::Lens,
             card_style: CardStyle::Horizontal,
             mini_style: MiniStyle::default(),
+            mini_scale: 1.0,
             edge_snap_enabled: true,
             edge_snap_distance: 24,
             island_offset_x: 12,
@@ -411,6 +416,7 @@ impl Config {
             ("cover_transition", self.cover_transition.as_str().to_owned()),
             ("card_style", self.card_style.as_str().to_owned()),
             ("mini_style", self.mini_style.as_str().to_owned()),
+            ("mini_scale", format!("{:.2}", self.mini_scale)),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -540,6 +546,7 @@ impl Config {
                     legacy_portrait = value == "portrait";
                     field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
                 }
+                "mini_scale" => field!(mini_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_MINI_SCALE, MAX_MINI_SCALE))),
                 "mini_style" => field!(mini_style, MiniStyle::ALL.into_iter().find(|style| style.as_str() == value)),
                 "cover_transition" => field!(cover_transition, CoverTransition::ALL.into_iter().find(|t| t.as_str() == value)),
                 "card_style" => {

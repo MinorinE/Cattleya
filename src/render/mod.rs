@@ -19,7 +19,7 @@ use windows::Win32::System::Com::*;
 use windows::Win32::UI::Shell::SHCreateMemStream;
 
 use self::animation::Animation;
-use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, scaled_size, smooth};
+use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, mini_scale_ratio, scaled_size, smooth};
 use self::surface::{check_dib_budget, lerp_rgb, MAX_CARD_DIB_BYTES};
 use self::text::{font, Fonts};
 use self::theme::{extract_ambient, ThemeAnimator};
@@ -28,7 +28,7 @@ pub(crate) use self::animation::{Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
     card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip,
-    physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+    mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_layout, rasterize_text, resolve_font_family, GlyphMask};
@@ -96,6 +96,7 @@ struct StaticKey<S> {
     dock_mode: DockMode,
     card_style: CardStyle,
     mini_style: MiniStyle,
+    mini_scale_ratio_bits: u32,
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
@@ -127,6 +128,7 @@ impl StaticKey<String> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             mini_style: self.mini_style,
+            mini_scale_ratio_bits: self.mini_scale_ratio_bits,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -160,6 +162,7 @@ impl<'a> StaticKey<&'a str> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             mini_style: self.mini_style,
+            mini_scale_ratio_bits: self.mini_scale_ratio_bits,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -551,6 +554,7 @@ impl Cache {
             dock_mode: c.dock_mode,
             card_style: c.card_style,
             mini_style: c.mini_style,
+            mini_scale_ratio_bits: mini_scale_ratio(c).to_bits(),
             corner_radius_bits: c.corner_radius.to_bits(),
             palette: *tokens,
             bg_alpha: c.bg_alpha,
@@ -737,7 +741,8 @@ impl Cache {
         }
 
         let bg_alpha = c.bg_alpha as f32 / 255.0;
-        let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, bounds, s));
+        let mini_scale = s * mini_scale_ratio(c);
+        let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, bounds, mini_scale));
         if let Some(shape) = &mini_plate {
             shape.plate(surf, c, tokens, radius, m);
         } else if island_top {
@@ -761,11 +766,11 @@ impl Cache {
         };
         let folded = card_rect(c, 0.0, s);
         let folded_bounds = rect(folded.left as f32, folded.top as f32, folded.right as f32, folded.bottom as f32);
-        let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, s));
+        let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, mini_scale));
         let mini_details = mini_plate.as_ref().map(|_| mini::Shape::new(c,
-            rect(folded_bounds.left + ox, folded_bounds.top + oy, folded_bounds.right + ox, folded_bounds.bottom + oy), s));
+            rect(folded_bounds.left + ox, folded_bounds.top + oy, folded_bounds.right + ox, folded_bounds.bottom + oy), mini_scale));
         let (x0, y0, d0, r0) = if let Some(shape) = &mini_cover {
-            let (tile, r) = shape.container();
+            let (tile, r) = shape.cover();
             (tile.left / s, tile.top / s, (tile.right - tile.left) / s, r / s)
         } else {
             match c.dock_mode {
@@ -783,21 +788,11 @@ impl Cache {
         let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
         let side = cover_px(lerp(d0, expanded_cover * slot.k, q));
         let r = (lerp(r0, expanded_radius, q) * s).min(side * 0.5);
-        let inset = if c.dock_mode.is_mini() && c.mini_style == MiniStyle::Vinyl {
-            side * 0.31 * (1.0 - q)
-        } else { 0.0 };
-        let (pad, top, side, r) = (pad + inset, top + inset, side - 2.0 * inset, (r - inset).max(0.0));
         let tile = rect(pad, top, pad + side, top + side);
         let stroke_width = if portrait { s * slot.k } else { 1.0 };
         let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
-        if let Some(shape) = &mini_details {
-            if ac > 0.001 { shape.grooves(surf, ac); }
-        }
-        let rotation = if c.dock_mode.is_mini() {
-            a.mini.map_or(0.0, |frame| mini::Shape::new(c, folded_bounds, s).cover_angle(frame))
-        } else {
-            0.0
-        };
+        let rotation = mini_cover.as_ref().zip(a.mini)
+            .map_or(0.0, |(shape, frame)| shape.cover_angle(frame, m));
         if let Some(cover) = &self.cover {
             if let Some(fade) = &self.fade {
                 fade.draw(surf, cover, tile, r, rotation);
@@ -1181,6 +1176,7 @@ struct PreviewSteadyKey<S> {
     dock_mode: DockMode,
     card_style: CardStyle,
     mini_style: MiniStyle,
+    mini_scale_ratio_bits: u32,
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
@@ -1209,6 +1205,7 @@ impl PreviewSteadyKey<String> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             mini_style: self.mini_style,
+            mini_scale_ratio_bits: self.mini_scale_ratio_bits,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -1239,6 +1236,7 @@ impl PreviewSteadyKey<&'_ str> {
             dock_mode: self.dock_mode,
             card_style: self.card_style,
             mini_style: self.mini_style,
+            mini_scale_ratio_bits: self.mini_scale_ratio_bits,
             corner_radius_bits: self.corner_radius_bits,
             palette: self.palette,
             bg_alpha: self.bg_alpha,
@@ -1565,6 +1563,7 @@ impl Renderer {
             dock_mode: c.dock_mode,
             card_style: c.card_style,
             mini_style: c.mini_style,
+            mini_scale_ratio_bits: mini_scale_ratio(c).to_bits(),
             corner_radius_bits: c.corner_radius.to_bits(),
             palette: tokens,
             bg_alpha: c.bg_alpha,

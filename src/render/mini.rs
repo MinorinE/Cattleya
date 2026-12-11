@@ -5,15 +5,15 @@ use super::surface::{rect, RectF, Surface};
 use super::theme::ThemePalette;
 use crate::config::{Config, DockMode, MiniStyle};
 use crate::smtc::MediaSnapshot;
-use std::f32::consts::{FRAC_PI_2, TAU};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::{Duration, Instant};
 
 pub(super) fn size(style: MiniStyle) -> (f32, f32) {
     match style {
-        MiniStyle::Capsule => (28.0, 100.0),
+        MiniStyle::Capsule => (32.0, 100.0),
         MiniStyle::Tab => (40.0, 64.0),
         MiniStyle::HalfDisc => (30.0, 60.0),
-        MiniStyle::Vinyl => (46.0, 64.0),
+        MiniStyle::Vinyl => (60.0, 64.0),
     }
 }
 
@@ -106,7 +106,9 @@ impl Motion {
     }
 
     pub(super) fn stop(&mut self, now: Instant) {
-        self.spin(false, now);
+        // Resume from the same angle the handoff used, including between 30 Hz samples.
+        self.last_spin = None;
+        self.angle = self.frame.angle;
         self.style = None;
         self.ramp_start = Some(now);
     }
@@ -226,7 +228,7 @@ impl Stamp {
         let r = super::layout::card_rect(c, 0.0, s);
         let appearance = Appearance {
             style: c.mini_style, dock: c.dock_mode, bounds: (r.left, r.top, r.right, r.bottom),
-            scale: s, palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
+            scale: s * super::layout::mini_scale_ratio(c), palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
             progress: c.progress_enabled, cover,
         };
         Self { appearance, frame }
@@ -249,8 +251,8 @@ impl Stamp {
             MiniStyle::Capsule => [
                 (frame.progress != previous.progress
                     || (frame.progress.is_some() && frame.ring_alpha != previous.ring_alpha))
-                    .then(|| shape.damage_rect(0.0, 0.0, 28.0, 28.0)),
-                (frame.dots != previous.dots).then(|| shape.damage_rect(7.0, 69.0, 24.0, 89.0)),
+                    .then(|| shape.damage_rect(0.0, 0.0, 32.0, 28.0)),
+                (frame.dots != previous.dots).then(|| shape.damage_rect(8.0, 66.0, 24.0, 89.0)),
             ],
             MiniStyle::Tab => [None, None],
             MiniStyle::HalfDisc => [spun.then(cover), None],
@@ -297,25 +299,18 @@ impl Shape {
 
     pub(super) fn cover(&self) -> (RectF, f32) {
         let (x, y, d, r) = match self.style {
-            MiniStyle::Capsule => (6.0, 6.0, 16.0, 8.0),
+            MiniStyle::Capsule => (8.0, 6.0, 16.0, 8.0),
             MiniStyle::Tab => (6.0, 6.0, 52.0, 7.0),
             MiniStyle::HalfDisc => (5.0, 5.0, 50.0, 25.0),
-            MiniStyle::Vinyl => {
-                let inset = 48.0 * 0.31;
-                let radius = 24.0 - inset;
-                (6.0 + inset, 8.0 + inset, 2.0 * radius, radius)
-            }
+            MiniStyle::Vinyl => (6.0, 8.0, 48.0, 24.0),
         };
         (self.tile(x, y, d), r * self.s)
     }
 
-    pub(super) fn container(&self) -> (RectF, f32) {
-        if self.style == MiniStyle::Vinyl { (self.tile(6.0, 8.0, 48.0), 24.0 * self.s) } else { self.cover() }
-    }
-
-    pub(super) fn cover_angle(&self, frame: Frame) -> f32 {
-        if matches!(self.style, MiniStyle::HalfDisc | MiniStyle::Vinyl) {
-            frame.angle * self.direction()
+    pub(super) fn cover_angle(&self, frame: Frame, morph: f32) -> f32 {
+        if morph < 1.0 && matches!(self.style, MiniStyle::HalfDisc | MiniStyle::Vinyl) {
+            let angle = (frame.angle + PI).rem_euclid(TAU) - PI;
+            angle * self.direction() * (1.0 - morph)
         } else {
             0.0
         }
@@ -323,7 +318,7 @@ impl Shape {
 
     fn radii(&self, expanded_radius: f32, morph: f32) -> (f32, f32) {
         let folded = match self.style {
-            MiniStyle::Capsule => 14.0,
+            MiniStyle::Capsule => 16.0,
             MiniStyle::Tab => 10.0,
             MiniStyle::HalfDisc => 30.0,
             MiniStyle::Vinyl => 12.0,
@@ -365,20 +360,6 @@ impl Shape {
         surf.shade(self.bounds, tokens.ln.rgb, |x, y| stroke(x, y) * tokens.ln.alpha);
     }
 
-    pub(super) fn grooves(&self, surf: &mut Surface<'_>, alpha: f32) {
-        if self.style != MiniStyle::Vinyl { return; }
-        let tile = self.tile(6.0, 8.0, 48.0);
-        let (cx, cy) = (self.x(30.0), self.y(32.0));
-        let radius = 24.0 * self.s;
-        surf.fill_circle(cx, cy, radius, 0x0c0c0c, alpha);
-        surf.shade(tile, 0x1a1a1a, |x, y| {
-            let r = (x - cx).hypot(y - cy);
-            let stripe = (0.5 * self.s + 0.5 - (r.rem_euclid(2.0 * self.s) - 1.5 * self.s).abs())
-                .clamp(0.0, 1.0);
-            stripe * (radius - r + 0.5).clamp(0.0, 1.0) * alpha
-        });
-    }
-
     pub(super) fn details(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, frame: Frame, alpha: f32) {
         match self.style {
             MiniStyle::Capsule => {
@@ -387,6 +368,8 @@ impl Shape {
             }
             MiniStyle::HalfDisc => self.hole(surf, tokens, 30.0, 30.0, alpha),
             MiniStyle::Vinyl => {
+                let (tile, radius) = self.cover();
+                surf.stroke_rounded_rect(tile, radius, tokens.fg, 0.10 * alpha);
                 self.hole(surf, tokens, 30.0, 32.0, alpha);
                 self.arm(surf, tokens.ac, frame.arm, alpha);
             }
@@ -403,7 +386,7 @@ impl Shape {
 
     fn meter(&self, surf: &mut Surface<'_>, color: u32, dots: [u8; 3], alpha: f32) {
         for (col, count) in dots.into_iter().enumerate() {
-            let x = self.x(9.5 + 6.0 * col as f32);
+            let x = self.x(10.0 + 6.0 * col as f32);
             for row in 0..4 {
                 let y = self.y(86.5 - 6.0 * f32::from(row));
                 let brightness = if row >= count { 0.12 } else if row == 3 { 0.95 } else { 0.6 };
@@ -435,7 +418,7 @@ impl Shape {
     }
 
     fn progress(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, frame: Frame, alpha: f32) {
-        let (cx, cy) = (self.x(14.0), self.y(14.0));
+        let (cx, cy) = (self.x(16.0), self.y(14.0));
         let r = 12.0 * self.s;
         let extent = r + 1.25;
         let bounds = rect(cx - extent, cy - extent, cx + extent, cy + extent);
@@ -468,7 +451,7 @@ mod tests {
     #[test]
     fn folded_dimensions_and_hit_regions_are_mirrored_at_fractional_scales() {
         for (style, (width, height)) in MiniStyle::ALL.into_iter().zip([
-            (28.0_f32, 100.0_f32), (40.0, 64.0), (30.0, 60.0), (46.0, 64.0),
+            (32.0_f32, 100.0_f32), (40.0, 64.0), (30.0, 60.0), (60.0, 64.0),
         ]) {
             for scale in [0.75, 1.0, 1.25, 1.5, 2.4] {
                 let mut right = Config { mini_style: style, dock_mode: DockMode::MiniRight, ..Config::default() };
@@ -491,6 +474,38 @@ mod tests {
                     }
                 }
             }
+        }
+    }
+
+    #[test]
+    fn disc_cover_returns_upright_along_the_shortest_path() {
+        for style in [MiniStyle::HalfDisc, MiniStyle::Vinyl] {
+            for (dock_mode, direction) in [(DockMode::MiniRight, 1.0), (DockMode::MiniLeft, -1.0)] {
+                let c = Config { dock_mode, mini_style: style, ..Default::default() };
+                let shape = Shape::new(&c, rect(0.0, 0.0, 60.0, 64.0), 1.0);
+                let mut frame = Frame::sample(&c);
+                for (angle, short) in [(PI * 0.5, PI * 0.5), (PI * 1.5, -PI * 0.5)] {
+                    frame.angle = angle;
+                    for morph in [0.0, 0.5, 0.9] {
+                        let expected = short * direction * (1.0 - morph);
+                        assert!((shape.cover_angle(frame, morph) - expected).abs() < 1e-6);
+                    }
+                    assert_eq!(shape.cover_angle(frame, 1.0).to_bits(), 0.0_f32.to_bits());
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn folded_mini_uses_its_own_scale() {
+        for ui_scale in [0.75, 1.0, 1.60] {
+            let c = Config { dock_mode: DockMode::MiniRight, mini_scale: 1.5, ui_scale, ..Default::default() };
+            let s = super::super::layout::effective_scale(&c, 120);
+            let folded = card_rect(&c, 0.0, s);
+            let expanded = card_rect(&c, 1.0, s);
+            assert_eq!(folded.right - folded.left, 60);
+            assert_eq!(folded.bottom - folded.top, 188);
+            assert_eq!(expanded.right - expanded.left, (c.width as f32 * s).round() as i32);
         }
     }
 

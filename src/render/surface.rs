@@ -261,7 +261,7 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(super) fn from_image(image: &'a mut Image) -> Self {
+    pub(crate) fn from_image(image: &'a mut Image) -> Self {
         let (w, h) = (image.w as i32, image.h as i32);
         Self { pixels: &mut image.pixels, w, h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },

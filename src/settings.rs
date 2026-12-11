@@ -2,9 +2,9 @@ use crate::{
     config::{
         color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, Theme, MAX_ARTIST_SIZE,
         MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
-        MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH, MIN_ARTIST_SIZE,
+        MAX_MINI_SCALE, MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH, MIN_ARTIST_SIZE,
         MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_HEIGHT, MIN_ISLAND_WIDTH,
-        MIN_PEEK_DURATION_SEC, MIN_TITLE_SIZE, MIN_UI_SCALE, MIN_WIDTH,
+        MIN_MINI_SCALE, MIN_PEEK_DURATION_SEC, MIN_TITLE_SIZE, MIN_UI_SCALE, MIN_WIDTH,
     },
     render::{
         card_rect, card_size_within_budget, rasterize_text, resolve_font_family, Dib, GlyphMask,
@@ -151,6 +151,7 @@ enum Key {
     AlwaysOnTop,
     HideOnFullscreen,
     Transition,
+    MiniScale,
 }
 use Key::*;
 #[derive(Clone, Copy)]
@@ -220,13 +221,14 @@ const ROWS: &[Row] = &[
     row!(AlwaysOnTop, "窗口置顶", 3, 5, 0, Switch),
     row!(HideOnFullscreen, "全屏时隐藏", 3, 6, 0, Switch),
     row!(Transition, "封面转场", 0, 9, 0, Segments),
+    row!(MiniScale, "Mini 缩放", 2, 8, 0, Slider(MIN_MINI_SCALE, MAX_MINI_SCALE, 0.01)),
 ];
 impl Row {
     fn boxes(self) -> (Box2, Box2) {
         let (y, h) = if self.page == 0 {
             (238. + 26. * self.line as f32, 25.)
         } else if self.page == 2 {
-            (240. + 32. * self.line as f32, 28.)
+            (240. + 29. * self.line as f32, 28.)
         } else {
             (240. + 36. * self.line as f32, 28.)
         };
@@ -297,6 +299,7 @@ impl Key {
             FontKey => (c.font as usize).to_string(),
             Style => (c.card_style as usize).to_string(),
             UiScale => format!("{:.2}", c.ui_scale),
+            MiniScale => format!("{:.2}", c.mini_scale),
             Family => c.font_family.to_string(),
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
@@ -387,6 +390,13 @@ impl Key {
                     .filter(|n| n.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(n))
                     .ok_or_else(|| format!("整体缩放必须在 {MIN_UI_SCALE:.2} 到 {MAX_UI_SCALE:.2} 之间。"))?;
             }
+            MiniScale => {
+                c.mini_scale = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| (MIN_MINI_SCALE..=MAX_MINI_SCALE).contains(n))
+                    .ok_or_else(|| format!("Mini 缩放必须在 {MIN_MINI_SCALE:.2} 到 {MAX_MINI_SCALE:.2} 之间。"))?;
+            }
             Family => {
                 if v.is_empty() || v.contains('\0') {
                     return Err("请输入字体名称。".into());
@@ -457,6 +467,7 @@ impl Key {
     fn live_ini_key(self) -> Option<&'static str> {
         match self {
             UiScale => Some("ui_scale"),
+            MiniScale => Some("mini_scale"),
             IslandWidth => Some("island_width"),
             AlwaysOnTop => Some("always_on_top"),
             HideOnFullscreen => Some("hide_on_fullscreen"),
@@ -576,7 +587,6 @@ struct Ui {
     u: Spring,
     closing: bool,
     origin: Box2,
-    m0: f32,
     far: bool,
     pulses: HashMap<Key, Instant>,
     hint: Option<Instant>,
@@ -609,7 +619,6 @@ impl Ui {
             u: Spring::fixed(0., now),
             closing: false,
             origin: FULL,
-            m0: 1.,
             far: false,
             pulses: HashMap::new(),
             hint: None,
@@ -1280,7 +1289,7 @@ struct Graphics {
     sample: MediaSnapshot,
     alternate: std::sync::Arc<[u8]>,
     desktop: Option<Image>,
-    source: RectF,
+    transition: Option<Image>,
     font_check: Option<(String, bool)>,
 }
 impl Graphics {
@@ -1311,7 +1320,7 @@ impl Graphics {
             sample,
             alternate: preview_cover([[102, 37, 45], [205, 101, 72], [244, 189, 130], [63, 44, 71]]),
             desktop: None,
-            source: RectF::default(),
+            transition: None,
             font_check: None,
         })
     }
@@ -1328,14 +1337,32 @@ impl Graphics {
                     })
             })
         });
-        self.source = self.desktop.as_ref().map_or(RectF::default(), |img| RectF {
-            left: 0.,
-            top: 0.,
-            right: img.w as f32,
-            bottom: img.h as f32,
-        });
+    }
+    unsafe fn capture_transition(&mut self, u: &mut Ui) -> Result<()> {
+        self.transition = None;
+        let w = self.dib.size.cx as u32;
+        let h = self.dib.size.cy as u32;
+        let len = w as usize * h as usize;
+        let mut pixels = Vec::new();
+        pixels.try_reserve_exact(len).map_err(|_| Error::from(E_OUTOFMEMORY))?;
+        pixels.resize(len, 0);
+        let mut snapshot = Image { w, h, pixels };
+        u.now = Instant::now();
+        Self::scene(
+            &mut Surface::from_image(&mut snapshot),
+            &mut self.canvas,
+            &self.sample,
+            &self.alternate,
+            &mut self.font_check,
+            u,
+        )?;
+        self.transition = Some(snapshot);
+        Ok(())
     }
     unsafe fn draw(&mut self, u: &mut Ui, opening_frame: bool) -> Result<u8> {
+        if self.transition.is_none() && (u.u.value < 1. || u.closing) {
+            self.capture_transition(u)?;
+        }
         u.now = Instant::now();
         u.moving = false;
         if !opening_frame {
@@ -1357,31 +1384,38 @@ impl Graphics {
         let s = self.canvas.s;
         let clip = shell.physical(s);
         let mut surf = Surface::new(&mut self.dib);
-        if t < 1. {
-            surf.clear();
-        }
         surf.set_clip(clip);
-        Self::scene(
-            &mut surf,
-            &mut self.canvas,
-            &self.sample,
-            &self.alternate,
-            &self.desktop,
-            self.source,
-            &mut self.font_check,
-            u,
-            shell,
-        )?;
+        let mut alpha = 255;
+        if t >= 1. && !u.closing {
+            self.transition = None;
+            self.desktop = None;
+            Self::scene(&mut surf, &mut self.canvas, &self.sample, &self.alternate, &mut self.font_check, u)?;
+        } else {
+            surf.clear();
+            let image_bounds = |img: &Image| crate::render::rect(0., 0., img.w as f32, img.h as f32);
+            let desktop = self.desktop.as_ref().filter(|_| !u.far);
+            let handoff = smooth(t / 0.36);
+            // The exact desktop pixels sit below the fading settings snapshot.
+            if let Some(img) = desktop.filter(|_| handoff < 1.) {
+                surf.blit_image_rect(img, image_bounds(img), clip, 1.);
+            }
+            if let Some(snapshot) = &self.transition {
+                let opacity = if desktop.is_some() { handoff } else { 1. };
+                surf.blit_image_rect(snapshot, image_bounds(snapshot), clip, opacity);
+            }
+            if desktop.is_none() {
+                alpha = (255. * smooth(t)).round() as u8;
+            }
+            if t == 0. && u.closing {
+                self.transition = None;
+                self.desktop = None;
+            }
+        }
         surf.reset_transform();
         surf.set_opacity(1.);
         surf.mask_rounded_corners(clip, rad * s);
-        let bg = smooth(t / 0.24);
-        surf.stroke_rounded_rect(clip, rad * s, WHITE, 0.08 * bg);
-        Ok(if u.closing && u.far {
-            (255. * t).round() as u8
-        } else {
-            255
-        })
+        surf.stroke_rounded_rect(clip, rad * s, WHITE, 0.08 * smooth(t / 0.24));
+        Ok(alpha)
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn scene(
@@ -1389,21 +1423,12 @@ impl Graphics {
         g: &mut Canvas,
         sample: &MediaSnapshot,
         alternate: &std::sync::Arc<[u8]>,
-        desktop: &Option<Image>,
-        source: RectF,
         font_check: &mut Option<(String, bool)>,
         u: &mut Ui,
-        sh: Box2,
     ) -> Result<()> {
-        let t = u.u.value;
-        let bg = smooth(t / 0.24);
-        let stage = smooth((t - 0.36) / 0.44);
-        let nav = smooth((t - 0.72) / 0.24);
-        let footer = smooth((t - 0.76) / 0.22);
-        g.layer(bg, 0., 0.);
+        g.layer(1., 0., 0.);
         g.fill(surf, FULL, 0., RAIL, 1.);
         g.fill(surf, area(176., 40., 608., 464.), 0., WIN, 1.);
-        g.layer(smooth((t - 0.66) / 0.28), 0., sh.y.min(16.));
         g.text(surf, area(48., 12., 76., 20.), "Floatune", 3, LEFT, WHITE, 1.);
         g.text(
             surf,
@@ -1423,7 +1448,6 @@ impl Graphics {
             "\u{E711}",
             false,
         );
-        g.layer(nav, sh.x.min(38.), 0.);
         g.fill(surf, area(176., 40., 1. / g.s, 464.), 0., WHITE, 0.06);
         let pos = u.anim(Motion::Nav, u.page as f32, 30., 0.);
         g.fill(surf, area(0., 64. + pos * 40., 4., 20.), 2., WHITE, 0.92);
@@ -1464,7 +1488,6 @@ impl Graphics {
             WHITE,
             0.38,
         );
-        g.layer(stage, 0., 0.);
         let well = area(200., 52., 560., 144.);
         let rect = g.rect(well);
         surf.fill_linear_gradient(
@@ -1473,7 +1496,7 @@ impl Graphics {
             (rect.left, rect.bottom),
             (rect.right, rect.top),
             &STAGE_STOPS,
-            stage,
+            1.,
         );
         g.stroke(surf, well, 12., WHITE, 0.08);
         let mut c = u.draft.clone();
@@ -1512,7 +1535,6 @@ impl Graphics {
         let goal = preferred.min(fit(flag(expanded)));
         let scale = u.anim(Motion::Scale, goal, 30., goal).min(fit(m))
             * mix(0.94, 1., style_alpha * preview);
-        g.layer(smooth((t - 0.68) / 0.26), 0., 0.);
         let caption = if goal >= 1. {
             "实时预览".to_string()
         } else {
@@ -1547,16 +1569,13 @@ impl Graphics {
             if a <= 0. {
                 continue;
             }
-            let enter = smooth((t - 0.56) / 0.26);
-            g.layer(a * enter, dx, 8. * (1. - enter));
+            g.layer(a, dx, 0.);
             g.text(surf, area(200., 212., 560., 24.), PAGES[id], 2, LEFT, WHITE, 1.);
             for row in ROWS.iter().filter(|r| r.page == id) {
-                let enter = smooth((t - 0.56 - 0.022 * row.line as f32) / 0.26);
-                g.layer(a * enter, dx, 8. * (1. - enter));
                 row_draw(g, surf, u, *row);
             }
         }
-        g.layer(footer, 0., (sh.y + sh.h - 560.).max(-16.));
+        g.layer(1., 0., 0.);
         g.fill(surf, area(0., 504., 784., 1. / g.s), 0., WHITE, 0.06);
         for (i, (title, x, w)) in BUTTONS.iter().enumerate() {
             button(g, surf, u, Hit::Button(i), area(*x, 516., *w, 32.), title, i == 2);
@@ -1591,24 +1610,12 @@ impl Graphics {
             );
         }
         g.layer(1., 0., 0.);
-        let origin_card = card_rect(&c, u.m0, 1.);
-        let origin_scale = (u.origin.w / (origin_card.right - origin_card.left) as f32)
-            .min(u.origin.h / (origin_card.bottom - origin_card.top) as f32);
-        let p = mix(origin_scale, scale, t);
-        let end = card_rect(&c, m, g.s * scale);
-        let m = mix(u.m0, m, t);
-        let visible = card_rect(&c, m, g.s * p);
-        let x = mix(u.origin.x, preview_area.x + (preview_area.w - (end.right - end.left) as f32 / g.s) / 2., t);
-        let y = mix(u.origin.y, preview_area.y + (preview_area.h - (end.bottom - end.top) as f32 / g.s) / 2., t);
-        let dest = area(
-            x,
-            y,
-            (visible.right - visible.left) as f32 / g.s,
-            (visible.bottom - visible.top) as f32 / g.s,
-        );
-        // The first and last frames use the main renderer's exact premultiplied pixels.
-        let live = 1. - smooth(t / 0.36);
-        if (live < 1. || desktop.is_none()) && style_alpha > 0. {
+        if style_alpha > 0. {
+            let visible = card_rect(&c, m, g.s * scale);
+            let w = (visible.right - visible.left) as f32;
+            let h = (visible.bottom - visible.top) as f32;
+            let x = preview_area.x * g.s + (preview_area.w * g.s - w) / 2.;
+            let y = preview_area.y * g.s + (preview_area.h * g.s - h) / 2.;
             let (_, current) = crate::smtc::latest_snapshot();
             let mut preview_media = sample.clone();
             if u.alternate_cover && !u.closing {
@@ -1618,18 +1625,9 @@ impl Graphics {
                 preview_media.cover_bytes = current.cover_bytes.clone();
                 preview_media.cover_hash = current.cover_hash;
             }
-            let (dx, dy) = if t >= 1. && (p - goal).abs() < 1e-4 {
-                ((x * g.s).round(), (y * g.s).round())
-            } else {
-                (x * g.s, y * g.s)
-            };
-            let preview_dst = RectF {
-                left: dx,
-                top: dy,
-                right: dx + (visible.right - visible.left) as f32,
-                bottom: dy + (visible.bottom - visible.top) as f32,
-            };
-            surf.set_opacity(mix(1., style_alpha, t));
+            let (x, y) = if (scale - goal).abs() < 1e-4 { (x.round(), y.round()) } else { (x, y) };
+            let preview_dst = crate::render::rect(x, y, x + w, y + h);
+            surf.set_opacity(style_alpha);
             let result = crate::RENDERER.with(|r| {
                 r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
                     surf,
@@ -1644,14 +1642,7 @@ impl Graphics {
             surf.set_opacity(1.);
             u.moving |= result?;
         }
-        if let Some(image) = desktop.as_ref().filter(|_| live > 0.) {
-            let dst = u.origin.lerp(dest, smooth(t / 0.36)).physical(g.s);
-            surf.blit_image_rect(image, source, dst, live);
-        }
-        if t == 1. {
-            popup(g, surf, u)?;
-        }
-        Ok(())
+        popup(g, surf, u)
     }
 }
 
@@ -1688,7 +1679,7 @@ struct Page {
     programmatic: Cell<bool>,
     painting: Cell<bool>,
 }
-unsafe fn desktop(main: HWND) -> Result<(RECT, RECT, f32)> {
+unsafe fn desktop(main: HWND) -> Result<(RECT, RECT)> {
     let mut bounds = RECT::default();
     GetWindowRect(main, &mut bounds)?;
     let m = crate::MORPH.get();
@@ -1704,7 +1695,7 @@ unsafe fn desktop(main: HWND) -> Result<(RECT, RECT, f32)> {
         top: bounds.top.saturating_add(local.top),
         bottom: bounds.top.saturating_add(local.bottom),
     };
-    Ok((screen, local, m))
+    Ok((screen, local))
 }
 impl Page {
     fn edit(&self, key: Key, pop: bool) -> Option<HWND> {
@@ -1733,7 +1724,7 @@ impl Page {
         Ok(())
     }
     unsafe fn anchor(&self) -> Result<()> {
-        let (screen, src, m) = desktop(self.main)?;
+        let (screen, src) = desktop(self.main)?;
         let mut bounds = RECT::default();
         GetWindowRect(self.hwnd, &mut bounds)?;
         let s = self.scale.get();
@@ -1744,7 +1735,6 @@ impl Page {
         let origin = area(x.clamp(0., 784. - w), y.clamp(0., 560. - h), w, h);
         {
             let mut u = self.ui.borrow_mut();
-            u.m0 = m;
             u.origin = origin;
             u.far = x + w <= 0.
                 || x >= 784.
@@ -1832,9 +1822,6 @@ impl Page {
             let (alpha, delay, done) = {
                 let mut u = self.ui.borrow_mut();
                 let alpha = gfx.draw(&mut u, first)?;
-                if u.u.value == 1. && !u.closing {
-                    gfx.desktop = None;
-                }
                 let pending = u
                     .hint
                     .into_iter()
@@ -1901,6 +1888,7 @@ impl Page {
         HIDDEN.set(true);
         crate::warn("settings return anchor", self.anchor());
         crate::warn("pause hidden card", crate::redraw(self.main));
+        crate::warn("capture settings for close", self.graphics.borrow_mut().capture_transition(&mut self.ui.borrow_mut()));
         self.request();
     }
     unsafe fn show_edit(&self, k: Key, pop: bool) -> Result<()> {
@@ -2334,6 +2322,7 @@ fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         ArtistSize => dst.artist_size = src.artist_size,
         Dock => dst.dock_mode = src.dock_mode,
         Mini => dst.mini_style = src.mini_style,
+        MiniScale => dst.mini_scale = src.mini_scale,
         X => dst.x = src.x,
         Y => dst.y = src.y,
         OffsetX => dst.island_offset_x = src.island_offset_x,
@@ -2407,7 +2396,7 @@ pub(super) unsafe fn sync_external() {
                 u.hsv = hsv(color(&ext_val).unwrap_or(0), u.hsv[0]);
             }
             u.pulses.insert(k, now + Duration::from_millis(200));
-            if matches!(k, Dock | X | Y | IslandWidth) && u.page != 2 {
+            if matches!(k, Dock | X | Y | IslandWidth | MiniScale) && u.page != 2 {
                 u.hint = Some(now + Duration::from_millis(1200));
             }
             if let Some((ek, pop)) = u.editing {
@@ -2467,7 +2456,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         }
         CLASS_INSTANCE.set(Some(instance));
     }
-    let (screen, _, _) = desktop(main)?;
+    let (screen, _) = desktop(main)?;
     let work = crate::monitor_bounds(main)?.rcWork;
     let s = GetDpiForWindow(main) as f32 / 96.;
     if s <= 0. {
