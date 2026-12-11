@@ -1,6 +1,5 @@
 mod input;
 mod layout;
-mod preview;
 mod scene;
 mod schema;
 mod state;
@@ -15,15 +14,15 @@ use crate::{
     config::{
         color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, Theme,
         MAX_ARTIST_SIZE, MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
-        MAX_MINI_SCALE, MAX_PEEK_DURATION_SEC, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH,
-        MIN_ARTIST_SIZE, MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_HEIGHT, MIN_ISLAND_WIDTH,
-        MIN_MINI_SCALE, MIN_PEEK_DURATION_SEC, MIN_TITLE_SIZE, MIN_UI_SCALE, MIN_WIDTH,
+        MAX_MINI_SCALE, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH,
+        MIN_ARTIST_SIZE, MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_ISLAND_WIDTH,
+        MIN_MINI_SCALE, MIN_SETTINGS_HEIGHT, MIN_SETTINGS_WIDTH,
+        MIN_TITLE_SIZE, MIN_UI_SCALE,
     },
     render::{
-        card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask, Image, RectF, Renderer,
+        card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
         Spring, Surface,
     },
-    smtc::MediaSnapshot,
     win32::mouse_xy,
 };
 use std::{
@@ -52,8 +51,6 @@ const WIN: u32 = widgets::PALETTE.bg;
 const RAIL: u32 = widgets::PALETTE.panel;
 const WHITE: u32 = widgets::PALETTE.hi;
 const PAGES: [&str; 7] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源"];
-const MIN_WINDOW_WIDTH: i32 = 780;
-const MIN_WINDOW_HEIGHT: i32 = 560;
 const TITLE_HEIGHT: f32 = 44.;
 const SIDEBAR_WIDTH: f32 = 176.;
 const FOOTER_HEIGHT: f32 = 56.;
@@ -106,9 +103,6 @@ impl Box2 {
     fn inset(self, d: f32) -> Self {
         area(self.x + d, self.y + d, self.w - 2. * d, self.h - 2. * d)
     }
-    fn at(self, x: f32, y: f32) -> bool {
-        x >= self.x && y >= self.y && x < self.x + self.w && y < self.y + self.h
-    }
     fn lerp(self, b: Self, t: f32) -> Self {
         area(
             mix(self.x, b.x, t),
@@ -144,10 +138,6 @@ impl Key {
 thread_local! {
     static CLASS_INSTANCE:Cell<Option<HINSTANCE>>=const{Cell::new(None)};
     static PAGE:RefCell<Option<Rc<Page>>>=const{RefCell::new(None)};
-    static HIDDEN:Cell<bool>=const{Cell::new(false)};
-}
-pub(super) fn holds_main() -> bool {
-    HIDDEN.get()
 }
 fn page() -> Option<Rc<Page>> {
     PAGE.with(|slot| slot.borrow().clone())
@@ -169,6 +159,7 @@ struct Page {
     queued: Cell<bool>,
     programmatic: Cell<bool>,
     painting: Cell<bool>,
+    shutting_down: Cell<bool>,
 }
 unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     let mut bounds = RECT::default();
@@ -190,6 +181,19 @@ unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     };
     Ok(screen)
 }
+fn settings_placement(config: &Config, card: RECT, work: RECT, dpi: u32) -> (POINT, SIZE) {
+    let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.).round() as i32;
+    let size = SIZE {
+        cx: px(config.settings_w).min(work.right - work.left),
+        cy: px(config.settings_h).min(work.bottom - work.top),
+    };
+    let preferred = config.settings_x.zip(config.settings_y).map(|(x, y)| POINT {
+        x: px(x),
+        y: px(y),
+    });
+    (crate::interaction::settings_origin(card, work, size, dpi, preferred), size)
+}
+
 impl Page {
     unsafe fn request(&self) {
         self.dirty.set(true);
@@ -246,7 +250,6 @@ impl Page {
             })();
             if let Err(e) = recovery {
                 crate::log(format_args!("WARN settings recovery: {e}"));
-                self.restore();
                 crate::warn("close failed canvas", DestroyWindow(self.hwnd));
             }
         }
@@ -257,37 +260,6 @@ impl Page {
         Ok(())
     }
 
-    unsafe fn capture_stage(&self) {
-        let mut u = self.ui.borrow_mut();
-        let g = self.graphics.borrow();
-        let r = u.well().physical(self.scale.get());
-        let left = (r.left as i32).clamp(0, g.dib.size.cx);
-        let top = (r.top as i32).clamp(0, g.dib.size.cy);
-        let width = (r.right as i32).clamp(left, g.dib.size.cx) - left;
-        let height = (r.bottom as i32).clamp(top, g.dib.size.cy) - top;
-        if width <= 0 || height <= 0 {
-            return;
-        }
-        let mut pixels = Vec::new();
-        if pixels
-            .try_reserve_exact(width as usize * height as usize)
-            .is_err()
-        {
-            return;
-        }
-        for y in top..top + height {
-            let start = y as usize * g.dib.size.cx as usize + left as usize;
-            pixels.extend_from_slice(std::slice::from_raw_parts(
-                g.dib.pixels.add(start),
-                width as usize,
-            ));
-        }
-        u.resize_preview = Some(Image {
-            w: width as u32,
-            h: height as u32,
-            pixels,
-        });
-    }
     unsafe fn client_size(&self) -> Result<SIZE> {
         let mut r = RECT::default();
         GetClientRect(self.hwnd, &mut r)?;
@@ -339,7 +311,6 @@ impl Page {
                     .chain(u.scroll_until)
                     .chain(u.saved_until)
                     .chain(u.reset_armed)
-                    .chain(u.cancel_armed)
                     .filter(|end| *end > u.now)
                     .min();
                 let active = !done && (u.fade.is_some() || u.moving || self.dirty.get());
@@ -361,7 +332,6 @@ impl Page {
         self.effect_at.set(pending);
         self.sync_timer()?;
         if done {
-            self.restore();
             DestroyWindow(self.hwnd)?;
         }
         Ok(())
@@ -374,32 +344,41 @@ impl Page {
             (self.scale.get() * 96.).round().max(96.) as u32
         }
     }
-    unsafe fn restore(&self) {
-        if HIDDEN.replace(false) {
-            crate::resume_from_settings(self.main);
+    unsafe fn push_draft(&self) {
+        let dpi = self.main_dpi();
+        let draft = crate::CONFIG.with(|shown| {
+            self.ui.borrow().preview_candidate(&shown.borrow(), dpi)
+        });
+        if let Some(draft) = draft {
+            if let Err(e) = crate::preview_settings(self.main, &draft) {
+                self.ui.borrow_mut().error = Some((Width, e.to_string()));
+                crate::log(format_args!("WARN preview settings: {e}"));
+            }
+        }
+    }
+    unsafe fn rollback(&self) {
+        let saved = self.ui.borrow_mut().reset_to_saved();
+        if IsWindow(self.main).as_bool() && crate::CONFIG.with(|slot| *slot.borrow() != saved) {
+            crate::warn("rollback settings", crate::preview_settings(self.main, &saved));
         }
     }
     unsafe fn close(&self) {
-        if self.ui.borrow().fade.is_some_and(|f| f.to == 0) {
-            return;
-        }
-        self.blur();
-        let base = {
+        let edit = {
             let mut u = self.ui.borrow_mut();
-            u.draft = u.base.clone();
-            u.raw.clear();
-            u.popup_open = false;
-            u.popup = None;
-            u.fade_to(0);
-            u.pressed = None;
-            u.base.clone()
-        };
-        let (_, live_media) = crate::smtc::shared_snapshot();
-        crate::RENDERER.with(|r| {
-            if let Some(card) = r.borrow_mut().as_mut() {
-                card.finish_theme_preview(&base, live_media.as_deref());
+            if u.fade.is_some_and(|f| f.to == 0) {
+                return;
             }
-        });
+            u.fade_to(0);
+            u.editing.take()
+        };
+        // Do not validate or project the raw EDIT when the user discards it.
+        if let Some(h) = edit.and_then(|k| self.edit(k)) {
+            let _ = ShowWindow(h, SW_HIDE);
+        }
+        if GetCapture() == self.hwnd {
+            let _ = ReleaseCapture();
+        }
+        self.rollback();
         self.request();
     }
 }
@@ -419,6 +398,8 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         }
         let _ = ShowWindow(p.hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(p.hwnd);
+        let _ = SetFocus(p.hwnd);
+        p.push_draft();
         p.request();
         return Ok(());
     }
@@ -438,49 +419,49 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         CLASS_INSTANCE.set(Some(instance));
     }
     let screen = card_screen_rect(main)?;
-    let work = crate::interaction::monitor_bounds(main)?.rcWork;
+    let mut monitor = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !GetMonitorInfoW(MonitorFromRect(&screen, MONITOR_DEFAULTTONEAREST), &mut monitor).as_bool() {
+        monitor = crate::interaction::monitor_bounds(main)?;
+    }
+    let work = monitor.rcWork;
     let config = crate::CONFIG.with(|slot| slot.borrow().clone());
-    let s = GetDpiForWindow(main) as f32 / 96.;
-    if s <= 0. {
+    let dpi = GetDpiForWindow(main);
+    if dpi == 0 {
         return Err(Error::from_win32());
     }
-    let px = |v: f32| (v * s).round() as i32;
-    let width = config.settings_w.clamp(MIN_WINDOW_WIDTH, 3840);
-    let height = config.settings_h.clamp(MIN_WINDOW_HEIGHT, 2160);
-    let default_x = (((i64::from(screen.left) + i64::from(screen.right)) / 2) as i32)
-        .saturating_sub(px(width as f32 / 2.));
-    let default_y = (((i64::from(screen.top) + i64::from(screen.bottom)) / 2) as i32)
-        .saturating_sub(px(height as f32 / 2.));
-    let x = config.settings_x.map_or(default_x, |v| px(v as f32)).clamp(
-        work.left,
-        work.right.saturating_sub(px(width as f32)).max(work.left),
-    );
-    let y = config.settings_y.map_or(default_y, |v| px(v as f32)).clamp(
-        work.top,
-        work.bottom.saturating_sub(px(height as f32)).max(work.top),
-    );
+    let (origin, size) = settings_placement(&config, screen, work, dpi);
     let hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_APPWINDOW,
         CLASS,
         w!("Cattleya 设置"),
         WS_POPUP,
-        x,
-        y,
-        px(width as f32),
-        px(height as f32),
+        origin.x,
+        origin.y,
+        size.cx,
+        size.cy,
         None,
         None,
         instance,
         None,
     )?;
     let result = (|| -> Result<()> {
+        let window_dpi = GetDpiForWindow(hwnd);
+        if window_dpi == 0 {
+            return Err(Error::from_win32());
+        }
+        let size = if window_dpi != dpi {
+            let (origin, size) = settings_placement(&config, screen, work, window_dpi);
+            SetWindowPos(hwnd, None, origin.x, origin.y, size.cx, size.cy,
+                SWP_NOZORDER | SWP_NOACTIVATE)?;
+            size
+        } else {
+            size
+        };
+        let s = window_dpi as f32 / 96.;
         let edits = input::create_edits(hwnd, instance)?;
-        crate::RENDERER.with(|r| {
-            if let Some(card) = r.borrow_mut().as_mut() {
-                card.reset_preview_theme();
-            }
-        });
-        let s = GetDpiForWindow(hwnd) as f32 / 96.;
         let p = Rc::new(Page {
             dirty: Cell::new(false),
             hwnd,
@@ -488,14 +469,8 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
             edits,
             scale: Cell::new(s),
             font: RefCell::default(),
-            ui: RefCell::new(Ui::new(crate::CONFIG.with(|s| s.borrow().clone()))),
-            graphics: RefCell::new(Graphics::new(
-                s,
-                SIZE {
-                    cx: px(width as f32),
-                    cy: px(height as f32),
-                },
-            )?),
+            ui: RefCell::new(Ui::new(config)),
+            graphics: RefCell::new(Graphics::new(s, size)?),
             timer: Cell::new(0),
             resize_modal: Cell::new(false),
             refresh_hz: Cell::new(crate::frame::monitor_refresh_hz(hwnd)),
@@ -504,15 +479,12 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
             queued: Cell::new(false),
             programmatic: Cell::new(false),
             painting: Cell::new(false),
+            shutting_down: Cell::new(false),
         });
         PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
         p.new_font()?;
         p.frame(true)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
-        HIDDEN.set(true);
-        let _ = ShowWindow(main, SW_HIDE);
-        crate::sync_audio();
-        crate::warn("pause hidden card", crate::frame::redraw(main));
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         crate::log(format_args!("Settings opened"));
@@ -540,9 +512,8 @@ pub(super) unsafe fn enable_fallback_timer() {
 }
 
 pub(super) unsafe fn shutdown() {
-    HIDDEN.set(false);
-    crate::sync_audio();
     if let Some(p) = page() {
+        p.shutting_down.set(true);
         crate::warn("close settings", DestroyWindow(p.hwnd));
     }
     if let Some(instance) = CLASS_INSTANCE.take() {
@@ -585,36 +556,36 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_NCHITTEST => {
             let (x, y) = mouse_xy(l);
             let mut pos = POINT { x, y };
-            if p.ui.try_borrow().is_ok_and(|u| u.fade.is_none())
-                && ScreenToClient(hwnd, &mut pos).as_bool()
-            {
-                let s = p.scale.get();
-                let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
-                let mut bounds = RECT::default();
-                let _ = GetClientRect(hwnd, &mut bounds);
-                let width = bounds.right as f32 / s;
-                let height = bounds.bottom as f32 / s;
-                let corner = (x < 12. || x >= width - 12.) && (y < 12. || y >= height - 12.);
-                let edge = if corner { 12. } else { 6. };
-                let left = x < edge;
-                let right = x >= width - edge;
-                let top = y < edge;
-                let bottom = y >= height - edge;
-                if left || right || top || bottom {
-                    let hit = match (left, right, top, bottom) {
-                        (true, _, true, _) => HTTOPLEFT,
-                        (_, true, true, _) => HTTOPRIGHT,
-                        (true, _, _, true) => HTBOTTOMLEFT,
-                        (_, true, _, true) => HTBOTTOMRIGHT,
-                        (true, _, _, _) => HTLEFT,
-                        (_, true, _, _) => HTRIGHT,
-                        (_, _, true, _) => HTTOP,
-                        _ => HTBOTTOM,
-                    };
-                    return LRESULT(hit as isize);
-                }
-                if y < TITLE_HEIGHT && x < width - 168. {
-                    return LRESULT(HTCAPTION as isize);
+            if let Ok(u) = p.ui.try_borrow() {
+                if u.fade.is_none() && ScreenToClient(hwnd, &mut pos).as_bool() {
+                    let s = p.scale.get();
+                    let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
+                    let mut bounds = RECT::default();
+                    let _ = GetClientRect(hwnd, &mut bounds);
+                    let width = bounds.right as f32 / s;
+                    let height = bounds.bottom as f32 / s;
+                    let corner = (x < 12. || x >= width - 12.) && (y < 12. || y >= height - 12.);
+                    let edge = if corner { 12. } else { 6. };
+                    let left = x < edge;
+                    let right = x >= width - edge;
+                    let top = y < edge;
+                    let bottom = y >= height - edge;
+                    if left || right || top || bottom {
+                        let hit = match (left, right, top, bottom) {
+                            (true, _, true, _) => HTTOPLEFT,
+                            (_, true, true, _) => HTTOPRIGHT,
+                            (true, _, _, true) => HTBOTTOMLEFT,
+                            (_, true, _, true) => HTBOTTOMRIGHT,
+                            (true, _, _, _) => HTLEFT,
+                            (_, true, _, _) => HTRIGHT,
+                            (_, _, true, _) => HTTOP,
+                            _ => HTBOTTOM,
+                        };
+                        return LRESULT(hit as isize);
+                    }
+                    if y < TITLE_HEIGHT && x < u.chrome(Hit::Advanced).x {
+                        return LRESULT(HTCAPTION as isize);
+                    }
                 }
             }
             return LRESULT(HTCLIENT as isize);
@@ -622,18 +593,17 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_NCLBUTTONDBLCLK => return LRESULT(0),
         WM_ENTERSIZEMOVE => {
             p.blur();
-            p.capture_stage();
         }
         WM_SIZE if w.0 != SIZE_MINIMIZED as usize => {
-            if !p.painting.get() && p.ui.try_borrow().is_ok_and(|u| u.resize_preview.is_none()) {
+            if !p.painting.get() {
                 p.request();
             }
         }
         WM_SIZING => {
             if let Some(rect) = (l.0 as *mut RECT).as_mut() {
                 let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
-                let min_w = (MIN_WINDOW_WIDTH as f32 * dpi).round() as i32;
-                let min_h = (MIN_WINDOW_HEIGHT as f32 * dpi).round() as i32;
+                let min_w = (MIN_SETTINGS_WIDTH as f32 * dpi).round() as i32;
+                let min_h = (MIN_SETTINGS_HEIGHT as f32 * dpi).round() as i32;
                 if rect.right - rect.left < min_w {
                     if matches!(w.0, 1 | 4 | 7) {
                         rect.left = rect.right - min_w;
@@ -663,38 +633,33 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             p.resize_modal.set(false);
             p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd));
             crate::warn("stop resize timer", p.clock(0).and_then(|_| p.sync_timer()));
-            p.ui.borrow_mut().resize_preview = None;
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() {
                 let dpi = GetDpiForWindow(hwnd).max(96) as f32;
                 let logical = |v: i32| (f64::from(v) * 96. / f64::from(dpi)).round() as i32;
-                let update = |c: &mut Config| {
-                    c.settings_w = logical(rect.right - rect.left).clamp(MIN_WINDOW_WIDTH, 3840);
-                    c.settings_h = logical(rect.bottom - rect.top).clamp(MIN_WINDOW_HEIGHT, 2160);
-                    c.settings_x = Some(logical(rect.left));
-                    c.settings_y = Some(logical(rect.top));
-                };
-                {
-                    let mut u = p.ui.borrow_mut();
-                    update(&mut u.base);
-                    update(&mut u.draft);
-                }
-                crate::CONFIG.with(|c| update(&mut c.borrow_mut()));
-                let width = logical(rect.right - rect.left)
-                    .clamp(MIN_WINDOW_WIDTH, 3840)
-                    .to_string();
-                let height = logical(rect.bottom - rect.top)
-                    .clamp(MIN_WINDOW_HEIGHT, 2160)
-                    .to_string();
-                let x = logical(rect.left).to_string();
-                let y = logical(rect.top).to_string();
-                if let Err(error) = crate::config::write_keys(&[
-                    ("settings_w", &width),
-                    ("settings_h", &height),
-                    ("settings_x", &x),
-                    ("settings_y", &y),
+                let width = logical(rect.right - rect.left).clamp(MIN_SETTINGS_WIDTH, 3840);
+                let height = logical(rect.bottom - rect.top).clamp(MIN_SETTINGS_HEIGHT, 2160);
+                let x = logical(rect.left);
+                let y = logical(rect.top);
+                match crate::config::write_keys(&[
+                    ("settings_w", &width.to_string()),
+                    ("settings_h", &height.to_string()),
+                    ("settings_x", &x.to_string()),
+                    ("settings_y", &y.to_string()),
                 ]) {
-                    crate::log(format_args!("WARN saving settings geometry: {error}"));
+                    Ok(()) => {
+                        let update = |c: &mut Config| {
+                            c.settings_w = width;
+                            c.settings_h = height;
+                            c.settings_x = Some(x);
+                            c.settings_y = Some(y);
+                        };
+                        let mut u = p.ui.borrow_mut();
+                        update(&mut u.base);
+                        update(&mut u.draft);
+                        crate::CONFIG.with(|c| update(&mut c.borrow_mut()));
+                    }
+                    Err(e) => crate::log(format_args!("WARN saving settings geometry: {e}")),
                 }
             }
             p.request();
@@ -746,21 +711,16 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             }
         }
         WM_DISPLAYCHANGE => p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd)),
-        WM_CLOSE => p.cancel(),
+        WM_CLOSE => p.close(),
         WM_DESTROY => {
             crate::warn("stop settings timer", p.clock(0));
-            p.restore();
+            if !p.shutting_down.get() {
+                p.rollback();
+            }
         }
         WM_NCDESTROY => {
             PAGE.with(|slot| slot.borrow_mut().take());
             drop(p);
-            crate::RENDERER.with(|r| {
-                if let Ok(mut slot) = r.try_borrow_mut() {
-                    if let Some(card) = slot.as_mut() {
-                        card.release_preview();
-                    }
-                }
-            });
             crate::trim_memory();
             crate::log(format_args!("Settings closed"));
             return DefWindowProcW(hwnd, msg, w, l);

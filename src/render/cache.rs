@@ -2,21 +2,19 @@ use super::animation::Animation;
 use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic, horizontal_progress_bounds};
 use super::cover::CoverId;
 use super::layout::{buttons, expanded_size, geometry, mini_scale_ratio, scaled_size};
-use super::surface::{self, check_dib_budget, MAX_CARD_DIB_BYTES};
-use super::text::{ensure_fonts_for, Fonts};
-use super::theme::{extract_ambient, ThemeAnimator};
-use super::{card_rect, mini, portrait, rect, Cache, Image, RectF, Renderer, Surface, ThemePalette};
+use super::surface;
+use super::text::Fonts;
+use super::{card_rect, portrait, rect, Cache, RectF, Surface, ThemePalette};
 use crate::config::{
-    CardStyle, Config, DockMode, MiniStyle, Theme, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
+    CardStyle, Config, DockMode, MiniStyle, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
     MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_WIDTH,
 };
 use crate::smtc::{MediaSnapshot, Order};
-use std::time::Instant;
-use windows::core::{Error, Result};
-use windows::Win32::Foundation::{E_FAIL, E_INVALIDARG, E_OUTOFMEMORY, SIZE};
+use windows::core::Result;
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
-// Compare the effective appearance, including the current animated palette, on both paths.
+// Key the base pixels on the effective appearance, including the animated palette.
 #[derive(Clone, Copy, PartialEq)]
 struct AppearanceKey {
     width: i32,
@@ -326,199 +324,12 @@ impl Cache {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
-struct PreviewSteadyKey {
-    appearance: AppearanceKey,
-    render_scale_bits: u32,
-    morph_bits: u32,
-    cover: Option<CoverId>,
-}
-
-pub(super) struct PreviewState {
-    theme: ThemeAnimator,
-    live_palette: Option<(CoverId, Option<ThemePalette>)>,
-    cache: Cache,
-    fonts: Option<Fonts>,
-    layer: Image,
-    steady_key: Option<(PreviewSteadyKey, [String; 3])>,
-}
-
-impl PreviewState {
-    fn matches(&self, key: PreviewSteadyKey, text: [&str; 3], w: u32, h: u32, count: usize) -> bool {
-        self.steady_key.as_ref().is_some_and(|(cached, names)|
-            *cached == key && names.each_ref().map(String::as_str) == text)
-            && self.layer.w == w && self.layer.h == h && self.layer.pixels.len() == count
-    }
-
-    fn new() -> Self {
-        Self {
-            theme: ThemeAnimator::new(),
-            live_palette: None,
-            cache: Cache::default(),
-            fonts: None,
-            layer: Image {
-                w: 0,
-                h: 0,
-                pixels: Vec::new(),
-            },
-            steady_key: None,
-        }
-    }
-}
-
-impl Renderer {
-    pub(crate) fn reset_preview_theme(&mut self) {
-        if let Some(preview) = self.preview.as_mut() {
-            preview.theme.reset();
-            preview.steady_key = None;
-        }
-    }
-
-    pub(crate) fn release_preview(&mut self) {
-        self.preview = None;
-    }
-
-    pub(crate) unsafe fn finish_theme_preview(&mut self, c: &Config, media: Option<&MediaSnapshot>) {
-        self.cache.update_cover(media, c.cover_transition, false, Instant::now());
-        let target = self.cache.target_theme(c);
-        if let Some(preview) = self.preview.as_mut() {
-            if preview.theme.targets(target) {
-                self.theme = preview.theme;
-            }
-            preview.theme.reset();
-            preview.steady_key = None;
-        }
-        self.cache.clear_static_base();
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) unsafe fn draw_cached_preview(
-        &mut self,
-        surf: &mut Surface<'_>,
-        c: &Config,
-        render_scale: f32,
-        m: f32,
-        dst: RectF,
-        sample: &MediaSnapshot,
-        live: Option<&MediaSnapshot>,
-    ) -> Result<bool> {
-        if !render_scale.is_finite() || render_scale <= 0.0 {
-            return Ok(false);
-        }
-        let preview = self.preview.get_or_insert_with(PreviewState::new);
-        ensure_fonts_for(
-            &self.write,
-            &self.catalog,
-            self.icon_family,
-            &mut preview.fonts,
-            &mut preview.cache,
-            c,
-            render_scale,
-        )?;
-        let now = Instant::now();
-        preview.cache.update_cover(Some(sample), c.cover_transition, true, now);
-        let cover_moving = preview.cache.advance_cover(now);
-        let target = if c.theme == Theme::Ambient {
-            if let Some(live) = live.filter(|m| !m.cover_bytes.is_empty()) {
-                let id = CoverId::of(live);
-                if !preview.live_palette.is_some_and(|(cached, _)| cached == id) {
-                    let palette = if preview.cache.cover_id == Some(id) {
-                        preview.cache.ambient
-                    } else {
-                        Cache::decode(&live.cover_bytes).ok().as_ref().map(extract_ambient)
-                    };
-                    preview.live_palette = Some((id, palette));
-                }
-            } else {
-                preview.live_palette = None;
-            }
-            preview.live_palette.and_then(|(_, palette)| palette)
-                .unwrap_or(ThemePalette::preset(Theme::Graphite))
-        } else {
-            preview.cache.target_theme(c)
-        };
-        let theme_moving = preview.theme.update(target, now);
-        let tokens = preview.theme.tokens();
-        let card = card_rect(c, m, render_scale);
-        let lw = (card.right - card.left).max(0);
-        let lh = (card.bottom - card.top).max(0);
-        if lw == 0 || lh == 0 {
-            return Ok(theme_moving || cover_moving);
-        }
-        let Some(count) = check_dib_budget(SIZE { cx: lw, cy: lh }, MAX_CARD_DIB_BYTES) else {
-            return Err(Error::new(E_INVALIDARG, "Preview layer exceeds budget"));
-        };
-        let fonts = preview.fonts.as_ref().ok_or(E_FAIL)?;
-        let has_cover = preview.cache.cover.is_some()
-            && !sample.cover_bytes.is_empty()
-            && preview.cache.cover_id == Some(CoverId::of(sample));
-        let key = PreviewSteadyKey {
-            appearance: AppearanceKey::new(c, tokens),
-            render_scale_bits: render_scale.to_bits(),
-            morph_bits: m.to_bits(),
-            cover: has_cover.then(|| CoverId::of(sample)),
-        };
-        let text = [fonts.family.as_str(), sample.title.as_str(), sample.artist.as_str()];
-        let hit = !cover_moving && !theme_moving && preview.matches(key, text, lw as u32, lh as u32, count);
-        if !hit {
-            preview.steady_key = None;
-            let mut a = Animation::new();
-            a.playing = true;
-            a.mini = c.dock_mode.is_mini().then(|| mini::Frame::sample(c));
-            a.dot.value = 1.0;
-            a.progress = 0.42;
-            a.bar.value = if c.progress_enabled { 1.0 } else { 0.0 };
-            a.cover_shade.value = if c.spectrum_enabled { 1.0 } else { 0.0 };
-            for (band, height) in a
-                .bands
-                .iter_mut()
-                .zip([6., 10., 14., 8., 18., 12., 5., 9., 15., 7., 11., 4.])
-            {
-                band.value = height;
-            }
-            let layer = &mut preview.layer;
-            layer.w = lw as u32;
-            layer.h = lh as u32;
-            if layer.pixels.len() != count {
-                layer.pixels.clear();
-                if layer.pixels.capacity() < count {
-                    layer
-                        .pixels
-                        .try_reserve_exact(count)
-                        .map_err(|_| Error::from(E_OUTOFMEMORY))?;
-                }
-                layer.pixels.resize(count, 0);
-            } else {
-                layer.pixels.fill(0);
-            }
-            preview.cache.draw(
-                &mut Surface::from_image(layer),
-                c,
-                &tokens,
-                Some(sample),
-                fonts,
-                render_scale,
-                &a,
-                m,
-                &self.write,
-                Some((-card.left as f32, -card.top as f32)),
-            )?;
-            if !cover_moving && !theme_moving {
-                preview.steady_key = Some((key, text.map(str::to_owned)));
-            }
-        }
-        let source = rect(0.0, 0.0, preview.layer.w as f32, preview.layer.h as f32);
-        surf.blit_image_rect(&preview.layer, source, dst, 1.0);
-        Ok(theme_moving || cover_moving)
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
 
     #[test]
-    fn shared_appearance_tracks_all_fourteen_effective_inputs() {
+    fn appearance_tracks_all_fourteen_effective_inputs() {
         let c = Config::default();
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
@@ -549,7 +360,7 @@ mod tests {
     }
 
     #[test]
-    fn live_and_preview_invalidate_on_their_own_inputs() {
+    fn static_base_invalidates_on_render_inputs_and_text() {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
@@ -568,22 +379,6 @@ mod tests {
             let mut changed = text;
             changed[i] = "changed";
             assert!(!base.matches(live, changed));
-        }
-
-        let key = PreviewSteadyKey { appearance, render_scale_bits: 1.0f32.to_bits(), morph_bits: 0, cover: None };
-        let text = ["font", "title", "artist"];
-        let mut preview = PreviewState::new();
-        preview.steady_key = Some((key, text.map(str::to_owned)));
-        preview.layer = Image { w: 2, h: 3, pixels: vec![0; 6] };
-        assert!(preview.matches(key, text, 2, 3, 6));
-        assert!(!preview.matches(PreviewSteadyKey { morph_bits: 1.0f32.to_bits(), ..key }, text, 2, 3, 6));
-        assert!(!preview.matches(PreviewSteadyKey { render_scale_bits: 1.5f32.to_bits(), ..key }, text, 2, 3, 6));
-        assert!(!preview.matches(key, text, 3, 2, 6));
-        assert!(!preview.matches(key, text, 2, 3, 5));
-        for i in 0..text.len() {
-            let mut changed = text;
-            changed[i] = "changed";
-            assert!(!preview.matches(key, changed, 2, 3, 6));
         }
     }
 }

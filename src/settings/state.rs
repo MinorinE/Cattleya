@@ -8,10 +8,8 @@ pub(super) enum Hit {
     ResetColor(Key),
     Segment(Key, usize),
     Nav(usize),
-    Stage(usize),
     Readout(Key),
     Status,
-    PreviewCollapse,
     Advanced,
     Button(usize),
     Close,
@@ -25,8 +23,6 @@ pub(super) enum Motion {
     Value(Key),
     Dim(Key),
     Pulse(Key),
-    Stage,
-    Collapse,
     Scroll,
     ScrollBar,
     Advanced,
@@ -61,25 +57,17 @@ pub(super) struct Ui {
     tweens: HashMap<Motion, Tween>,
     pub(super) defaults: Config,
     pub(super) bounds: Box2,
-    pub(super) stage_h: f32,
     pub(super) scroll: f32,
     pub(super) scroll_goal: f32,
     pub(super) scroll_until: Option<Instant>,
-    pub(super) stage_mode: usize,
-    pub(super) resize_preview: Option<Image>,
     pub(super) draft: Config,
     pub(super) base: Config,
-    pub(super) alternate_cover: bool,
     pub(super) raw: HashMap<Key, String>,
     pub(super) error: Option<(Key, String)>,
     pub(super) notice: String,
     pub(super) page: usize,
-    pub(super) advanced: bool,
-    pub(super) preview_collapsed: bool,
-    pub(super) cancel_armed: Option<Instant>,
     pub(super) reset_armed: Option<Instant>,
     pub(super) saved_until: Option<Instant>,
-    pub(super) saved_to_disk: bool,
     pub(super) focus: Option<Hit>,
     pub(super) hover: Option<Hit>,
     pub(super) pressed: Option<Hit>,
@@ -95,31 +83,21 @@ pub(super) struct Ui {
 impl Ui {
     pub(super) fn new(c: Config) -> Self {
         let now = Instant::now();
-        let advanced = c.settings_advanced;
-        let preview_collapsed = c.settings_preview_collapsed;
         Self {
             tweens: HashMap::new(),
             defaults: Config::default(),
             bounds: area(0., 0., c.settings_w as f32, c.settings_h as f32),
-            stage_h: preview::stage_height(c.settings_h as f32, preview_collapsed),
             scroll: 0.,
             scroll_goal: 0.,
             scroll_until: None,
-            stage_mode: preview::stage_for(c.dock_mode),
-            resize_preview: None,
             base: c.clone(),
-            alternate_cover: false,
             draft: c,
             raw: HashMap::new(),
             error: None,
             notice: String::new(),
             page: 0,
-            advanced,
-            preview_collapsed,
-            cancel_armed: None,
             reset_armed: None,
             saved_until: None,
-            saved_to_disk: false,
             focus: None,
             hover: None,
             pressed: None,
@@ -170,9 +148,6 @@ impl Ui {
             self.scroll = 0.;
             self.scroll_goal = 0.;
             self.page = page;
-            if page == Dock.row().page {
-                self.stage_mode = preview::stage_for(self.draft.dock_mode);
-            }
         }
         self.popup_open = false;
     }
@@ -190,12 +165,6 @@ impl Ui {
     pub(super) fn set(&mut self, k: Key, v: String) {
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
-            self.stage_mode = match k {
-                Style => 0,
-                Mini | MiniScale => 1,
-                IslandWidth => 2,
-                _ => preview::stage_for(self.draft.dock_mode),
-            };
             if k == ThemeKey {
                 for ck in [Bg, TitleColor, ArtistColor, Accent] {
                     self.raw.remove(&ck);
@@ -207,7 +176,6 @@ impl Ui {
             self.raw.insert(k, v);
         }
         self.saved_until = None;
-        self.cancel_armed = None;
         self.reset_armed = None;
         self.notice.clear();
         self.error = None;
@@ -225,15 +193,42 @@ impl Ui {
                 }
             }
         }
-        let mut horiz = checked.clone();
-        horiz.card_style = CardStyle::Horizontal;
-        if !card_size_within_budget(&checked, main_dpi)
-            || !card_size_within_budget(&horiz, main_dpi)
-        {
-            Some((Width, "画布尺寸在当前缩放与 DPI 下超过位图预算。".into()))
+        if !Self::fits(&checked, main_dpi) {
+            Some((Width, "窗口尺寸在当前显示器 DPI 下超出位图预算。".into()))
         } else {
             None
         }
+    }
+    fn fits(c: &Config, dpi: u32) -> bool {
+        let mut horizontal = c.clone();
+        horizontal.card_style = CardStyle::Horizontal;
+        card_size_within_budget(c, dpi) && card_size_within_budget(&horizontal, dpi)
+    }
+    // An invalid EDIT string lives in raw, not in the typed draft. It cannot
+    // disturb the main card or prevent other valid fields from previewing.
+    pub(super) fn preview_candidate(&self, displayed: &Config, dpi: u32) -> Option<Config> {
+        (&self.draft != displayed && Self::fits(&self.draft, dpi)).then(|| self.draft.clone())
+    }
+    pub(super) fn mark_saved(&mut self, draft: Config) {
+        self.base = draft;
+        self.raw.clear();
+        self.notice.clear();
+        self.error = None;
+        self.saved_until = Some(Instant::now() + Duration::from_millis(1600));
+    }
+    pub(super) fn reset_to_saved(&mut self) -> Config {
+        self.draft = self.base.clone();
+        self.raw.clear();
+        self.notice.clear();
+        self.error = None;
+        self.popup_open = false;
+        self.popup = None;
+        self.pressed = None;
+        if self.page >= self.page_count() {
+            self.change_page(0);
+            self.focus = None;
+        }
+        self.base.clone()
     }
     pub(super) fn dirty(&self) -> usize {
         let theme_changed = self.value(ThemeKey) != ThemeKey.value(&self.base);
@@ -257,45 +252,37 @@ impl Ui {
                 self.value(r.key) != r.key.value(&self.base)
             })
             .count()
+            + usize::from(self.draft.settings_advanced != self.base.settings_advanced)
     }
     pub(super) fn open_color(&mut self, key: Key) {
         self.popup = Some(key);
         self.popup_open = true;
+        self.reveal(key);
+        self.springs.remove(&Motion::Scroll);
     }
     pub(super) fn tokens(&self) -> [u32; 6] {
         let (bg, title, artist, accent) = self.draft.theme.preset_colors();
         [bg, title, artist, accent, WIN, WHITE]
-    }
-    pub(super) fn token_rect(&self, i: usize) -> Box2 {
-        self.popup
-            .map(|k| {
-                let (_, r) = self.boxes(k);
-                area(r.x + 22. * i as f32, r.y + r.h + 5., 14., 14.)
-            })
-            .unwrap_or_default()
     }
     pub(super) fn scroll_by(&mut self, delta: f32) {
         self.scroll_goal = (self.scroll_goal + delta).clamp(0., self.scroll_limit());
         self.scroll_until = Some(Instant::now() + Duration::from_millis(800));
     }
     pub(super) fn page_count(&self) -> usize {
-        if self.advanced {
+        if self.draft.settings_advanced {
             PAGES.len()
         } else {
             3
         }
     }
-    pub(super) fn drag(&mut self, id: Hit, x: f32, _y: f32) {
-        match id {
-            Hit::Field(k) => {
-                if let Slider(min, max, step) = k.row().kind {
-                    let (_, r) = self.boxes(k);
-                    let fraction = ((x - r.x) / (r.w - 90.).max(1.)).clamp(0., 1.);
-                    let value = min + ((max - min) * fraction / step).round() * step;
-                    self.set(k, ((value * 100.).round() / 100.).to_string());
-                }
+    pub(super) fn drag(&mut self, id: Hit, x: i32, scale: f32) {
+        if let Hit::Field(k) = id {
+            if let Slider(min, max, step) = k.row().kind {
+                let r = layout::slider_rects(self.boxes(k).1);
+                let fraction = r.fraction_at_pixel(x, scale);
+                let value = min + ((max - min) * fraction / step).round() * step;
+                self.set(k, ((value * 100.).round() / 100.).to_string());
             }
-            _ => (),
         }
     }
 }
@@ -319,25 +306,51 @@ mod tests {
     }
 
     #[test]
-    fn dock_edits_resync_the_stage_without_overwriting_the_selected_dock() {
+    fn changed_typed_draft_previews_without_changing_saved_and_cancel_restores_it() {
+        let saved = Config::default();
+        let mut u = Ui::new(saved.clone());
+        assert!(u.preview_candidate(&saved, 96).is_none());
+
+        u.set(Alpha, "256".into());
+        assert!(u.preview_candidate(&saved, 96).is_none());
+        u.set(Dock, "3".into());
+        u.set(MiniScale, "1.10".into());
+        let live = u.preview_candidate(&saved, 96);
+        assert!(live.as_ref().is_some_and(|c| {
+            c.dock_mode == DockMode::MiniRight && c.mini_scale == 1.10 && c.bg_alpha == saved.bg_alpha
+        }));
+        assert!(live.as_ref().is_some_and(|c| u.preview_candidate(c, 96).is_none()));
+        assert!(u.base == saved);
+        assert!(u.reset_to_saved() == saved);
+        assert!(u.draft == saved && u.raw.is_empty());
+    }
+
+    #[test]
+    fn successful_apply_becomes_the_next_cancel_baseline() {
         let mut u = Ui::new(Config::default());
-        u.change_page(Dock.row().page);
-        for (i, stage) in [0, 2, 1, 1, 2].into_iter().enumerate() {
-            u.stage_mode = (stage + 1) % 3; // manual preview override
-            u.set(Dock, i.to_string());
-            assert_eq!(u.stage_mode, stage);
-            assert_eq!(u.draft.dock_mode, MODES[i]);
-            assert_eq!(Mini.dim(&u.draft), stage != 1);
-            assert_eq!(MiniScale.dim(&u.draft), stage != 1);
-            assert_eq!(IslandWidth.dim(&u.draft), stage != 2);
-            assert_eq!(Snap.dim(&u.draft), stage == 2);
-        }
-        assert!(u.targets().iter().any(|(hit, _)| *hit == Hit::Field(MiniScale)));
-        for (key, value, stage) in [(Mini, "1", 1), (Style, "1", 0),
-            (MiniScale, "1.10", 1), (IslandWidth, "240", 2)] {
-            u.set(key, value.to_owned());
-            assert_eq!(u.stage_mode, stage);
-            assert_eq!(u.draft.dock_mode, DockMode::IslandTop);
+        u.set(Alpha, "0".into());
+        u.mark_saved(u.draft.clone());
+        u.set(Alpha, "123".into());
+        u.set(Dock, "4".into());
+        let saved = u.reset_to_saved();
+        assert_eq!(saved.bg_alpha, 0);
+        assert_eq!(saved.dock_mode, Config::default().dock_mode);
+        assert!(u.draft == saved);
+        assert_eq!(u.dirty(), 0);
+    }
+
+    #[test]
+    fn actual_drag_uses_the_painted_track_at_each_dpi() {
+        let mut u = Ui::new(Config::default());
+        let id = Hit::Field(UiScale);
+        u.scroll = 7.25;
+        for scale in [1., 1.25, 1.5] {
+            let track = layout::slider_rects(u.boxes(UiScale).1).track.physical(scale);
+            for (x, expected) in [(track.left, MIN_UI_SCALE), (track.right, MAX_UI_SCALE)] {
+                assert_eq!(u.hit(x as i32, track.top as i32, scale), Some(id));
+                u.drag(id, x as i32, scale);
+                assert_eq!(u.draft.ui_scale, expected);
+            }
         }
     }
 

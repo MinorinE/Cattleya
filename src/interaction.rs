@@ -2,7 +2,7 @@
 use std::cell::{Cell, RefCell};
 use std::time::{Duration, Instant};
 use windows::core::{w, Error, Result};
-use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
+use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
@@ -192,12 +192,45 @@ pub(crate) unsafe fn monitor_bounds(hwnd:HWND)->Result<MONITORINFO> {
     Ok(mi)
 }
 
+/// Choose a physical-pixel origin on this monitor. Keep a saved position when it
+/// leaves the card clear; otherwise minimize overlap, then movement. Coordinates
+/// stay signed throughout (a monitor may be left of or above the primary one).
+pub(crate) fn settings_origin(card: RECT, work: RECT, size: SIZE, dpi: u32, preferred: Option<POINT>) -> POINT {
+    let (w, h) = (i64::from(size.cx), i64::from(size.cy));
+    let (l, t, r, b) = (i64::from(card.left), i64::from(card.top), i64::from(card.right), i64::from(card.bottom));
+    let (xmin, ymin) = (i64::from(work.left), i64::from(work.top));
+    let xmax = (i64::from(work.right) - w).max(xmin);
+    let ymax = (i64::from(work.bottom) - h).max(ymin);
+    let gap = (12 * i64::from(dpi) + 48) / 96;
+    let (x0, y0) = preferred.map_or((r + gap, t), |p| (i64::from(p.x), i64::from(p.y)));
+    let (x0, y0) = (x0.clamp(xmin, xmax), y0.clamp(ymin, ymax));
+    // Each axis' overlap is flat or linear between rectangle edges; include
+    // the work-area extremes so cramped displays choose the least overlap.
+    let mut best = (i64::MAX, i64::MAX, i64::MAX);
+    let mut point = POINT::default();
+    for x in [x0, r + gap, l - w - gap, xmin, xmax] {
+        let x = x.clamp(xmin, xmax);
+        for y in [y0, b + gap, t - h - gap, ymin, ymax] {
+            let y = y.clamp(ymin, ymax);
+            let overlap = |pad: i64| {
+                ((x + w).min(r + pad) - x.max(l - pad)).max(0)
+                    * ((y + h).min(b + pad) - y.max(t - pad)).max(0)
+            };
+            let score = (overlap(0), overlap(gap), (x - x0).abs() + (y - y0).abs());
+            if score < best {
+                best = score;
+                point = POINT { x: x as i32, y: y as i32 };
+            }
+        }
+    }
+    point
+}
+
 pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
     if c.dock_mode.is_free() && !move_floating {return Ok(());}
     let dpi=GetDpiForWindow(hwnd);
     if dpi==0 {return Err(Error::from_win32());}
-    let scale=dpi as f32/96.0;
-    let px=|v:i32|(v as f32*scale).round() as i32;
+    let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.0).round() as i32;
     let size = || render::physical_size(c, render::effective_scale(c, dpi));
     let mi=monitor_bounds(hwnd)?;
     let work=mi.rcWork;
@@ -269,6 +302,14 @@ pub(crate) unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     settings::sync_external();
     sync_audio();
     Ok(())
+}
+
+// Reconfiguring a card is not a mouse-up. In particular, ReleaseCapture can
+// synchronously send WM_CAPTURECHANGED, which normally *saves* an active resize.
+pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
+    DRAGGING.set(false);
+    RESIZING.set(None);
+    clear_pointer(hwnd);
 }
 
 pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
@@ -444,8 +485,7 @@ unsafe fn drag_card(hwnd: HWND) {
     DRAGGING.set(true);
     modal(hwnd, || SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0)));
     REFRESH_HZ.set(refresh_hz(hwnd));
-    DRAGGING.set(false);
-    if IsWindow(hwnd).as_bool() {
+    if DRAGGING.replace(false) && IsWindow(hwnd).as_bool() {
         warn("save position", save_position(hwnd, true));
         warn("snap redraw", redraw(hwnd));
     }
@@ -594,6 +634,30 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod peek_tests {
     use super::*;
+
+    #[test]
+    fn settings_obeys_signed_work_bounds_and_scales_only_the_gap() {
+        let work = RECT { left: -2560, top: -320, right: 0, bottom: 1080 };
+        let card = RECT { left: -2100, top: -200, right: -1620, bottom: -64 };
+        let size = SIZE { cx: 1080, cy: 720 };
+        let p = settings_origin(card, work, size, 144, None);
+        assert_eq!((p.x, p.y), (-1602, -200));
+        let saved = POINT { x: -2400, y: 50 };
+        let p = settings_origin(card, work, size, 144, Some(saved));
+        assert_eq!((p.x, p.y), (saved.x, saved.y));
+        let p = settings_origin(card, work, size, 144, Some(POINT { x: -2150, y: -230 }));
+        assert!(p.x >= card.right || p.y >= card.bottom || p.x + size.cx <= card.left || p.y + size.cy <= card.top);
+    }
+
+    #[test]
+    fn cramped_settings_placement_minimizes_overlap_and_keeps_title_reachable() {
+        let work = RECT { left: -1000, top: 0, right: 0, bottom: 650 };
+        let card = RECT { left: -600, top: 200, right: -200, bottom: 500 };
+        let p = settings_origin(card, work, SIZE { cx: 800, cy: 560 }, 96, None);
+        assert_eq!(p.x, -1000); // Covers 400 x 300 on the right, but only 200 x 300 here.
+        let p = settings_origin(card, work, SIZE { cx: 1200, cy: 700 }, 96, None);
+        assert_eq!((p.x, p.y), (work.left, work.top));
+    }
 
     #[test]
     fn dock_resize_hits_only_the_folded_inward_mini_edge_or_either_island_edge() {

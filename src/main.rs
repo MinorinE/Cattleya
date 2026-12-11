@@ -17,11 +17,11 @@ use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use config::{DockMode, MiniStyle};
+use config::MiniStyle;
 use desktop::{apply_topmost, install_tray, menu, raise_above_taskbar, sync_fullscreen,
     FULLSCREEN_HIDDEN, WM_APP_SYNC_FOREGROUND, WM_APP_TRAY};
 use frame::{dispatch_messages, redraw, refresh_hz, FrameTimer, PACE, REFRESH_HZ};
-use interaction::{clear_pointer, finish_resize, on_card, position, MORPH};
+use interaction::{finish_resize, on_card, position, MORPH};
 use render::Pace;
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
@@ -200,7 +200,6 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
 
 pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
-        && !settings::holds_main()
         && CONFIG.with(|slot| {
             let c = slot.borrow();
             c.spectrum_enabled && (!c.dock_mode.is_mini() || MORPH.get() > 0.0 || c.mini_style == MiniStyle::Capsule)
@@ -209,23 +208,6 @@ pub(crate) fn sync_audio() {
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
     });
-}
-
-pub(crate) unsafe fn resume_from_settings(hwnd: HWND) {
-    if !IsWindow(hwnd).as_bool() {
-        sync_audio();
-        return;
-    }
-    warn("fullscreen visibility", sync_fullscreen(hwnd));
-    sync_audio();
-    if !FULLSCREEN_HIDDEN.get() {
-        let _ = ShowWindow(hwnd, SW_SHOWNA);
-        if CONFIG.with(|slot| slot.borrow().always_on_top) {
-            warn("restore topmost", apply_topmost(hwnd, true));
-        }
-        raise_above_taskbar(hwnd);
-        warn("resume main card", redraw(hwnd));
-    }
 }
 
 fn warn(operation: &str, result: Result<()>) {
@@ -244,48 +226,77 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
-    apply_settings(hwnd, config::Config::load())
+    let loaded = config::Config::load();
+    preview_settings(hwnd, &loaded)?;
+    // Only explicit external changes are reconciled with an open editor.
+    settings::sync_external();
+    Ok(())
 }
 
-unsafe fn apply_settings(hwnd: HWND, c: config::Config) -> Result<()> {
-    finish_resize(hwnd);
-    let keep_monitor = CONFIG.with(|slot| {
-        let old = slot.borrow();
-        (c.card_style != old.card_style || c.mini_style != old.mini_style || c.mini_scale != old.mini_scale)
-            && (c.dock_mode, c.x, c.y) == (old.dock_mode, old.x, old.y)
-    });
-    clear_pointer(hwnd);
-    set_click_through(hwnd, c.click_through)?;
-    if CONFIG.with(|slot| slot.borrow().dock_mode != c.dock_mode) {
+/// Project a validated draft (or the editor's saved baseline) through the real card.
+/// No disk I/O, editor callbacks, or synthesized pointer/resize completion.
+pub(crate) unsafe fn preview_settings(hwnd: HWND, next: &config::Config) -> Result<()> {
+    let previous = CONFIG.with(|slot| slot.borrow().clone());
+    if let Err(err) = project_card(hwnd, &previous, next) {
+        warn("restore previous card after failed preview", project_card(hwnd, next, &previous));
+        return Err(err);
+    }
+    Ok(())
+}
+
+unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> Result<()> {
+    let dock_changed = c.dock_mode != old.dock_mode;
+    let moved = (c.x, c.y) != (old.x, old.y);
+    let geometry = moved || dock_changed
+        || (c.width, c.height, c.ui_scale, c.card_style) != (old.width, old.height, old.ui_scale, old.card_style)
+        || (c.mini_style, c.mini_scale) != (old.mini_style, old.mini_scale)
+        || (c.island_width, c.island_offset_x, c.island_offset_y) != (old.island_width, old.island_offset_x, old.island_offset_y);
+    if geometry || c.click_through != old.click_through {
+        interaction::discard_pointer(hwnd);
+    }
+    if dock_changed {
         interaction::reset_dock();
-        if settings::holds_main() {
-            RENDERER.with(|slot| {
-                if let Some(card) = slot.borrow_mut().as_mut() {
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(card) = state.as_mut() {
                     card.reset_morph(c.dock_mode.is_free());
                     MORPH.set(card.morph());
                 }
-            });
-        }
+            }
+        });
     }
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
-    settings::sync_external();
-    apply_topmost(hwnd, c.always_on_top)?;
-    sync_fullscreen(hwnd)?;
-    sync_audio();
-    WORKER.with(|slot| {
-        if let Some(worker) = slot.borrow().as_ref() { worker.set_filter(c.preferred_app.clone(), c.fallback_any_player); }
-    });
-    // Recalculate once if the requested position moves the window to another DPI.
-    for _ in 0..2 {
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 { return Err(Error::from_win32()); }
-        let physical = |v: i32| (v as f64 * dpi as f64 / 96.0).round() as i32;
-        if !keep_monitor && !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
-            SetWindowPos(hwnd,None,physical(c.x),physical(c.y),0,0,SWP_NOSIZE|SWP_NOACTIVATE|SWP_NOZORDER)?;
-        }
-        position(hwnd,&c,true)?;
-        if GetDpiForWindow(hwnd) == dpi { break; }
+    if c.click_through != old.click_through {
+        set_click_through(hwnd, c.click_through)?;
     }
+    if c.always_on_top != old.always_on_top {
+        apply_topmost(hwnd, c.always_on_top)?;
+    }
+    if geometry {
+        // Keep the current monitor when editing shape/scale or switching dock sides.
+        // An explicit screen position can move the window across a DPI boundary.
+        for _ in 0..2 {
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi == 0 { return Err(Error::from_win32()); }
+            if moved && c.dock_mode.is_mini() {
+                let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.0).round() as i32;
+                SetWindowPos(hwnd, None, px(c.x), px(c.y), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
+            }
+            position(hwnd, c, moved || dock_changed)?;
+            if GetDpiForWindow(hwnd) == dpi { break; }
+        }
+    }
+    if c.hide_on_fullscreen != old.hide_on_fullscreen || geometry {
+        sync_fullscreen(hwnd)?;
+    }
+    if c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player {
+        WORKER.with(|slot| {
+            if let Some(worker) = slot.borrow().as_ref() {
+                worker.set_filter(c.preferred_app.clone(), c.fallback_any_player);
+            }
+        });
+    }
+    sync_audio();
     redraw(hwnd)
 }
 
@@ -346,7 +357,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(applied as isize);
         }
         WM_APP_AUDIO_ACTIVE => {
-            if !FULLSCREEN_HIDDEN.get() && !settings::holds_main() && MORPH.get() == 0.0
+            if !FULLSCREEN_HIDDEN.get() && MORPH.get() == 0.0
                 && matches!(PACE.get(), Pace::Idle | Pace::Progress)
                 && CONFIG.with(|slot| {
                     let c = slot.borrow();

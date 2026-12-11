@@ -1,5 +1,5 @@
 //! Native EDIT controls, input dispatch and settings draft reconciliation.
-use super::{area, layout, page, preview, schema::{copy_field, Key, Key::*, Kind::*, ROWS}, Box2, Hit, Motion, Page, Ui};
+use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS}, Hit, Motion, Page, Ui};
 use crate::{config::Config, render::Dib, win32::{mouse_xy, track_mouse_leave}};
 use std::time::{Duration, Instant};
 use windows::{
@@ -52,7 +52,7 @@ pub(super) unsafe fn create_edits(hwnd: HWND, instance: HINSTANCE) -> Result<Vec
 }
 
 impl Page {
-    fn edit(&self, want: Key) -> Option<HWND> {
+    pub(super) fn edit(&self, want: Key) -> Option<HWND> {
         self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
     }
     pub(super) unsafe fn new_font(&self) -> Result<()> {
@@ -141,7 +141,7 @@ impl Page {
         self.programmatic.set(false);
         result?;
         let s = self.scale.get();
-        let r = area(r.x + 10., r.y + (r.h - 20.) / 2., r.w - 20., 20.).physical(s);
+        let r = layout::edit_text(r).physical(s);
         SetWindowPos(
             h,
             HWND_TOP,
@@ -180,6 +180,7 @@ impl Page {
         if finish {
             let _ = ShowWindow(h, SW_HIDE);
         }
+        self.push_draft();
         self.request();
     }
     pub(super) unsafe fn blur(&self) {
@@ -201,97 +202,39 @@ impl Page {
             return;
         }
         let draft = self.ui.borrow().draft.clone();
-        let result = if close {
-            draft.save().map_err(|e| e.to_string()).and_then(|_| {
-                if SendMessageW(self.main, crate::WM_APP_RELOAD_CONFIG, WPARAM(0), LPARAM(0)).0 != 0
-                {
-                    Ok(())
-                } else {
-                    Err("主卡重载失败".into())
-                }
-            })
-        } else {
-            crate::apply_settings(self.main, draft.clone()).map_err(|e| e.to_string())
-        };
+        let result = crate::preview_settings(self.main, &draft)
+            .map_err(|e| e.to_string())
+            .and_then(|_| draft.save().map_err(|e| e.to_string()));
         if let Err(err) = result {
             self.ui.borrow_mut().error = Some((Width, err));
             self.request();
             return;
         }
-        {
-            let mut u = self.ui.borrow_mut();
-            u.base = draft;
-            u.raw.clear();
-            u.notice.clear();
-            u.saved_to_disk = close;
-            u.saved_until = Some(Instant::now() + Duration::from_millis(1600));
-        }
+        self.ui.borrow_mut().mark_saved(draft);
         if close {
             self.close();
         } else {
             self.request();
         }
     }
-    pub(super) unsafe fn cancel(&self) {
-        self.blur();
+    fn advanced(&self, enabled: bool) {
         let mut u = self.ui.borrow_mut();
-        let now = Instant::now();
-        if u.dirty() > 0 && !u.cancel_armed.is_some_and(|end| end > now) {
-            u.cancel_armed = Some(now + Duration::from_secs(3));
-            drop(u);
-            self.request();
-            return;
-        }
-        drop(u);
-        self.close();
-    }
-    fn preference(&self, advanced: bool) {
-        let mut u = self.ui.borrow_mut();
-        let (key, value) = if advanced {
-            ("settings_advanced", !u.advanced)
-        } else {
-            ("settings_preview_collapsed", !u.preview_collapsed)
-        };
-        if let Err(e) = crate::config::write_keys(&[(key, if value { "true" } else { "false" })]) {
-            u.error = Some((Width, e.to_string()));
-            return;
-        }
-        let update = |c: &mut Config| {
-            if advanced {
-                c.settings_advanced = value
-            } else {
-                c.settings_preview_collapsed = value
-            }
-        };
-        update(&mut u.base);
-        update(&mut u.draft);
-        crate::CONFIG.with(|s| update(&mut s.borrow_mut()));
-        if advanced {
-            u.advanced = value;
-            if !value && u.page >= 3 {
-                u.change_page(0);
-            }
-        } else {
-            u.preview_collapsed = value;
-        }
-    }
-    unsafe fn select_segment(&self, k: Key, i: usize) {
-        let mut u = self.ui.borrow_mut();
-        u.set(k, i.to_string());
-        if k == Transition {
-            u.alternate_cover = !u.alternate_cover;
+        u.draft.settings_advanced = enabled;
+        u.saved_until = None;
+        if !enabled && u.page >= 3 {
+            u.change_page(0);
         }
     }
     unsafe fn locate(&self, k: Key) {
-        if k.row().page >= 3 && !self.ui.borrow().advanced {
-            self.preference(true);
+        if k.row().page >= 3 && !self.ui.borrow().draft.settings_advanced {
+            self.advanced(true);
         }
         {
             let mut u = self.ui.borrow_mut();
             u.change_page(k.row().page);
             u.reveal(k);
             u.springs.remove(&Motion::Scroll);
-            u.focus = Some(Hit::Field(k));
+            u.focus = Some(if matches!(k.row().kind, Slider(..)) { Hit::Readout(k) } else { Hit::Field(k) });
         }
         if matches!(k.row().kind, Number | Text | Color | Slider(..)) {
             crate::warn("focus invalid field", self.show_edit(k));
@@ -299,8 +242,8 @@ impl Page {
     }
     unsafe fn activate(&self, id: Hit) {
         match id {
-            Hit::Close | Hit::Button(3) => self.cancel(),
-            Hit::Button(1) | Hit::Button(2) => self.apply(id == Hit::Button(2)),
+            Hit::Close | Hit::Button(3) => { self.close(); return; }
+            Hit::Button(1) | Hit::Button(2) => { self.apply(id == Hit::Button(2)); return; }
             Hit::Button(0) => {
                 let mut u = self.ui.borrow_mut();
                 let now = Instant::now();
@@ -312,15 +255,16 @@ impl Page {
                         copy_field(&mut u.draft, &defaults, r.key);
                         u.raw.remove(&r.key);
                     }
-                    u.stage_mode = preview::stage_for(u.draft.dock_mode);
                     u.reset_armed = None;
                     u.error = u.invalid(self.main_dpi());
                 } else {
                     u.reset_armed = Some(now + Duration::from_secs(3));
                 }
             }
-            Hit::Advanced => self.preference(true),
-            Hit::PreviewCollapse => self.preference(false),
+            Hit::Advanced => {
+                let enabled = !self.ui.borrow().draft.settings_advanced;
+                self.advanced(enabled);
+            }
             Hit::Status => {
                 let err = self.ui.borrow().error.clone();
                 if let Some((k, _)) = err {
@@ -330,8 +274,7 @@ impl Page {
             Hit::Readout(k) => crate::warn("edit slider value", self.show_edit(k)),
             Hit::ResetColor(k) => self.ui.borrow_mut().set(k, String::new()),
             Hit::Nav(i) => self.ui.borrow_mut().change_page(i),
-            Hit::Stage(i) => self.ui.borrow_mut().stage_mode = i,
-            Hit::Segment(k, i) => self.select_segment(k, i),
+            Hit::Segment(k, i) => self.ui.borrow_mut().set(k, i.to_string()),
             Hit::Swatch(k) => self.ui.borrow_mut().open_color(k),
             Hit::Field(k) => match k.row().kind {
                 Color | Text | Number => crate::warn("edit field", self.show_edit(k)),
@@ -348,26 +291,27 @@ impl Page {
                     let color = u.tokens()[i];
                     u.set(k, format!("#{color:06X}"));
                     u.popup_open = false;
+                    u.focus = Some(Hit::Swatch(k));
                 }
             }
-            _ => (),
         }
+        self.push_draft();
         self.request();
     }
     pub(super) unsafe fn pointer(&self, msg: u32, l: LPARAM) {
         let s = self.scale.get();
         let (x, y) = mouse_xy(l);
-        let (x, y) = (x as f32 / s, y as f32 / s);
         if self.ui.borrow().fade.is_some() {
             return;
         }
-        let hit = self.ui.borrow().hit(x, y);
+        let hit = self.ui.borrow().hit(x, y, s);
         match msg {
             WM_LBUTTONDBLCLK => {
                 if let Some(Hit::Field(k)) = hit {
                     if matches!(k.row().kind, Slider(..)) {
                         let value = k.value(&Config::default());
                         self.ui.borrow_mut().set(k, value);
+                        self.push_draft();
                     }
                 }
             }
@@ -386,8 +330,11 @@ impl Page {
                     }
                     u.focus = hit;
                     u.pressed = hit;
-                    if let Some(id) = hit {
-                        u.drag(id, x, y);
+                }
+                if let Some(id @ Hit::Field(k)) = hit {
+                    if matches!(k.row().kind, Slider(..)) {
+                        self.ui.borrow_mut().drag(id, x, s);
+                        self.push_draft();
                     }
                 }
                 if hit.is_some() {
@@ -401,8 +348,12 @@ impl Page {
                     return;
                 }
                 u.hover = hit;
-                if let Some(id) = u.pressed {
-                    u.drag(id, x, y);
+                if let Some(id @ Hit::Field(k)) = u.pressed {
+                    if matches!(k.row().kind, Slider(..)) {
+                        u.drag(id, x, s);
+                        drop(u);
+                        self.push_draft();
+                    }
                 }
             }
             WM_LBUTTONUP => {
@@ -428,10 +379,14 @@ impl Page {
         if v == 27 {
             if self.ui.borrow().popup_open {
                 self.blur();
-                self.ui.borrow_mut().popup_open = false;
+                {
+                    let mut u = self.ui.borrow_mut();
+                    u.popup_open = false;
+                    u.focus = u.popup.map(Hit::Swatch);
+                }
                 self.request();
             } else {
-                self.cancel();
+                self.close();
             }
             return true;
         }
@@ -475,15 +430,18 @@ impl Page {
                 .map(|i| (i + if shift { targets.len() - 1 } else { 1 }) % targets.len())
                 .unwrap_or(0);
             let id = targets[next];
-            if let Hit::Field(k)
-            | Hit::Readout(k)
-            | Hit::Swatch(k)
-            | Hit::Segment(k, _)
-            | Hit::ResetColor(k) = id
             {
                 let mut u = self.ui.borrow_mut();
-                u.reveal(k);
-                u.springs.remove(&Motion::Scroll);
+                let key = match id {
+                    Hit::Field(k) | Hit::Readout(k) | Hit::Swatch(k)
+                    | Hit::Segment(k, _) | Hit::ResetColor(k) => Some(k),
+                    Hit::Preset(_) => u.popup,
+                    _ => None,
+                };
+                if let Some(k) = key {
+                    u.reveal(k);
+                    u.springs.remove(&Motion::Scroll);
+                }
             }
             self.ui.borrow_mut().focus = Some(id);
             if matches!(id, Hit::Readout(_))
@@ -530,6 +488,7 @@ impl Page {
                     let v = (v * 100.).round() / 100.;
                     u.set(k, v.to_string());
                     drop(u);
+                    self.push_draft();
                 } else {
                     return false;
                 }
@@ -552,88 +511,6 @@ impl Page {
 }
 
 impl Ui {
-    pub(super) fn targets(&self) -> Vec<(Hit, Box2)> {
-        let mut out = Vec::new();
-        for id in (0..self.page_count()).map(Hit::Nav).chain([
-            Hit::Advanced,
-            Hit::Close,
-            Hit::PreviewCollapse,
-        ]) {
-            out.push((id, self.chrome(id)));
-        }
-        if !self.preview_collapsed {
-            for i in 0..3 {
-                out.push((Hit::Stage(i), self.chrome(Hit::Stage(i))));
-            }
-        }
-        for (row, _, r) in self.rows(self.page) {
-            let k = row.key;
-            // Dock-page dimming shows relevance, not a disabled editing target.
-            if row.page != Dock.row().page && k.dim(&self.draft) {
-                continue;
-            }
-            match row.kind {
-                Color => {
-                    out.push((Hit::Swatch(k), area(r.x, r.y, 22., 30.)));
-                    out.push((Hit::Field(k), layout::edit_box(k, r)));
-                    out.push((Hit::ResetColor(k), area(r.x + 136., r.y, 30., 30.)));
-                }
-                Segments => out.extend(
-                    layout::segments(k, r)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, b)| (Hit::Segment(k, i), b)),
-                ),
-                Slider(..) => {
-                    out.push((Hit::Field(k), area(r.x, r.y, r.w - 90., 30.)));
-                    out.push((Hit::Readout(k), layout::edit_box(k, r)));
-                }
-                _ => out.push((Hit::Field(k), r)),
-            }
-        }
-        for id in [
-            Hit::Button(0),
-            Hit::Status,
-            Hit::Button(3),
-            Hit::Button(1),
-            Hit::Button(2),
-        ] {
-            out.push((id, self.chrome(id)));
-        }
-        if self.popup_open {
-            for i in 0..6 {
-                out.push((Hit::Preset(i), self.token_rect(i)));
-            }
-        }
-        out
-    }
-    pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.targets()
-            .into_iter()
-            .rev()
-            .find(|(id, r)| {
-                r.at(x, y)
-                    && (!matches!(
-                        id,
-                        Hit::Segment(..)
-                            | Hit::Readout(_)
-                            | Hit::Field(_)
-                            | Hit::Swatch(_)
-                            | Hit::ResetColor(_)
-                            | Hit::Preset(_)
-                    ) || self.viewport().at(x, y))
-            })
-            .map(|(id, _)| id)
-    }
-    // Keyboard focus includes controls above/below the viewport; reveal runs after selection.
-    fn keyboard_targets(&self) -> Vec<Hit> {
-        self.targets()
-            .into_iter()
-            .map(|(hit, _)| hit)
-            .filter(|hit| !self.popup_open || matches!(hit, Hit::Preset(_)))
-            .collect()
-    }
-
     fn merge_external(&mut self, c: &Config, now: Instant) -> (bool, Option<(Key, String)>) {
         let mut replace_edit = None;
         let mut should_redraw = false;
@@ -664,6 +541,19 @@ impl Ui {
                 replace_edit = Some((k, ext_val));
             }
         }
+        if c.settings_advanced != self.base.settings_advanced {
+            if self.draft.settings_advanced == self.base.settings_advanced {
+                self.draft.settings_advanced = c.settings_advanced;
+                if self.page >= self.page_count() {
+                    self.change_page(0);
+                    self.focus = None;
+                }
+            } else if self.draft.settings_advanced != c.settings_advanced {
+                conflicts += 1;
+            }
+            self.base.settings_advanced = c.settings_advanced;
+            should_redraw = true;
+        }
         if conflicts > 0 {
             self.notice = format!("外部配置已变更，已保留 {conflicts} 项未保存草稿。");
         }
@@ -673,7 +563,13 @@ impl Ui {
 
 pub(crate) unsafe fn sync_external() {
     let Some(p) = page() else { return };
-    let c = crate::CONFIG.with(|slot| slot.borrow().clone());
+    let c = match Config::read_saved() {
+        Ok(c) => c,
+        Err(e) => {
+            crate::log(format_args!("WARN reading saved settings: {e}"));
+            return;
+        }
+    };
     let (should_redraw, replace_edit) = p.ui.borrow_mut().merge_external(&c, Instant::now());
     if let Some((k, value)) = replace_edit {
         if let Some(h) = p.edit(k) {
@@ -685,6 +581,7 @@ pub(crate) unsafe fn sync_external() {
             p.programmatic.set(false);
         }
     }
+    p.push_draft();
     if should_redraw {
         p.request();
     }
@@ -720,11 +617,11 @@ mod tests {
         let id = Hit::Field(Width);
         assert!(u.keyboard_targets().contains(&id));
         let before = u.edit_rect(Width);
-        assert!(!u.viewport().at(before.x + 1., before.y + 1.));
-        assert_ne!(u.hit(before.x + 1., before.y + 1.), Some(id));
+        assert!(before.y < u.viewport().y);
+        assert_ne!(u.hit(before.x.round() as i32 + 1, before.y.round() as i32 + 1, 1.), Some(id));
         u.reveal(Width);
         let after = u.edit_rect(Width);
-        assert_eq!(u.hit(after.x + 1., after.y + 1.), Some(id));
+        assert_eq!(u.hit(after.x.round() as i32 + 1, after.y.round() as i32 + 1, 1.), Some(id));
     }
 
     #[test]

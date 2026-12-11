@@ -18,7 +18,7 @@ use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory2
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use self::animation::Animation;
-use self::cache::{PreviewState, StaticBase};
+use self::cache::StaticBase;
 use self::cover::{CoverFade, CoverId};
 use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
@@ -107,7 +107,6 @@ pub(crate) struct Renderer {
     cache: Cache,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
-    preview: Option<PreviewState>,
     icon_family: PCWSTR,
     catalog: FontCatalog,
     write: IDWriteFactory2,
@@ -142,7 +141,6 @@ impl Renderer {
             cache: Cache::default(),
             dib: None,
             fonts: None,
-            preview: None,
             icon_family,
             catalog,
             write,

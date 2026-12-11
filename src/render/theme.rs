@@ -482,10 +482,6 @@ impl ThemeAnimator {
         }
     }
 
-    pub(super) fn targets(&self, target: ThemePalette) -> bool {
-        self.initialized && self.to.tokens == target
-    }
-
     fn snap(&mut self, target: ThemePalette, now: Instant) {
         let target = ThemePair::from_tokens(target);
         self.initialized = true;
@@ -493,11 +489,6 @@ impl ThemeAnimator {
         self.to = target;
         self.current = target;
         self.start = now;
-        self.active = false;
-    }
-
-    pub(super) fn reset(&mut self) {
-        self.initialized = false;
         self.active = false;
     }
 

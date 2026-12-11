@@ -37,123 +37,132 @@ pub(super) fn row_layout(width: f32, minimum_control_width: f32) -> RowLayout {
     }
 }
 
-pub(super) fn wrap_segments(widths: &[f32], available: f32, gap: f32) -> Vec<Vec<usize>> {
-    let mut lines = Vec::new();
-    let mut line = Vec::new();
-    let mut used = 0.0;
-    for (index, item_width) in widths.iter().copied().enumerate() {
-        let next = if line.is_empty() {
-            item_width
-        } else {
-            used + gap + item_width
-        };
-        if !line.is_empty() && next > available {
-            lines.push(std::mem::take(&mut line));
-            used = item_width;
-            line.push(index);
-        } else {
-            line.push(index);
-            used = next;
-        }
-    }
-    if !line.is_empty() {
-        lines.push(line);
-    }
-    lines
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn grid_breakpoints_match_specification() {
-        assert_eq!(grid(639.).columns, 1);
-        assert_eq!(grid(640.).columns, 2);
-        assert_eq!(grid(959.).columns, 2);
-        assert_eq!(grid(960.).columns, 3);
-    }
-
-    #[test]
-    fn narrow_controls_stack_and_never_exceed_row_width() {
-        for width in [112., 160., 240., 603., 683., 1200.] {
-            let layout = row_layout(width, 160.);
-            assert!(layout.control_width <= width);
-            assert!(layout.stacked || layout.control_width >= 160.);
-            assert_eq!(layout.height, if layout.stacked { 58. } else { 40. });
-        }
-    }
-
-    #[test]
-    fn segments_wrap_instead_of_overflowing() {
-        let lines = wrap_segments(&[90., 80., 75., 70.], 180., 14.);
-        assert_eq!(lines, vec![vec![0], vec![1, 2], vec![3]]);
-        for line in lines {
-            assert!(line.iter().map(|i| [90., 80., 75., 70.][*i]).sum::<f32>() <= 180.);
-        }
-    }
-}
-
 use super::{
     area, Box2, Hit, Key, Kind::*, Row, Ui, FOOTER_HEIGHT, ROWS, SIDEBAR_WIDTH, TITLE_HEIGHT,
 };
 
-pub(super) fn segments(key: Key, field: Box2) -> Vec<Box2> {
-    let widths: Vec<_> = key
-        .segment_names()
-        .iter()
-        .map(|s| {
-            s.chars()
-                .map(|ch| if ch.is_ascii() { 7. } else { 13. })
-                .sum::<f32>()
-                .max(30.)
-                .min(field.w)
-        })
-        .collect();
-    let mut boxes = Vec::with_capacity(widths.len());
-    for (line, indices) in wrap_segments(&widths, field.w, 14.).iter().enumerate() {
-        let mut x = field.x;
-        for &i in indices {
-            boxes.push(area(x, field.y + line as f32 * 38., widths[i], 30.));
-            x += widths[i] + 14.;
-        }
-    }
-    boxes
+const SEGMENT_GAP: f32 = 14.;
+
+fn segment_width(name: &str) -> f32 {
+    name.chars()
+        .map(|c| if c.is_ascii() { 7. } else { 13. })
+        .sum::<f32>()
+        .max(30.)
 }
-pub(super) fn edit_box(k: Key, r: Box2) -> Box2 {
-    match k.row().kind {
-        Color => area(r.x + 32., r.y, 96., 30.),
-        Slider(..) => area(r.x + r.w - 84., r.y, 84., 30.),
-        _ => r,
+
+pub(super) fn segments(key: Key, field: Box2) -> Vec<Box2> {
+    let names = key.segment_names();
+    let mut parts = Vec::with_capacity(names.len());
+    let (mut x, mut y) = (field.x, field.y);
+    let height = if key == Key::ThemeKey { 34. } else { 30. };
+    for name in names {
+        let w = segment_width(name).min(field.w);
+        if x > field.x && x + w > field.x + field.w {
+            x = field.x;
+            y += height + 8.;
+        }
+        parts.push(area(x, y, w, height));
+        x += w + SEGMENT_GAP;
+    }
+    parts
+}
+
+// The track endpoints are the thumb centers. Its full hit band includes both
+// ends of the thumb even at min/max, but never includes the numeric readout.
+pub(super) struct SliderRects {
+    band: Box2,
+    pub(super) track: Box2,
+    pub(super) readout: Box2,
+}
+
+pub(super) fn slider_rects(r: Box2) -> SliderRects {
+    let readout = area(r.x + r.w - 84., r.y, 84., r.h);
+    let band = area(r.x, r.y, readout.x - 6. - r.x, r.h);
+    let track = area(band.x + 6., r.y + r.h / 2., band.w - 12., 1.);
+    SliderRects { band, track, readout }
+}
+
+impl SliderRects {
+    fn x(&self, fraction: f32) -> f32 {
+        self.track.x + self.track.w * fraction.clamp(0., 1.)
+    }
+
+    pub(super) fn tick(&self, fraction: f32) -> Box2 {
+        area(self.x(fraction), self.track.y - 2., 1., 5.)
+    }
+
+    pub(super) fn knob(&self, fraction: f32, radius: f32) -> Box2 {
+        let x = self.x(fraction);
+        area(x - radius, self.track.y - radius, 2. * radius, 2. * radius)
+    }
+
+    pub(super) fn fraction_at_pixel(&self, x: i32, scale: f32) -> f32 {
+        let track = self.track.physical(scale);
+        ((x as f32 - track.left) / (track.right - track.left)).clamp(0., 1.)
     }
 }
 
+pub(super) struct ColorRects {
+    pub(super) swatch: Box2,
+    pub(super) edit: Box2,
+    pub(super) reset: Box2,
+}
+
+pub(super) fn color_rects(r: Box2) -> ColorRects {
+    ColorRects {
+        swatch: area(r.x, r.y + (r.h - 22.) / 2., 22., 22.),
+        edit: area(r.x + 32., r.y, 96., r.h),
+        reset: area(r.x + 136., r.y, 30., r.h),
+    }
+}
+
+pub(super) fn switch_rect(r: Box2) -> Box2 {
+    area(r.x + r.w - 28., r.y + (r.h - 14.) / 2., 28., 14.)
+}
+
+pub(super) fn preset_rect(r: Box2, i: usize) -> Box2 {
+    area(r.x + 22. * i as f32, r.y + r.h + 5., 14., 14.)
+}
+
+pub(super) fn edit_text(r: Box2) -> Box2 {
+    area(r.x + 10., r.y + (r.h - 20.) / 2., r.w - 20., 20.)
+}
+
+pub(super) fn alpha_note(label: Box2, r: Box2) -> Box2 {
+    area(label.x, r.y + r.h + 6., r.x + r.w - label.x, 18.)
+}
+
 impl Ui {
-    pub(super) fn well(&self) -> Box2 {
-        area(
-            SIDEBAR_WIDTH + 13.,
-            TITLE_HEIGHT + 8.,
-            self.bounds.w - SIDEBAR_WIDTH - 25.,
-            self.stage_h,
-        )
-    }
     pub(super) fn viewport(&self) -> Box2 {
-        let well = self.well();
-        let y = well.y + well.h + 12.;
-        area(
-            SIDEBAR_WIDTH + 1.,
-            y,
-            self.bounds.w - SIDEBAR_WIDTH - 1.,
-            self.bounds.h - FOOTER_HEIGHT - y,
-        )
+        let x = SIDEBAR_WIDTH + 1.;
+        area(x, TITLE_HEIGHT, self.bounds.w - x, self.bounds.h - FOOTER_HEIGHT - TITLE_HEIGHT)
     }
-    pub(super) fn rows(&self, page: usize) -> Vec<(Row, Box2, Box2)> {
+
+    pub(super) fn page_heading(&self) -> Box2 {
         let view = self.viewport();
         let pad = (view.w * 0.04).clamp(24., 40.);
+        area(view.x + pad, view.y + 12. - self.scroll, view.w - 2. * pad, 28.)
+    }
+
+    pub(super) fn row_bottom(&self, k: Key, r: Box2) -> f32 {
+        if self.popup_open && self.popup == Some(k) {
+            let p = preset_rect(r, 0);
+            p.y + p.h
+        } else if k == Key::Alpha && self.draft.bg_alpha == 0 {
+            let note = alpha_note(r, r);
+            note.y + note.h
+        } else {
+            r.y + r.h
+        }
+    }
+
+    pub(super) fn rows(&self, page: usize) -> Vec<(Row, Box2, Box2)> {
+        let view = self.viewport();
+        let heading = self.page_heading();
         let g = grid(view.w);
-        let inner = view.w - 2. * pad;
+        let inner = heading.w;
         let cell = (inner - g.gap * (g.columns - 1) as f32) / g.columns as f32;
-        let mut y = view.y + 34. - self.scroll;
+        let mut y = heading.y + heading.h + 10.;
         let mut column = 0;
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
@@ -170,17 +179,12 @@ impl Ui {
                 Color => 180.,
                 Text => 120.,
                 Number => 88.,
-                Segments => {
-                    segments(row.key, area(0., 0., inner, 30.))
-                        .iter()
-                        .map(|r| r.w + 14.)
-                        .sum::<f32>()
-                        - 14.
-                }
+                Segments => row.key.segment_names().iter()
+                    .map(|name| segment_width(name) + SEGMENT_GAP).sum::<f32>() - SEGMENT_GAP,
                 Switch => 32.,
             };
             let metrics = row_layout(width, min);
-            let x = view.x + pad + column as f32 * (cell + g.gap);
+            let x = heading.x + column as f32 * (cell + g.gap);
             let label = area(
                 x,
                 y,
@@ -212,13 +216,7 @@ impl Ui {
                     field.h = last.y + last.h - field.y;
                 }
             }
-            tallest = tallest.max((field.y + field.h - y + 4.).max(metrics.height));
-            if self.popup_open && self.popup == Some(row.key) {
-                tallest += 24.;
-            }
-            if row.key == super::Alpha && self.draft.bg_alpha == 0 {
-                tallest += 24.;
-            }
+            tallest = tallest.max((self.row_bottom(row.key, field) - y + 4.).max(metrics.height));
             rows.push((row, label, field));
             column += 1;
             if full || column == g.columns {
@@ -237,30 +235,37 @@ impl Ui {
             .unwrap_or_default()
     }
     pub(super) fn edit_rect(&self, k: Key) -> Box2 {
-        edit_box(k, self.boxes(k).1)
+        let field = self.boxes(k).1;
+        match k.row().kind {
+            Color => color_rects(field).edit,
+            Slider(..) => slider_rects(field).readout,
+            _ => field,
+        }
     }
+
     pub(super) fn scroll_limit(&self) -> f32 {
         let v = self.viewport();
         self.rows(self.page)
-            .iter()
-            .map(|(_, _, f)| f.y + f.h + self.scroll + 12. - v.y - v.h)
+            .into_iter()
+            .map(|(row, _, field)| self.row_bottom(row.key, field) + self.scroll + 12. - v.y - v.h)
             .fold(0., f32::max)
     }
+
     pub(super) fn reveal(&mut self, k: Key) {
-        let (l, f) = self.boxes(k);
+        let (label, field) = self.boxes(k);
         let v = self.viewport();
-        let delta = if l.y < v.y {
-            l.y - v.y
+        let delta = if label.y < v.y {
+            label.y - v.y
         } else {
-            (f.y + f.h - v.y - v.h).max(0.)
+            (self.row_bottom(k, field) - v.y - v.h).max(0.)
         };
         self.scroll = (self.scroll + delta).clamp(0., self.scroll_limit());
         self.scroll_goal = self.scroll;
     }
+
     pub(super) fn chrome(&self, hit: Hit) -> Box2 {
         let w = self.bounds.w;
         let y = self.bounds.h - FOOTER_HEIGHT + 12.;
-        let well = self.well();
         match hit {
             Hit::Close => area(w - 40., 8., 28., 28.),
             Hit::Advanced => area(w - 168., 8., 120., 28.),
@@ -270,8 +275,6 @@ impl Ui {
                 152.,
                 32.,
             ),
-            Hit::Stage(i) => area(well.x + 12. + 52. * i as f32, well.y + 3., 50., 28.),
-            Hit::PreviewCollapse => area(well.x + well.w - 76., well.y + 3., 68., 28.),
             Hit::Button(0) => area(16., y, 166., 32.),
             Hit::Button(1) => area(w - 174., y, 52., 32.),
             Hit::Button(2) => area(w - 102., y, 78., 32.),
@@ -280,14 +283,184 @@ impl Ui {
             _ => Box2::default(),
         }
     }
+
+    // Flat tab order, regenerated from the current page; clipping is a pointer
+    // concern and deliberately does not remove off-screen keyboard targets.
+    pub(super) fn targets(&self) -> Vec<(Hit, Box2)> {
+        let mut out = Vec::new();
+        let mut popup_field = None;
+        for id in (0..self.page_count()).map(Hit::Nav).chain([Hit::Advanced, Hit::Close]) {
+            out.push((id, self.chrome(id)));
+        }
+        for (row, _, r) in self.rows(self.page) {
+            let k = row.key;
+            if self.popup_open && self.popup == Some(k) {
+                popup_field = Some(r);
+            }
+            // Dock controls remain editable when their current form is dimmed.
+            if row.page != Key::Dock.row().page && k.dim(&self.draft) {
+                continue;
+            }
+            match row.kind {
+                Color => {
+                    let c = color_rects(r);
+                    out.extend([
+                        (Hit::Swatch(k), c.swatch),
+                        (Hit::Field(k), c.edit),
+                        (Hit::ResetColor(k), c.reset),
+                    ]);
+                }
+                Segments => out.extend(
+                    segments(k, r).into_iter().enumerate().map(|(i, b)| (Hit::Segment(k, i), b)),
+                ),
+                Slider(..) => {
+                    let s = slider_rects(r);
+                    out.extend([(Hit::Field(k), s.band), (Hit::Readout(k), s.readout)]);
+                }
+                Switch => out.push((Hit::Field(k), switch_rect(r))),
+                Text | Number => out.push((Hit::Field(k), r)),
+            }
+        }
+        for id in [Hit::Button(0), Hit::Status, Hit::Button(3), Hit::Button(1), Hit::Button(2)] {
+            out.push((id, self.chrome(id)));
+        }
+        if let Some(r) = popup_field {
+            out.extend((0..self.tokens().len()).map(|i| (Hit::Preset(i), preset_rect(r, i))));
+        }
+        out
+    }
+
+    pub(super) fn hit(&self, x: i32, y: i32, scale: f32) -> Option<Hit> {
+        let (x, y) = (x as f32, y as f32);
+        let inside = |r: Box2| {
+            let b = r.physical(scale);
+            x >= b.left && x < b.right && y >= b.top && y < b.bottom
+        };
+        let in_view = inside(self.viewport());
+        self.targets().into_iter().rev()
+            .find(|(id, r)| {
+                let content = matches!(
+                    id, Hit::Segment(..) | Hit::Readout(_) | Hit::Field(_) |
+                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_)
+                );
+                (!content || in_view) && inside(*r)
+            })
+            .map(|(id, _)| id)
+    }
+
+    pub(super) fn keyboard_targets(&self) -> Vec<Hit> {
+        self.targets().into_iter()
+            .map(|(id, _)| id)
+            .filter(|id| !self.popup_open || matches!(id, Hit::Preset(_)))
+            .collect()
+    }
 }
 
 #[cfg(test)]
-mod page_layout_tests {
+mod tests {
     use super::*;
+    use crate::config::Config;
+
+    #[test]
+    fn grid_breakpoints_match_specification() {
+        assert_eq!(grid(639.).columns, 1);
+        assert_eq!(grid(640.).columns, 2);
+        assert_eq!(grid(959.).columns, 2);
+        assert_eq!(grid(960.).columns, 3);
+    }
+
+    #[test]
+    fn narrow_controls_stack_and_never_exceed_row_width() {
+        for width in [112., 160., 240., 603., 683., 1200.] {
+            let layout = row_layout(width, 160.);
+            assert!(layout.control_width <= width);
+            assert!(layout.stacked || layout.control_width >= 160.);
+            assert_eq!(layout.height, if layout.stacked { 58. } else { 40. });
+        }
+    }
+
+    #[test]
+    fn painted_regions_and_pointer_targets_share_rounded_pixel_edges() {
+        let mut u = Ui::new(Config::default());
+        u.bounds = area(0., 0., 760., 500.);
+        for scale in [1., 1.25, 1.5] {
+            let check = |u: &Ui, id: Hit, r: Box2| {
+                let b = r.physical(scale);
+                for (x, y) in [(b.left, b.top), (b.right - 1., b.bottom - 1.)] {
+                    assert_eq!(u.hit(x as i32, y as i32, scale), Some(id));
+                }
+            };
+
+            u.page = Key::UiScale.row().page;
+            u.scroll = 11.4;
+            let (_, r) = u.boxes(Key::UiScale);
+            let s = slider_rects(r);
+            let track = s.track.physical(scale);
+            for (x, expected) in [(track.left, 0.), (track.right, 1.)] {
+                assert_eq!(s.fraction_at_pixel(x as i32, scale), expected);
+                check(&u, Hit::Field(Key::UiScale), s.knob(expected, 5.5));
+            }
+            check(&u, Hit::Readout(Key::UiScale), s.readout);
+            let seg = segments(Key::ThemeKey, u.boxes(Key::ThemeKey).1);
+            check(&u, Hit::Segment(Key::ThemeKey, 1), seg[1]);
+
+            u.page = Key::Snap.row().page;
+            check(&u, Hit::Field(Key::Snap), switch_rect(u.boxes(Key::Snap).1));
+            u.page = Key::Bg.row().page;
+            let (_, r) = u.boxes(Key::Bg);
+            let color = color_rects(r);
+            check(&u, Hit::Swatch(Key::Bg), color.swatch);
+            check(&u, Hit::Field(Key::Bg), u.edit_rect(Key::Bg));
+            check(&u, Hit::ResetColor(Key::Bg), color.reset);
+            u.open_color(Key::Bg);
+            check(&u, Hit::Preset(5), preset_rect(r, 5));
+            u.popup_open = false;
+            for i in 0..4 {
+                let id = Hit::Button(i);
+                check(&u, id, u.chrome(id));
+            }
+        }
+    }
+
+    #[test]
+    fn scrolled_out_content_stays_in_tab_order_and_reveal_includes_its_popup() {
+        let mut u = Ui::new(Config::default());
+        u.bounds = area(0., 0., 640., 420.);
+        u.page = Key::Accent.row().page;
+        u.open_color(Key::Accent);
+        let id = Hit::Preset(5);
+        assert!(u.keyboard_targets().contains(&id));
+        let probe = |u: &Ui, scale: f32| {
+            let r = preset_rect(u.boxes(Key::Accent).1, 5).physical(scale);
+            u.hit(r.left as i32, r.top as i32, scale)
+        };
+        for scale in [1., 1.25, 1.5] {
+            u.scroll = 0.;
+            // Partially clipped: the EDIT is visible, its popup swatches are not.
+            let (_, r) = u.boxes(Key::Accent);
+            let view = u.viewport();
+            u.bounds.h += r.y + r.h - (view.y + view.h);
+            assert_ne!(probe(&u, scale), Some(id));
+            u.reveal(Key::Accent);
+            assert_eq!(probe(&u, scale), Some(id));
+        }
+    }
+
+    #[test]
+    fn narrow_segments_wrap_without_changing_their_identifiers() {
+        let field = area(0., 0., 135., 30.);
+        let seg = segments(Key::FontKey, field);
+        assert_eq!(seg.len(), Key::FontKey.segment_names().len());
+        assert!(seg.last().is_some_and(|r| r.y > field.y));
+        for (name, r) in Key::FontKey.segment_names().iter().zip(seg) {
+            assert_eq!(r.w, segment_width(name));
+            assert!(r.x >= field.x && r.x + r.w <= field.x + field.w);
+        }
+    }
+
     #[test]
     fn every_control_stays_in_its_page_at_each_breakpoint() {
-        for width in [780., 816., 817., 860., 1136., 1137., 1600.] {
+        for width in [560., 640., 760., 780., 816., 817., 860., 1136., 1137., 1600.] {
             let mut u = Ui::new(crate::config::Config::default());
             u.bounds.w = width;
             for page in 0..7 {

@@ -144,12 +144,6 @@ pub(super) unsafe fn button(
     primary: bool,
 ) {
     let (h, p, f) = effects(u, id);
-    g.zoom(
-        surf,
-        1. - 0.03 * p,
-        r.x + r.w / 2.,
-        r.y + r.h / 2.,
-    );
     let secondary = id == Hit::Button(1);
     let close = id == Hit::Close;
     g.fill(
@@ -158,7 +152,7 @@ pub(super) unsafe fn button(
         8.,
         WHITE,
         if primary {
-            0.92 + 0.08 * h
+            0.92 + 0.08 * h - 0.08 * p
         } else {
             (if secondary { 0.05 } else { 0. }) + 0.06 * h + 0.10 * p
         },
@@ -185,7 +179,6 @@ pub(super) unsafe fn button(
             0.62 + 0.38 * h
         },
     );
-    g.zoom(surf, 1., 0., 0.);
 }
 unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, id: Hit, r: Box2) {
     let (h, p, f) = effects(u, id);
@@ -201,7 +194,7 @@ unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, 
     if u.editing != Some(k) {
         g.text(
             surf,
-            area(r.x + 10., r.y, r.w - 20., r.h),
+            layout::edit_text(r),
             &u.value(k),
             0,
             LEFT,
@@ -252,15 +245,17 @@ pub(super) unsafe fn row_draw(
     match row.kind {
         Text | Number => field_box(g, surf, u, k, Hit::Field(k), r),
         Color => {
-            let sw = area(r.x, r.y + 4., 22., 22.);
+            let c = layout::color_rects(r);
+            let sw = c.swatch;
             let (h, _, f) = effects(u, Hit::Swatch(k));
             g.fill(surf, sw, 6., color(&v).unwrap_or(0), 1.);
             g.stroke(surf, sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
-            let edit = layout::edit_box(k, r);
-            field_box(g, surf, u, k, Hit::Field(k), edit);
+            field_box(g, surf, u, k, Hit::Field(k), c.edit);
+            let (rh, _, rf) = effects(u, Hit::ResetColor(k));
+            g.stroke(surf, c.reset, 4., WHITE, 0.15 * rh + 0.4 * rf);
             g.text(
                 surf,
-                area(r.x + 136., r.y, 30., 30.),
+                c.reset,
                 "↺",
                 0,
                 CENTER,
@@ -271,24 +266,16 @@ pub(super) unsafe fn row_draw(
         Slider(min, max, _) => {
             let (h, p, f) = effects(u, Hit::Field(k));
             let val = v.parse::<f32>().unwrap_or(min);
-            let track = (r.w - 90.).max(1.);
-            let cy = r.y + r.h / 2.;
-            let at = |n: f32| r.x + track * ((n - min) / (max - min)).clamp(0., 1.);
+            let slider = layout::slider_rects(r);
+            let fraction = |n: f32| (n - min) / (max - min);
             let default = k.value(&u.defaults).parse::<f32>().unwrap_or(min);
-            g.fill(surf, area(r.x, cy, track, 1.), 0., PALETTE.track, 1.);
-            g.fill(surf, area(at(default), cy - 2., 1., 5.), 0., 0x444444, 1.);
+            g.fill(surf, slider.track, 0., PALETTE.track, 1.);
+            g.fill(surf, slider.tick(fraction(default)), 0., 0x444444, 1.);
             let radius = 4.5 + h.max(p);
-            let cx = at(val);
-            g.fill(
-                surf,
-                area(cx - radius, cy - radius, 2. * radius, 2. * radius),
-                radius,
-                PALETTE.knob,
-                1.,
-            );
+            g.fill(surf, slider.knob(fraction(val), radius), radius, PALETTE.knob, 1.);
             g.stroke(
                 surf,
-                area(cx - 8.5, cy - 8.5, 17., 17.),
+                slider.knob(fraction(val), 8.5),
                 8.5,
                 PALETTE.focus,
                 (0.25 * p).max(f * 0.4),
@@ -303,7 +290,7 @@ pub(super) unsafe fn row_draw(
             if k == Alpha && val == 0. {
                 g.text(
                     surf,
-                    area(label.x, r.y + r.h + 6., r.x + r.w - label.x, 18.),
+                    layout::alpha_note(label, r),
                     "外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。",
                     1,
                     LEFT,
@@ -311,10 +298,12 @@ pub(super) unsafe fn row_draw(
                     1.,
                 );
             }
+            let (_, _, focus) = effects(u, Hit::Readout(k));
+            g.stroke(surf, slider.readout, 4., WHITE, 0.4 * focus);
             if u.editing != Some(k) {
                 g.text(
                     surf,
-                    layout::edit_box(k, r),
+                    slider.readout,
                     &read,
                     6,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -331,13 +320,7 @@ pub(super) unsafe fn row_draw(
             let to = flag(v == "true");
             let t = u.tween(Motion::Value(k), to, 160., 0.);
             let (_, _, f) = effects(u, Hit::Field(k));
-            toggle(
-                g,
-                surf,
-                area(r.x + r.w - 28., r.y + (r.h - 14.) / 2., 28., 14.),
-                t,
-                f,
-            );
+            toggle(g, surf, layout::switch_rect(r), t, f);
         }
         Segments => {
             let idx = v.parse::<usize>().unwrap_or(0);

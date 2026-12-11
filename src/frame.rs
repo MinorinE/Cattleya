@@ -34,7 +34,7 @@ thread_local! {
 }
 
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
-    if FULLSCREEN_HIDDEN.get() || settings::holds_main() {
+    if FULLSCREEN_HIDDEN.get() {
         PACE.set(Pace::Idle);
         sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
@@ -67,7 +67,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
                 sync_audio();
             }
             let pace = match &frame {
-                _ if FULLSCREEN_HIDDEN.get() || settings::holds_main() => {
+                _ if FULLSCREEN_HIDDEN.get() => {
                     // A fullscreen notification can arrive while paint holds the renderer.
                     renderer.suspend();
                     Pace::Idle

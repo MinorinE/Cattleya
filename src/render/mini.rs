@@ -77,18 +77,6 @@ pub(super) struct Frame {
     dots: [u8; 3],
 }
 
-impl Frame {
-    pub(super) fn sample(c: &Config) -> Self {
-        Self {
-            angle: 0.0,
-            arm: 14.0,
-            ring_alpha: 1.0,
-            progress: c.progress_enabled.then_some(0.42),
-            dots: if c.spectrum_enabled { [2, 4, 3] } else { [0; 3] },
-        }
-    }
-}
-
 impl Motion {
     pub(super) fn new(now: Instant) -> Self {
         Self {
@@ -492,7 +480,7 @@ mod tests {
             for (dock_mode, direction) in [(DockMode::MiniRight, 1.0), (DockMode::MiniLeft, -1.0)] {
                 let c = Config { dock_mode, mini_style: style, ..Default::default() };
                 let shape = Shape::new(&c, rect(0.0, 0.0, 60.0, 64.0), 1.0);
-                let mut frame = Frame::sample(&c);
+                let mut frame = Motion::new(Instant::now()).frame();
                 for (angle, short) in [(PI * 0.5, PI * 0.5), (PI * 1.5, -PI * 0.5)] {
                     frame.angle = angle;
                     for morph in [0.0, 0.5, 0.9] {

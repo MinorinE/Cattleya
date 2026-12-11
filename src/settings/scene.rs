@@ -1,4 +1,4 @@
-//! Paint settings chrome and the preview into the window DIB.
+//! Paint settings chrome into the window DIB.
 use super::*;
 
 // All chrome coordinates are logical. Only the canvas converts them to physical pixels.
@@ -122,19 +122,14 @@ impl Canvas {
             surf.draw_mask(mask, phys.left, phys.top, phys, c, self.alpha * a);
         }
     }
-    pub(super) fn zoom(&self, surf: &mut Surface<'_>, k: f32, x: f32, y: f32) {
-        surf.set_transform(k, x * self.s * (1. - k), y * self.s * (1. - k));
-    }
 }
 pub(super) const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 pub(super) const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
-use preview::preview_cover;
+use layout::{preset_rect, switch_rect};
 use widgets::{button, effects, row_draw};
 pub(super) struct Graphics {
     canvas: Canvas,
     pub(super) dib: Dib,
-    sample: MediaSnapshot,
-    alternate: std::sync::Arc<[u8]>,
     pub(super) has_frame: bool,
     font_check: Option<(String, (String, bool))>,
 }
@@ -146,32 +141,9 @@ impl Graphics {
             Canvas::new(card, s)
         })?;
         let dib = Dib::new(size)?;
-        let sample = MediaSnapshot {
-            order: Default::default(),
-            timeline: None,
-            app: String::new(),
-            status: "Playing",
-            title: "ヒッチコック".into(),
-            artist: "ヨルシカ".into(),
-            album: String::new(),
-            cover_bytes: preview_cover([
-                [35, 62, 76],
-                [50, 95, 105],
-                [89, 146, 157],
-                [194, 204, 169],
-            ]),
-            cover_hash: 1,
-        };
         Ok(Self {
             canvas,
             dib,
-            sample,
-            alternate: preview_cover([
-                [102, 37, 45],
-                [205, 101, 72],
-                [244, 189, 130],
-                [63, 44, 71],
-            ]),
             has_frame: false,
             font_check: None,
         })
@@ -184,24 +156,17 @@ impl Graphics {
         Self::scene(
             &mut surf,
             &mut self.canvas,
-            &self.sample,
-            &self.alternate,
             &mut self.font_check,
             u,
         )?;
-        surf.reset_transform();
-        surf.set_opacity(1.);
         surf.mask_rounded_corners(clip, radius);
         surf.stroke_rounded_rect(clip, radius, widgets::PALETTE.line, 1.);
         self.has_frame = true;
         Ok(())
     }
-    #[allow(clippy::too_many_arguments)]
     unsafe fn scene(
         surf: &mut Surface<'_>,
         g: &mut Canvas,
-        sample: &MediaSnapshot,
-        alternate: &std::sync::Arc<[u8]>,
         font_check: &mut Option<(String, (String, bool))>,
         u: &mut Ui,
     ) -> Result<()> {
@@ -243,10 +208,11 @@ impl Graphics {
             1.,
         );
         let adv = u.chrome(Hit::Advanced);
-        let enabled = flag(u.advanced);
+        let enabled = flag(u.draft.settings_advanced);
         let t = u.tween(Motion::Advanced, enabled, 160., 0.);
         g.text(surf, adv, "高级模式", 1, LEFT, palette.label, 1.);
-        widgets::toggle(g, surf, area(adv.x + 76., adv.y + 7., 28., 14.), t, 0.);
+        let focus = effects(u, Hit::Advanced).2;
+        widgets::toggle(g, surf, switch_rect(adv), t, focus);
         let close = u.chrome(Hit::Close);
         button(g, surf, u, Hit::Close, close, "\u{E711}", false);
         g.fill(surf, area(20., 168., 136., 1.), 0., palette.line, 1.);
@@ -255,8 +221,8 @@ impl Graphics {
                 u.tween(
                     Motion::NavFade(i),
                     enabled,
-                    if u.advanced { 120. } else { 90. },
-                    if u.advanced { 30. * (i - 3) as f32 } else { 0. },
+                    if u.draft.settings_advanced { 120. } else { 90. },
+                    if u.draft.settings_advanced { 30. * (i - 3) as f32 } else { 0. },
                 )
             } else {
                 1.
@@ -284,7 +250,7 @@ impl Graphics {
         }
         g.alpha = 1.;
         let n = schema::advanced_custom_count(&u.draft, &u.defaults);
-        if n > 0 && !u.advanced {
+        if n > 0 && !u.draft.settings_advanced {
             g.text(
                 surf,
                 area(18., 175., 150., 24.),
@@ -304,9 +270,6 @@ impl Graphics {
             palette.dim,
             1.,
         );
-        let height = preview::stage_height(bounds.h, u.preview_collapsed);
-        u.stage_h = u.tween(Motion::Collapse, height, 240., 0.);
-        preview::draw(g, surf, u, sample, alternate)?;
         let requested = u.draft.effective_font_family().to_owned();
         if font_check.as_ref().map(|(f, _)| f) != Some(&requested) {
             let resolved = crate::RENDERER.with(|r| {
@@ -329,7 +292,7 @@ impl Graphics {
         surf.set_clip(view.physical(g.s));
         g.text(
             surf,
-            area(view.x + 24., view.y - u.scroll, view.w - 48., 28.),
+            u.page_heading(),
             PAGES[u.page],
             2,
             LEFT,
@@ -337,7 +300,7 @@ impl Graphics {
             1.,
         );
         for (row, label, field) in u.rows(u.page) {
-            if field.y + field.h < view.y || label.y >= view.y + view.h {
+            if u.row_bottom(row.key, field) <= view.y || label.y >= view.y + view.h {
                 continue;
             }
             row_draw(g, surf, u, row, label, field);
@@ -352,9 +315,11 @@ impl Graphics {
             }
             if u.popup_open && u.popup == Some(row.key) {
                 for (i, color) in u.tokens().into_iter().enumerate() {
-                    let r = u.token_rect(i);
+                    let r = preset_rect(field, i);
+                    let focus = effects(u, Hit::Preset(i)).2;
                     g.fill(surf, r, 7., color, 1.);
                     g.stroke(surf, r, 7., palette.label, 0.7);
+                    g.stroke(surf, r.inset(-2.), 9., WHITE, focus * 0.55);
                 }
             }
         }
@@ -421,18 +386,7 @@ impl Graphics {
                     .unwrap_or_default(),
                 palette.label,
             ),
-            _ if u.cancel_armed.is_some_and(|end| end > u.now) => {
-                ("有未保存的修改，再按一次取消将丢弃".into(), palette.warn)
-            }
-            Saved => (
-                if u.saved_to_disk {
-                    "已保存"
-                } else {
-                    "已应用"
-                }
-                .into(),
-                palette.ok,
-            ),
+            Saved => ("已保存".into(), palette.ok),
             _ if !u.notice.is_empty() => (u.notice.clone(), palette.warn),
             _ if widgets::contrast(u.draft.title_color, u.draft.bg_color) < 4.5 => {
                 ("歌名与背景的对比度低于 4.5:1".into(), palette.warn)

@@ -75,7 +75,7 @@ pub(crate) unsafe fn install_event_hooks() -> EventHooks {
 }
 
 pub(crate) unsafe fn raise_above_taskbar(hwnd: HWND) {
-    if FULLSCREEN_HIDDEN.get() || settings::holds_main() || !IsWindow(hwnd).as_bool() {
+    if FULLSCREEN_HIDDEN.get() || !IsWindow(hwnd).as_bool() {
         return;
     }
     if CONFIG.with(|slot| { let c = slot.borrow(); !c.always_on_top || c.dock_mode != DockMode::Island }) {
@@ -239,10 +239,8 @@ pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
         let _ = ShowWindow(hwnd, SW_HIDE);
         sync_window_timer(hwnd)
     } else {
-        if !settings::holds_main() {
-            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
-            if topmost { apply_topmost(hwnd, true)?; }
-        }
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        if topmost { apply_topmost(hwnd, true)?; }
         redraw(hwnd)
     }
 }
@@ -454,8 +452,8 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             clear_pointer(hwnd);
             set_click_through(hwnd, locked)?;
             CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
-            settings::sync_external();
             config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
+            settings::sync_external();
             redraw(hwnd)?;
         }
         5 => {

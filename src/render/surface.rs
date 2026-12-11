@@ -261,7 +261,8 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(crate) fn from_image(image: &'a mut Image) -> Self {
+    #[cfg(test)]
+    fn from_image(image: &'a mut Image) -> Self {
         let (w, h) = (image.w as i32, image.h as i32);
         Self { pixels: &mut image.pixels, w, h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
@@ -884,136 +885,6 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(crate) fn blit_image_rect(&mut self, img: &Image, src: RectF, dst: RectF, opacity: f32) {
-        let eff = (opacity * self.opacity).clamp(0.0, 1.0);
-        if eff <= 0.0 || img.w == 0 || img.h == 0 {
-            return;
-        }
-        let q = self.xform_rect(dst);
-        let dw = q.right - q.left;
-        let dh = q.bottom - q.top;
-        let sw = src.right - src.left;
-        let sh = src.bottom - src.top;
-        if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
-            return;
-        }
-        let x0 = (q.left.floor() as i32).max(self.clip.left);
-        let y0 = (q.top.floor() as i32).max(self.clip.top);
-        let x1 = (q.right.ceil() as i32).min(self.clip.right);
-        let y1 = (q.bottom.ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let k = (eff * 255.0 + 0.5) as u32;
-        if k == 0 {
-            return;
-        }
-        let is_int = |v: f32| (v - v.round()).abs() < 1e-4;
-        if is_int(src.left)
-            && is_int(src.top)
-            && is_int(src.right)
-            && is_int(src.bottom)
-            && is_int(q.left)
-            && is_int(q.top)
-            && is_int(q.right)
-            && is_int(q.bottom)
-        {
-            let sl = src.left.round() as i32;
-            let st = src.top.round() as i32;
-            let sr = src.right.round() as i32;
-            let sb = src.bottom.round() as i32;
-            let dl = q.left.round() as i32;
-            let dt = q.top.round() as i32;
-            let dr = q.right.round() as i32;
-            let db = q.bottom.round() as i32;
-            let img_ok = (img.w as usize)
-                .checked_mul(img.h as usize)
-                .is_some_and(|n| img.pixels.len() >= n);
-            if img_ok
-                && (sr - sl) == (dr - dl)
-                && (sb - st) == (db - dt)
-                && sl >= 0
-                && st >= 0
-                && sr >= sl
-                && sb >= st
-                && (sr as u32) <= img.w
-                && (sb as u32) <= img.h
-            {
-                let cx0 = dl.max(self.clip.left);
-                let cy0 = dt.max(self.clip.top);
-                let cx1 = dr.min(self.clip.right);
-                let cy1 = db.min(self.clip.bottom);
-                if cx0 >= cx1 || cy0 >= cy1 {
-                    return;
-                }
-                let src_stride = img.w as usize;
-                let dst_stride = self.w as usize;
-                let src_x0 = (sl + (cx0 - dl)) as usize;
-                let width = (cx1 - cx0) as usize;
-                if k >= 255 {
-                    for py in cy0..cy1 {
-                        let sy = (st + (py - dt)) as usize;
-                        let srow = &img.pixels[sy * src_stride + src_x0..][..width];
-                        let drow = &mut self.pixels[py as usize * dst_stride + cx0 as usize..][..width];
-                        for (dst_px, &p) in drow.iter_mut().zip(srow) {
-                            let pa = p >> 24;
-                            if pa == 0 {
-                                continue;
-                            }
-                            if pa == 255 {
-                                *dst_px = p;
-                            } else {
-                                blend_premul_over(dst_px, pa, (p >> 16) & 255, (p >> 8) & 255, p & 255);
-                            }
-                        }
-                    }
-                } else {
-                    for py in cy0..cy1 {
-                        let sy = (st + (py - dt)) as usize;
-                        let srow = &img.pixels[sy * src_stride + src_x0..][..width];
-                        let drow = &mut self.pixels[py as usize * dst_stride + cx0 as usize..][..width];
-                        for (dst_px, &p) in drow.iter_mut().zip(srow) {
-                            let pa = p >> 24;
-                            if pa == 0 {
-                                continue;
-                            }
-                            blend_premul_over(
-                                dst_px,
-                                div255(pa * k),
-                                div255(((p >> 16) & 255) * k),
-                                div255(((p >> 8) & 255) * k),
-                                div255((p & 255) * k),
-                            );
-                        }
-                    }
-                }
-                return;
-            }
-        }
-        let sx_scale = sw / dw;
-        let sy_scale = sh / dh;
-        let stride = self.w as usize;
-        for py in y0..y1 {
-            let sy = src.top + (py as f32 + 0.5 - q.top) * sy_scale - 0.5;
-            let row = &mut self.pixels[py as usize * stride..][..stride];
-            for px in x0..x1 {
-                let sx = src.left + (px as f32 + 0.5 - q.left) * sx_scale - 0.5;
-                let (pa, pr, pg, pb) = sample_bilinear_premul(img, sx, sy);
-                if k >= 255 {
-                    blend_premul_over(&mut row[px as usize], pa, pr, pg, pb);
-                } else {
-                    blend_premul_over(
-                        &mut row[px as usize],
-                        div255(pa * k),
-                        div255(pr * k),
-                        div255(pg * k),
-                        div255(pb * k),
-                    );
-                }
-            }
-        }
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(super) fn draw_card_mask(
         &mut self,
@@ -1192,7 +1063,7 @@ mod tests {
     use crate::{config::Theme, render::ThemePalette};
 
     #[test]
-    fn blit_image_preserves_premultiplied_bytes_at_alpha_edges() {
+    fn blit_cover_preserves_premultiplied_bytes_at_alpha_edges() {
         let src = Image { w: 4, h: 1, pixels: vec![0, 0x01010000, 0x80008000, 0xffff0000] };
         let blue = 0xff0000ff;
         for (opacity, row) in [
@@ -1202,7 +1073,7 @@ mod tests {
         ] {
             let mut out = Image { w: 6, h: 1, pixels: vec![blue; 6] };
             let mut s = Surface::from_image(&mut out);
-            s.blit_image_rect(&src, rect(0., 0., 4., 1.), rect(1., 0., 5., 1.), opacity as f32 / 255.);
+            s.blit_cover(&src, rect(1., 0., 5., 1.), 0., opacity as f32 / 255.);
             assert_eq!(s.pixels(), &[blue, row[0], row[1], row[2], row[3], blue]);
         }
     }
@@ -1228,7 +1099,7 @@ mod tests {
         let draw = |s: &mut Surface<'_>| {
             s.clear();
             s.set_clip(all);
-            s.blit_image_rect(&src, rect(0., 0., 2., 1.), all, 0.75);
+            s.blit_cover(&src, all, 0., 0.75);
         };
         let old = 0xffabcdef;
         let canvas = || Image { w: 16, h: 8, pixels: vec![old; 16 * 8] };
