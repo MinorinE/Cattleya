@@ -193,7 +193,7 @@ impl Ui {
                 }
             }
         }
-        if !Self::fits(&checked, main_dpi) {
+        if !Self::fits(&self.draft, main_dpi) {
             Some((Width, "窗口尺寸在当前显示器 DPI 下超出位图预算。".into()))
         } else {
             None

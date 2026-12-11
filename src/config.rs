@@ -416,7 +416,7 @@ impl Config {
             ("y", self.y.to_string()),
             ("width", self.width.to_string()),
             ("height", self.height.to_string()),
-            ("ui_scale", format!("{:.2}", self.ui_scale)),
+            ("ui_scale", self.ui_scale.to_string()),
             ("island_width", self.island_width.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("theme", self.theme.as_str().to_owned()),
@@ -435,7 +435,7 @@ impl Config {
             ("cover_transition", self.cover_transition.as_str().to_owned()),
             ("card_style", self.card_style.as_str().to_owned()),
             ("mini_style", self.mini_style.as_str().to_owned()),
-            ("mini_scale", format!("{:.2}", self.mini_scale)),
+            ("mini_scale", self.mini_scale.to_string()),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -577,6 +577,7 @@ impl Config {
                 "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
                 "settings_y" => field!(settings_y, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
                 "settings_advanced" => field!(settings_advanced, value.parse::<bool>().ok()),
+                "settings_preview_collapsed" => {}, // Removed; accept older config files.
                 _ => warn(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
         }

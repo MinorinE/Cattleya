@@ -427,7 +427,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         monitor = crate::interaction::monitor_bounds(main)?;
     }
     let work = monitor.rcWork;
-    let config = crate::CONFIG.with(|slot| slot.borrow().clone());
+    let config = Config::read_saved().unwrap_or_else(|_| crate::CONFIG.with(|slot| slot.borrow().clone()));
     let dpi = GetDpiForWindow(main);
     if dpi == 0 {
         return Err(Error::from_win32());

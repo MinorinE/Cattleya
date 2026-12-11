@@ -294,6 +294,7 @@ impl Page {
                     u.focus = Some(Hit::Swatch(k));
                 }
             }
+            Hit::Button(_) => return,
         }
         self.push_draft();
         self.request();
@@ -322,7 +323,7 @@ impl Page {
                     let mut u = self.ui.borrow_mut();
                     if u.popup_open && !matches!(hit, Some(Hit::Preset(_))) {
                         u.popup_open = false;
-                        if !matches!(hit, Some(Hit::Swatch(_))) {
+                        if !matches!(hit, Some(Hit::Swatch(_) | Hit::Close | Hit::Button(1..=3))) {
                             drop(u);
                             self.request();
                             return;
@@ -567,6 +568,8 @@ pub(crate) unsafe fn sync_external() {
         Ok(c) => c,
         Err(e) => {
             crate::log(format_args!("WARN reading saved settings: {e}"));
+            p.push_draft();
+            p.request();
             return;
         }
     };
