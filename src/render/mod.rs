@@ -21,7 +21,7 @@ use windows::Win32::UI::Shell::SHCreateMemStream;
 use self::animation::Animation;
 use self::layout::{buttons, favorite_rect, canvas_size, expanded_size, geometry, island_width, lerp, mini_scale_ratio, scaled_size, smooth};
 use self::surface::{check_dib_budget, lerp_rgb, MAX_CARD_DIB_BYTES};
-use self::text::{font, Fonts};
+use self::text::{font, FontCatalog, Fonts};
 use self::theme::{extract_ambient, ThemeAnimator};
 
 pub(crate) use self::animation::{Pace, Spring};
@@ -31,7 +31,7 @@ pub(crate) use self::layout::{
     mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
-pub(crate) use self::text::{rasterize_layout, rasterize_text, resolve_font_family, GlyphMask};
+pub(crate) use self::text::{rasterize_layout, rasterize_text, GlyphMask};
 pub(crate) use self::theme::ThemePalette;
 
 struct Apartment(bool);
@@ -307,9 +307,9 @@ fn dynamic_clears_corners(
                     transform,
                 );
             let controls_ok = !controls_dynamic
-                || buttons(size, s).all(|(_, (_, area))| {
+                || (c.bg_alpha > 0 && buttons(size, s).all(|(_, (_, area))| {
                     rect_clears_card_corners(area, bounds, radius, island_top, transform)
-                });
+                }));
             spectrum_ok && bar_ok && controls_ok
         }
     }
@@ -732,18 +732,14 @@ impl Cache {
             self.island_title = Some((title.to_owned(), title_h, title_w, mask));
         }
 
-        let bg_alpha = c.bg_alpha as f32 / 255.0;
+        let transparent = c.bg_alpha == 0;
         let mini_scale = s * mini_scale_ratio(c);
         let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, bounds, mini_scale));
         if let Some(shape) = &mini_plate {
             shape.plate(surf, c, tokens, radius, m);
-        } else if island_top {
-            surf.fill_rounded_rect_tb(plate, g.r_top * s, radius, tokens.card, bg_alpha);
-            surf.stroke_rounded_rect_tb(plate, g.r_top * s, radius, tokens.ln.rgb, tokens.ln.alpha);
         } else {
-            surf.fill_rounded_rect(plate, radius, tokens.card, bg_alpha);
             let stroke_width = if portrait { s } else { 1.0 };
-            surf.stroke_rounded_rect_width(plate, radius, tokens.ln.rgb, tokens.ln.alpha, stroke_width);
+            surf.draw_card_plate(plate, (g.r_top * s, radius), c.bg_alpha, tokens, stroke_width);
         }
 
         let slot = geometry(c, if c.dock_mode.is_mini() { 1.0 } else { m.max(0.60) });
@@ -830,13 +826,14 @@ impl Cache {
                     let ty = cy - title_h * 0.5;
                     let right = tx + title_w;
                     let right = if portrait { right.min(plate.right - 8.0 * s) } else { right };
-                    surf.draw_mask(
+                    surf.draw_card_mask(
                         mask,
                         tx,
                         ty,
                         rect(tx, ty, right, ty + title_h),
                         tokens.fg,
                         ac * a.text_alpha,
+                        transparent,
                     );
                 }
             }
@@ -907,7 +904,9 @@ impl Cache {
         surf.reset_transform();
         surf.set_opacity(1.0);
         if let Some(shape) = &mini_plate {
-            shape.outline(surf, tokens, radius, m);
+            if !transparent {
+                shape.outline(surf, tokens, radius, m);
+            }
         } else if apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(bounds, radius, island_top);
         }
@@ -993,24 +992,26 @@ impl Cache {
                 });
             }
             if let Some(a_mask) = &self.artist {
-                surf.draw_mask(
+                surf.draw_card_mask(
                     &a_mask.mask,
                     left,
                     artist_top,
                     rect(left, artist_top, right, artist_bottom),
                     tokens.mut_fg,
                     a.text_alpha,
+                    c.bg_alpha == 0,
                 );
             }
         }
         if let Some(title) = &self.title {
-            surf.draw_mask(
+            surf.draw_card_mask(
                 &title.mask,
                 left,
                 title_top,
                 rect(left, title_top, left + room, title_top + title_h),
                 tokens.fg,
                 a.text_alpha,
+                c.bg_alpha == 0,
             );
             if media.is_some() {
                 let px = left + title.width + 10.0 * s;
@@ -1023,20 +1024,21 @@ impl Cache {
         }
         // SMTC exposes neither the favorite state nor a command to change it.
         if let Some(area) = favorite {
-            surf.draw_mask(
+            surf.draw_card_mask(
                 &fonts.favorite_mask,
                 area.left,
                 area.top,
                 area,
                 tokens.ac,
                 if media.is_some() { 0.62 } else { 0.22 },
+                c.bg_alpha == 0,
             );
         }
         if include_dynamic {
             draw_horizontal_dynamic(surf, c, tokens, media, fonts, size, s, a, transform, false);
         }
         if include_controls {
-            draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s));
+            draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s), c.bg_alpha == 0);
         }
         Ok(())
     }
@@ -1087,7 +1089,7 @@ fn draw_horizontal_dynamic(
         }
     }
     if include_controls {
-        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s));
+        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s), c.bg_alpha == 0);
     }
 }
 
@@ -1101,6 +1103,7 @@ fn draw_controls(
     a: &Animation,
     (k, ox, oy): (f32, f32, f32),
     buttons: impl Iterator<Item = (usize, (ControlButton, RectF))>,
+    shadow: bool,
 ) {
     if let Some(layers) = a.layers { surf.set_opacity(layers.controls); }
     for (i, (button, area)) in buttons {
@@ -1134,7 +1137,7 @@ fn draw_controls(
                     let z = scale * (0.92 + 0.08 * weight);
                     surf.set_transform(k * z, ox + k * cx * (1.0 - z),
                         oy + k * cy * (1.0 - z));
-                    surf.draw_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight);
+                    surf.draw_card_mask(&fonts.order_masks[index], area.left, area.top, area, color, alpha * weight, shadow);
                 }
                 continue;
             }
@@ -1149,13 +1152,14 @@ fn draw_controls(
                 a.glyph.value,
             ),
         };
-        surf.draw_mask(
+        surf.draw_card_mask(
             mask,
             area.left,
             area.top,
             area,
             tokens.ac,
             if media.is_none() { 0.22 } else { alpha },
+            shadow,
         );
     }
 }
@@ -1278,6 +1282,7 @@ impl PreviewState {
 
 unsafe fn ensure_fonts_for(
     write: &IDWriteFactory2,
+    catalog: &FontCatalog,
     icon_family: PCWSTR,
     slot: &mut Option<Fonts>,
     cache: &mut Cache,
@@ -1298,12 +1303,13 @@ unsafe fn ensure_fonts_for(
     {
         cache.clear_text();
         cache.clear_static_base();
-        let (resolved, _) = resolve_font_family(write, requested)?;
-        let name = HSTRING::from(resolved.as_str());
+        let resolved = catalog.resolve_font_family(requested)?;
+        let name = HSTRING::from(resolved.family.as_str());
         let family = PCWSTR(name.as_ptr());
         let title = font(
             write,
             family,
+            Some(resolved.collection),
             title_size * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             false,
@@ -1311,6 +1317,7 @@ unsafe fn ensure_fonts_for(
         let artist = font(
             write,
             family,
+            Some(resolved.collection),
             artist_size * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             false,
@@ -1318,6 +1325,7 @@ unsafe fn ensure_fonts_for(
         let main_fmt = font(
             write,
             icon_family,
+            None,
             20.0 * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             true,
@@ -1325,6 +1333,7 @@ unsafe fn ensure_fonts_for(
         let note_fmt = font(
             write,
             icon_family,
+            None,
             24.0 * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             true,
@@ -1332,6 +1341,7 @@ unsafe fn ensure_fonts_for(
         let icon_fmt = font(
             write,
             icon_family,
+            None,
             16.0 * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             true,
@@ -1348,7 +1358,7 @@ unsafe fn ensure_fonts_for(
         *slot = Some(Fonts {
             scale_bits,
             requested: requested.to_owned(),
-            family: resolved,
+            family: resolved.family,
             sizes,
             title,
             artist,
@@ -1377,6 +1387,7 @@ pub(crate) struct Renderer {
     fonts: Option<Fonts>,
     preview: Option<PreviewState>,
     icon_family: PCWSTR,
+    catalog: FontCatalog,
     write: IDWriteFactory2,
     _apartment: Apartment,
 }
@@ -1385,6 +1396,7 @@ impl Renderer {
     pub unsafe fn new(initial: f32) -> Result<Self> {
         let apartment = Apartment::enter()?;
         let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_SHARED)?;
+        let catalog = FontCatalog::new(&write)?;
         let mut collection = None;
         write.GetSystemFontCollection(&mut collection, false)?;
         let mut exists = BOOL::default();
@@ -1410,6 +1422,7 @@ impl Renderer {
             fonts: None,
             preview: None,
             icon_family,
+            catalog,
             write,
             _apartment: apartment,
         })
@@ -1453,6 +1466,11 @@ impl Renderer {
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
         &self.write
+    }
+
+    pub(crate) unsafe fn resolve_font_family(&self, requested: &str) -> Result<(String, bool)> {
+        let resolved = self.catalog.resolve_font_family(requested)?;
+        Ok((resolved.family, resolved.is_fallback))
     }
 
     pub(crate) fn symbols(&self) -> PCWSTR {
@@ -1505,6 +1523,7 @@ impl Renderer {
         let preview = self.preview.get_or_insert_with(PreviewState::new);
         ensure_fonts_for(
             &self.write,
+            &self.catalog,
             self.icon_family,
             &mut preview.fonts,
             &mut preview.cache,
@@ -1740,6 +1759,7 @@ impl Renderer {
         }
         ensure_fonts_for(
             &self.write,
+            &self.catalog,
             self.icon_family,
             &mut self.fonts,
             &mut self.cache,

@@ -2,6 +2,7 @@ use std::{fs, io::{self, Write}};
 
 const LEGACY_DEFAULT_COLORS: (u32, u32, u32, u32) = (0x141416, 0xFFFFFF, 0x8A8A93, 0xF2F2F4);
 const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+pub(crate) const SEGOE_PRESET_FAMILY: &str = "Segoe UI Variable";
 
 pub(crate) const MIN_WIDTH: i32 = 176;
 pub(crate) const MAX_WIDTH: i32 = 1600;
@@ -42,7 +43,7 @@ title_color=#E6E6E3
 artist_color=#7D7F83
 accent_color=#D8D8D4
 
-# 字体与字号（font: segoe | inter | plex | noto_serif | consolas）
+# 字体与字号（font: segoe | inter | plex | noto_serif | consolas；Segoe 按系统版本选择）
 font=segoe
 font_family=Segoe UI Variable
 title_size=16
@@ -75,6 +76,14 @@ fallback_any_player=true
 click_through=false
 always_on_top=true
 hide_on_fullscreen=true
+
+# 设置窗界面状态（坐标留空表示居中）
+settings_w=860
+settings_h=620
+settings_x=
+settings_y=
+settings_advanced=false
+settings_preview_collapsed=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -224,7 +233,7 @@ impl FontPreset {
 
     pub(crate) fn family(self) -> &'static str {
         match self {
-            Self::Segoe => "Segoe UI Variable",
+            Self::Segoe => SEGOE_PRESET_FAMILY,
             Self::Inter => "Inter",
             Self::Plex => "IBM Plex Sans",
             Self::NotoSerif => "Noto Serif SC",
@@ -233,7 +242,7 @@ impl FontPreset {
     }
 
     pub(crate) const LABELS: [&'static str; 5] = [
-        "Segoe UI Variable",
+        "系统 Segoe",
         "Inter",
         "IBM Plex Sans",
         "Noto Serif SC",
@@ -287,6 +296,12 @@ pub(crate) struct Config {
     pub click_through: bool,
     pub always_on_top: bool,
     pub hide_on_fullscreen: bool,
+    pub settings_w: i32,
+    pub settings_h: i32,
+    pub settings_x: Option<i32>,
+    pub settings_y: Option<i32>,
+    pub settings_advanced: bool,
+    pub settings_preview_collapsed: bool,
 }
 
 impl Default for Config {
@@ -307,7 +322,7 @@ impl Default for Config {
             artist_color: 0x7D7F83,
             accent_color: 0xD8D8D4,
             font: FontPreset::Segoe,
-            font_family: "Segoe UI Variable".into(),
+            font_family: SEGOE_PRESET_FAMILY.into(),
             title_size: 16.0,
             artist_size: 12.0,
             spectrum_enabled: true,
@@ -328,6 +343,12 @@ impl Default for Config {
             click_through: false,
             always_on_top: true,
             hide_on_fullscreen: true,
+            settings_w: 860,
+            settings_h: 620,
+            settings_x: None,
+            settings_y: None,
+            settings_advanced: false,
+            settings_preview_collapsed: false,
         }
     }
 }
@@ -429,6 +450,12 @@ impl Config {
             ("always_on_top", self.always_on_top.to_string()),
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
+            ("settings_w", self.settings_w.clamp(780, 3840).to_string()),
+            ("settings_h", self.settings_h.clamp(560, 2160).to_string()),
+            ("settings_x", self.settings_x.map_or_else(String::new, |x| x.to_string())),
+            ("settings_y", self.settings_y.map_or_else(String::new, |y| y.to_string())),
+            ("settings_advanced", self.settings_advanced.to_string()),
+            ("settings_preview_collapsed", self.settings_preview_collapsed.to_string()),
         ];
         write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
     }
@@ -564,6 +591,12 @@ impl Config {
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
                 "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
+                "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(780, 3840))),
+                "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(560, 2160))),
+                "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
+                "settings_y" => field!(settings_y, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
+                "settings_advanced" => field!(settings_advanced, value.parse::<bool>().ok()),
+                "settings_preview_collapsed" => field!(settings_preview_collapsed, value.parse::<bool>().ok()),
                 _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
         }

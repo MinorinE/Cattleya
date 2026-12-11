@@ -346,9 +346,18 @@ impl Shape {
 
     pub(super) fn plate(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, radius: f32, m: f32) {
         let radii = self.radii(radius, m);
-        surf.shade(self.bounds, tokens.card, |x, y| {
-            (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0) * f32::from(c.bg_alpha) / 255.0
-        });
+        if c.bg_alpha == 0 {
+            surf.shade(self.bounds, 0, |x, y| {
+                if self.distance(x, y, radii) <= 0.0 { 1.0 / 255.0 } else { 0.0 }
+            });
+        } else {
+            let coverage = |x, y| (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0);
+            let alpha = f32::from(c.bg_alpha) / 255.0;
+            surf.shade(self.bounds, tokens.card, |x, y| coverage(x, y) * alpha);
+            if m > 0.0 {
+                surf.card_highlight(self.bounds, |x, y| m * coverage(x, y));
+            }
+        }
     }
 
     pub(super) fn outline(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, radius: f32, m: f32) {

@@ -144,7 +144,7 @@ impl Cache {
             });
         }
         if let Some(title) = &self.title {
-            surf.draw_mask(&title.mask, title_box.left, title_box.top, title_box, tokens.fg, a.text_alpha);
+            surf.draw_card_mask(&title.mask, title_box.left, title_box.top, title_box, tokens.fg, a.text_alpha, c.bg_alpha == 0);
             if media.is_some() {
                 let x = title_box.left + title.width + 8.0 * s;
                 let y = title_box.top + title.dot_offset;
@@ -159,9 +159,10 @@ impl Cache {
         }
 
         let heart = favorite(s);
-        surf.draw_mask(
+        surf.draw_card_mask(
             &fonts.favorite_mask, heart.left, heart.top, heart, tokens.ac,
             if media.is_some() { 0.62 } else { 0.22 },
+            c.bg_alpha == 0,
         );
 
         let artist = media.map_or("等待媒体播放", |m| {
@@ -180,13 +181,13 @@ impl Cache {
         }
         if let Some(artist) = &self.artist {
             let clip = area(12.0, 216.0, 180.0, 234.0);
-            surf.draw_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha);
+            surf.draw_card_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha, c.bg_alpha == 0);
         }
 
         if include_dynamic {
             draw_progress(surf, tokens, s, a);
         }
-        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(s));
+        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(s), c.bg_alpha == 0);
         Ok(())
     }
 }

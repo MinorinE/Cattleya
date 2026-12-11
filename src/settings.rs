@@ -7,7 +7,7 @@ use crate::{
         MIN_MINI_SCALE, MIN_PEEK_DURATION_SEC, MIN_TITLE_SIZE, MIN_UI_SCALE, MIN_WIDTH,
     },
     render::{
-        card_rect, card_size_within_budget, rasterize_text, resolve_font_family, Dib, GlyphMask,
+        card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask,
         Image, RectF, Renderer, Spring, Surface,
     },
     smtc::MediaSnapshot,
@@ -1290,7 +1290,7 @@ struct Graphics {
     alternate: std::sync::Arc<[u8]>,
     desktop: Option<Image>,
     transition: Option<Image>,
-    font_check: Option<(String, bool)>,
+    font_check: Option<(String, (String, bool))>,
 }
 impl Graphics {
     unsafe fn new(s: f32) -> Result<Self> {
@@ -1423,7 +1423,7 @@ impl Graphics {
         g: &mut Canvas,
         sample: &MediaSnapshot,
         alternate: &std::sync::Arc<[u8]>,
-        font_check: &mut Option<(String, bool)>,
+        font_check: &mut Option<(String, (String, bool))>,
         u: &mut Ui,
     ) -> Result<()> {
         g.layer(1., 0., 0.);
@@ -1513,10 +1513,11 @@ impl Graphics {
         let preview = u.anim(Motion::Preview, 1., 32., 1.);
         let requested_font = c.effective_font_family().to_owned();
         if font_check.as_ref().map(|(f, _)| f) != Some(&requested_font) {
-            let (_, is_fallback) = resolve_font_family(&g.write, &requested_font)?;
-            *font_check = Some((requested_font.clone(), !is_fallback));
+            let resolved = crate::RENDERER.with(|r| {
+                r.borrow().as_ref().ok_or(E_FAIL)?.resolve_font_family(&requested_font)
+            })?;
+            *font_check = Some((requested_font, resolved));
         }
-        let fallback = font_check.as_ref().is_some_and(|(_, ok)| !*ok);
         let expanded = c.dock_mode.is_free() || u.manual.unwrap_or(u.page != 2);
         let m = u.anim(
             Motion::Stage,
@@ -1584,17 +1585,23 @@ impl Graphics {
         if let Some((_, msg)) = &u.error {
             g.text(surf, area(144., 524., 16., 16.), "\u{E7BA}", 5, CENTER, WHITE, 1.);
             g.text(surf, area(164., 516., 320., 32.), msg, 0, LEFT, WHITE, 1.);
+        } else if let Some((requested, (actual, true))) = font_check.as_ref() {
+            let warning = 0xc9a46a;
+            g.stroke(surf, area(149., 529., 6., 6.), 3., warning, 1.);
+            g.text(
+                surf,
+                area(162., 516., 324., 32.),
+                &format!("字体「{requested}」未安装 → 当前使用 {actual}"),
+                1,
+                LEFT,
+                warning,
+                1.,
+            );
         } else {
             let mut msg = Vec::new();
             if dirty > 0 {
                 g.fill(surf, area(148., 528., 8., 8.), 4., WHITE, 0.92);
                 msg.push(format!("{dirty} 项修改未保存"));
-            }
-            if fallback {
-                msg.push(format!(
-                    "字体「{}」不可用，预览已回退。",
-                    u.draft.effective_font_family()
-                ));
             }
             if !u.notice.is_empty() {
                 msg.push(u.notice.clone());
