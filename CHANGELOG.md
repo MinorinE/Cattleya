@@ -7,14 +7,25 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
-### Changed
-
-- Renamed the project to Cattleya (formerly Floatune). The executable is now `cattleya.exe`; `config.ini` and `debug.log` still live alongside it.
+## [v0.2.0] - 2026-12-11
 
 ### Added
 
-- Added a playback-order button to the expanded horizontal card. It cycles through the modes supported by the active Windows media session. In testing, NetEase Cloud Music exposed neither repeat nor shuffle state or controls, so the button appeared disabled.
-- Added a heart icon to the expanded horizontal card. The tested NetEase Cloud Music session exposed no way to read or change the like state through SMTC, so the heart appeared as a disabled outline.
+- Choose one of four album-art transitions on track changes: `lens`, `push`, `swap`, or `shutter`. The track text fades as the cover changes.
+- Choose a left- or right-edge Mini shape: `capsule`, `tab`, `half_disc`, or `vinyl`. Hover to expand, or enable a brief peek when a new track starts.
+- Set `bg_alpha=0` for a transparent, frameless card. Mouse click-through remains a separate setting. Inter and IBM Plex Sans are bundled in Regular and SemiBold weights.
+
+### Interaction and appearance
+
+- Mini can reverse direction partway through expanding or collapsing. Its handoff to the full card keeps the current animation position on either edge.
+- The dark settings panel has Basic and Advanced modes. Changes preview at actual size on the desktop card itself. Apply sets a new saved baseline; Cancel restores that baseline and discards only later edits.
+- The expanded horizontal card includes a playback-order button and a heart indicator. Repeat and shuffle depend on the controls exposed by the player. The tested NetEase Cloud Music session exposed neither those controls nor a like state, so both controls were inactive.
+
+### Architecture and performance
+
+- Renamed Floatune to Cattleya. The single executable is now `cattleya.exe`; `config.ini` and `debug.log` remain alongside it. The official Windows bindings are the only direct crate dependency.
+- Separated desktop integration, input and frame scheduling, and split settings state from rendering and input. The renderer reuses cached drawing data and reads shared media snapshots instead of copying them per frame.
+- The card and settings share a demand-driven timer. Idle scenes stop requesting frames; active animations can use the display refresh interval, including a 165 Hz target when supported. The scheduler falls back when Windows cannot provide a high-resolution timer.
 
 ## [v0.1.0] - 2026-12-09
 
@@ -38,5 +49,6 @@ First public release of the Floatune music widget for Windows 10 and 11 (x64).
 - Prevents a click-expanded card from staying open when the pointer is already outside it.
 - Removes a visible center seam in round shapes caused by blending the center column twice.
 
-[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.2.0...HEAD
+[v0.2.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.0
 [v0.1.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.1.0
