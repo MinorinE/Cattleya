@@ -1,11 +1,15 @@
 # Changelog
 
-Notable changes to Floatune, starting with the first public release.
+Notable changes to Cattleya, starting with the first public release.
 [简体中文](CHANGELOG.zh-CN.md)
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Release dates are in UTC.
 
 ## [Unreleased]
+
+### Changed
+
+- Renamed the project to Cattleya (formerly Floatune). The executable is now `cattleya.exe`; `config.ini` and `debug.log` still live alongside it.
 
 ### Added
 
@@ -34,5 +38,5 @@ First public release of the Floatune music widget for Windows 10 and 11 (x64).
 - Prevents a click-expanded card from staying open when the pointer is already outside it.
 - Removes a visible center seam in round shapes caused by blending the center column twice.
 
-[Unreleased]: https://github.com/MinorinE/Floatune/compare/v0.1.0...HEAD
-[v0.1.0]: https://github.com/MinorinE/Floatune/releases/tag/v0.1.0
+[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.1.0...HEAD
+[v0.1.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.1.0

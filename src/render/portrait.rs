@@ -122,7 +122,7 @@ impl Cache {
             draw_spectrum(surf, c, tokens, s, a);
         }
 
-        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let title = media.map_or("Cattleya", |m| m.title.as_str());
         let title_box = area(12.0, 192.0, 130.0, 215.0);
         let (room, title_h) = (118.0 * s, 23.0 * s);
         if !self.title.as_ref().is_some_and(|t| {

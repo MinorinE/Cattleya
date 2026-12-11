@@ -726,7 +726,7 @@ impl Cache {
         let ae = a.layers.map_or_else(|| smooth((m - 0.60) / 0.40), |l| l.info);
         let portrait = c.card_style == CardStyle::Portrait;
         let title_h = ((if portrait { portrait::TITLE_SIZE } else { c.title_size }) * 1.4).ceil() * s;
-        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let title = media.map_or("Cattleya", |m| m.title.as_str());
         let pill_w = island_width(c);
         let title_w = (pill_w - 80.0).max(60.0) * s;
         if island
@@ -949,7 +949,7 @@ impl Cache {
         let favorite = favorite_rect(size, s);
         let title_right = favorite.map_or(right, |area| area.left - 2.0 * s);
         let room = title_right - left - if media.is_some() { 14.0 * s } else { 0.0 };
-        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let title = media.map_or("Cattleya", |m| m.title.as_str());
 
         if room <= 0.0 {
             self.title = None;

@@ -1,7 +1,8 @@
 [package]
-name = "floatune"
+name = "cattleya"
 version = "0.1.0"
 edition = "2021"
+repository = "https://github.com/MinorinE/Cattleya"
 
 [dependencies]
 # 唯一允许的第三方依赖，严格锁死 0.58.0，一次性固定 24 项白名单以最大化 CI 缓存命中率

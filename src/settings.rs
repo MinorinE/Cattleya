@@ -31,7 +31,7 @@ use windows::{
     },
 };
 
-const CLASS: PCWSTR = w!("FloatuneSettingsClass");
+const CLASS: PCWSTR = w!("CattleyaSettingsClass");
 const DRAW: u32 = WM_APP + 40;
 const TIMER: usize = 1;
 const WIN: u32 = 0x0f0f11;
@@ -892,7 +892,7 @@ impl Canvas {
             fmt.SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP)?;
             formats.push(fmt);
         }
-        let brand: Vec<u16> = "Floatune".encode_utf16().collect();
+        let brand: Vec<u16> = "Cattleya".encode_utf16().collect();
         let layout = write.CreateTextLayout(&brand, &formats[3], 76. * s, 20. * s)?;
         let mut metrics = DWRITE_TEXT_METRICS::default();
         layout.GetMetrics(&mut metrics)?;
@@ -1429,7 +1429,7 @@ impl Graphics {
         g.layer(1., 0., 0.);
         g.fill(surf, FULL, 0., RAIL, 1.);
         g.fill(surf, area(176., 40., 608., 464.), 0., WIN, 1.);
-        g.text(surf, area(48., 12., 76., 20.), "Floatune", 3, LEFT, WHITE, 1.);
+        g.text(surf, area(48., 12., 76., 20.), "Cattleya", 3, LEFT, WHITE, 1.);
         g.text(
             surf,
             area(g.brand_end, 12., 76., 20.),
@@ -2475,7 +2475,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
     let hwnd = CreateWindowExW(
         WS_EX_LAYERED | WS_EX_APPWINDOW,
         CLASS,
-        w!("Floatune 设置"),
+        w!("Cattleya 设置"),
         WS_POPUP,
         x,
         y,

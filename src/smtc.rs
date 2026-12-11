@@ -366,7 +366,7 @@ pub(crate) fn start(hwnd: HWND, preferred_app: Option<String>, fallback: bool) -
     let cancel = Arc::new(Cancel::new(raw));
     let worker_cancel = cancel.clone();
     let sender = tx.clone();
-    let worker = thread::Builder::new().name("floatune-smtc".into()).stack_size(256 * 1024).spawn(move || {
+    let worker = thread::Builder::new().name("cattleya-smtc".into()).stack_size(256 * 1024).spawn(move || {
         if let Err(err) = monitor(shared, sender, rx, worker_cancel.clone(), preferred_app, fallback) {
             if !worker_cancel.is_shutdown() {
                 log(format_args!("ERROR SMTC worker: {err}"));

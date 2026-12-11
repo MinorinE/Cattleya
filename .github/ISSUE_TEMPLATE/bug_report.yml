@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Thanks for helping make Floatune better. Most reports are solved outright by `debug.log`
-        (next to `floatune.exe`) and your `config.ini` — please drag both in if you can.
-        感谢反馈。绝大多数问题看 `debug.log`（和 `floatune.exe` 同目录）与 `config.ini` 就能定位，方便的话请一并附上。
+        Thanks for helping make Cattleya better. Most reports are solved outright by `debug.log`
+        (next to `cattleya.exe`) and your `config.ini` — please drag both in if you can.
+        感谢反馈。绝大多数问题看 `debug.log`（和 `cattleya.exe` 同目录）与 `config.ini` 就能定位，方便的话请一并附上。
 
   - type: textarea
     id: what-happened
@@ -35,7 +35,7 @@ body:
   - type: input
     id: version
     attributes:
-      label: Floatune version / 版本
+      label: Cattleya version / 版本
       description: Shown in the tray menu. / 托盘菜单里可以看到。
       placeholder: v1.1.0
     validations:

@@ -15,7 +15,7 @@ permissions:
 
 jobs:
   release:
-    name: Build and publish floatune.exe
+    name: Build and publish cattleya.exe
     runs-on: windows-latest
     env:
       CARGO_TERM_COLOR: always
@@ -46,15 +46,15 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/floatune.exe dist/floatune.exe
-          $mb = [math]::Round((Get-Item dist/floatune.exe).Length / 1MB, 2)
-          Write-Host "floatune.exe: $mb MB"
-          Compress-Archive -Path dist/floatune.exe -DestinationPath "dist/floatune-$env:TAG-windows-x86_64.zip"
+          Copy-Item target/x86_64-pc-windows-msvc/release/cattleya.exe dist/cattleya.exe
+          $mb = [math]::Round((Get-Item dist/cattleya.exe).Length / 1MB, 2)
+          Write-Host "cattleya.exe: $mb MB"
+          Compress-Archive -Path dist/cattleya.exe -DestinationPath "dist/cattleya-$env:TAG-windows-x86_64.zip"
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
         with:
-          name: floatune-release
+          name: cattleya-release
           path: dist/*
           if-no-files-found: error
 
@@ -62,7 +62,7 @@ jobs:
         uses: softprops/action-gh-release@v3
         with:
           tag_name: ${{ env.TAG }}
-          name: Floatune ${{ env.TAG }}
-          files: dist/floatune-*.zip
+          name: Cattleya ${{ env.TAG }}
+          files: dist/cattleya-*.zip
           generate_release_notes: true
           draft: false

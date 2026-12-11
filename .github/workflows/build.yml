@@ -1,4 +1,4 @@
-name: Build Floatune
+name: Build Cattleya
 
 on:
   push:
@@ -49,13 +49,13 @@ jobs:
       - name: Print executable size
         shell: pwsh
         run: |
-          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/floatune.exe"
+          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/cattleya.exe"
           $mb = [math]::Round($exe.Length / 1MB, 2)
           Write-Host "Built $($exe.Name): $($exe.Length) bytes ($mb MB)"
 
-      - name: Upload floatune.exe Artifact
+      - name: Upload cattleya.exe Artifact
         uses: actions/upload-artifact@v7
         with:
-          name: floatune-exe
-          path: target/x86_64-pc-windows-msvc/release/floatune.exe
+          name: cattleya-exe
+          path: target/x86_64-pc-windows-msvc/release/cattleya.exe
           if-no-files-found: error

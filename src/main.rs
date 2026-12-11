@@ -181,7 +181,7 @@ unsafe fn foreground_fullscreen(main: HWND) -> bool {
     let mut name = [0u16; 256];
     let len = GetClassNameW(fg, &mut name) as usize;
     if [
-        "FloatuneSettingsClass",
+        "CattleyaSettingsClass",
         "Progman",
         "WorkerW",
         "Shell_TrayWnd",
@@ -445,7 +445,7 @@ fn init_log() -> io::Result<()> {
         log(format_args!("PANIC {info}"));
     }));
     if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
-    log(format_args!("Starting Floatune {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
+    log(format_args!("Starting Cattleya {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
     Ok(())
 }
 
@@ -477,7 +477,7 @@ unsafe fn run() -> Result<()> {
     let cursor = LoadCursorW(None, IDC_ARROW)?;
     let config = config::Config::load();
     CONFIG.with(|slot| *slot.borrow_mut() = config.clone());
-    let class_name = w!("FloatuneWindowClass");
+    let class_name = w!("CattleyaWindowClass");
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
@@ -495,7 +495,7 @@ unsafe fn run() -> Result<()> {
     let mut style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     if config.click_through { style |= WS_EX_TRANSPARENT; }
     let result = CreateWindowExW(
-        style, class_name, w!("Floatune"), WS_POPUP,
+        style, class_name, w!("Cattleya"), WS_POPUP,
         config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
         let result = show_and_dispatch(hwnd, &config);
@@ -908,7 +908,7 @@ unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, ..Default::default() };
     if operation != NIM_DELETE {
         let (_, snapshot) = smtc::latest_snapshot();
-        let title = snapshot.as_ref().map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Floatune");
+        let title = snapshot.as_ref().map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Cattleya");
         let mut tip = [0u16; 128];
         let mut used = 0;
         for ch in title.chars().take_while(|ch| *ch != '\0') {
@@ -1134,7 +1134,7 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
-        AppendMenuW(popup, MF_STRING, 3, w!("退出 Floatune"))?;
+        AppendMenuW(popup, MF_STRING, 3, w!("退出 Cattleya"))?;
         Ok(modal(hwnd, || TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
             point.x, point.y, 0, hwnd, None).0))
     })();
