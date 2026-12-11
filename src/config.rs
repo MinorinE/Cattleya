@@ -393,8 +393,7 @@ impl Config {
 
     pub(crate) fn set_font_family(&mut self, family: String) {
         if let Some(preset) = FontPreset::from_family(&family) {
-            self.font = preset;
-            self.font_family = preset.family().to_owned();
+            self.apply_font_preset(preset);
         } else {
             self.font_family = family;
         }
@@ -461,15 +460,23 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let mut config = Self::default();
-        let defaults = Self::default();
         let text = match config_text() {
             Ok(text) => text,
             Err(err) => {
                 crate::log(format_args!("WARN config.ini: {err}; using defaults"));
-                return config;
+                return Self::default();
             }
         };
+        let (config, legacy_portrait) = Self::parse(&text, crate::log);
+        if legacy_portrait {
+            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
+        }
+        config
+    }
+
+    fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
+        let mut config = Self::default();
+        let defaults = Self::default();
         let mut legacy_portrait = false;
         let mut has_card_style = false;
         let mut loaded_bg = None;
@@ -482,14 +489,20 @@ impl Config {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
             let Some((key, value)) = line.split_once('=') else {
-                crate::log(format_args!("WARN config.ini line {}: expected key=value", index + 1));
+                warn(format_args!("WARN config.ini line {}: expected key=value", index + 1));
                 continue;
             };
             let value = value.trim();
+            let mut invalid = || warn(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+            let mut read_color = || {
+                let parsed = color(value);
+                if parsed.is_none() { invalid(); }
+                parsed
+            };
             macro_rules! field {
                 ($name:ident, $parsed:expr) => {
                     config.$name = $parsed.unwrap_or_else(|| {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+                        invalid();
                         defaults.$name.clone()
                     })
                 }
@@ -504,53 +517,17 @@ impl Config {
                 "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH))),
                 "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n))),
                 "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
-                "bg_color" => {
-                    if let Some(c) = color(value) {
-                        config.bg_color = c;
-                        loaded_bg = Some(c);
-                    } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
-                        config.bg_color = defaults.bg_color;
-                        loaded_bg = None;
-                    }
-                }
+                "bg_color" => loaded_bg = read_color(),
                 "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
-                "title_color" => {
-                    if let Some(c) = color(value) {
-                        config.title_color = c;
-                        loaded_title = Some(c);
-                    } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
-                        config.title_color = defaults.title_color;
-                        loaded_title = None;
-                    }
-                }
-                "artist_color" => {
-                    if let Some(c) = color(value) {
-                        config.artist_color = c;
-                        loaded_artist = Some(c);
-                    } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
-                        config.artist_color = defaults.artist_color;
-                        loaded_artist = None;
-                    }
-                }
-                "accent_color" => {
-                    if let Some(c) = color(value) {
-                        config.accent_color = c;
-                        loaded_accent = Some(c);
-                    } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
-                        config.accent_color = defaults.accent_color;
-                        loaded_accent = None;
-                    }
-                }
+                "title_color" => loaded_title = read_color(),
+                "artist_color" => loaded_artist = read_color(),
+                "accent_color" => loaded_accent = read_color(),
                 "font" => {
                     if let Some(preset) = FontPreset::ALL.into_iter().find(|p| p.as_str() == value) {
                         config.font = preset;
                         font_valid = true;
                     } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+                        invalid();
                         config.font = defaults.font;
                         font_valid = false;
                     }
@@ -560,7 +537,7 @@ impl Config {
                         config.font_family = value.to_owned();
                         has_font_family = true;
                     } else {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+                        invalid();
                         config.font_family = defaults.font_family.clone();
                         has_font_family = false;
                     }
@@ -586,7 +563,7 @@ impl Config {
                 "island_offset_y" => field!(island_offset_y, value.parse::<i32>().ok()),
                 "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
                 "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
-                "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
+                "preferred_app" => config.preferred_app = (!value.is_empty()).then(|| value.to_owned()),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
@@ -597,7 +574,7 @@ impl Config {
                 "settings_y" => field!(settings_y, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
                 "settings_advanced" => field!(settings_advanced, value.parse::<bool>().ok()),
                 "settings_preview_collapsed" => field!(settings_preview_collapsed, value.parse::<bool>().ok()),
-                _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
+                _ => warn(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
         }
         let matches_palette = |palette: (u32, u32, u32, u32)| {
@@ -606,12 +583,7 @@ impl Config {
                 && (loaded_artist.is_none() || loaded_artist == Some(palette.2))
                 && (loaded_accent.is_none() || loaded_accent == Some(palette.3))
         };
-        let any_color = loaded_bg.is_some()
-            || loaded_title.is_some()
-            || loaded_artist.is_some()
-            || loaded_accent.is_some();
-        let is_preset_or_legacy = !any_color
-            || matches_palette(LEGACY_DEFAULT_COLORS)
+        let is_preset_or_legacy = matches_palette(LEGACY_DEFAULT_COLORS)
             || Theme::ALL.into_iter().any(|t| matches_palette(t.preset_colors()));
         if is_preset_or_legacy {
             config.apply_theme_preset(config.theme);
@@ -629,13 +601,10 @@ impl Config {
         if !custom_family {
             config.font_family = config.font.family().to_owned();
         }
-        if legacy_portrait {
-            if !has_card_style {
-                config.card_style = CardStyle::Portrait;
-            }
-            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
+        if legacy_portrait && !has_card_style {
+            config.card_style = CardStyle::Portrait;
         }
-        config
+        (config, legacy_portrait)
     }
 }
 
@@ -683,4 +652,67 @@ pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
 
 pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
     if let Err(err) = write_keys(pairs) { crate::log(format_args!("WARN saving config.ini: {err}")); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_preserves_line_numbers_and_last_assignment() {
+        let mut warnings = Vec::new();
+        let (c, migrate) = Config::parse("\u{feff}x=37\r\n; comment\r\nx=-42\r\nbogus\r\nunknown=x\r\nwidth=480\r\nwidth=no\r\npreferred_app=foo\r\npreferred_app=  ", |w| warnings.push(w.to_string()));
+        assert_eq!((c.x, c.width, c.preferred_app), (-42, Config::default().width, None));
+        assert!(!migrate);
+        assert_eq!(warnings, [
+            "WARN config.ini line 4: expected key=value",
+            "WARN config.ini line 5: unknown key unknown",
+            "WARN config.ini line 7: invalid width; using default",
+        ]);
+    }
+
+    #[test]
+    fn palette_distinguishes_old_presets_from_custom_overrides() {
+        let preset = Theme::Paper.preset_colors();
+        for (colors, expected) in [
+            ("", preset),
+            ("artist_color=#8A8A93", preset),
+            ("bg_color=#18191B", preset),
+            ("bg_color=#141416\ntitle_color=#FFFFFF\nartist_color=#8A8A93\naccent_color=#F2F2F4", preset),
+            ("bg_color=#010203", (0x010203, preset.1, preset.2, preset.3)),
+            ("bg_color=#010203\ntitle_color=#020304\nartist_color=#030405\naccent_color=#040506", (0x010203, 0x020304, 0x030405, 0x040506)),
+        ] {
+            let (c, _) = Config::parse(&format!("theme=paper\n{colors}"), |_| {});
+            assert_eq!((c.bg_color, c.title_color, c.artist_color, c.accent_color), expected);
+        }
+        let mut warnings = Vec::new();
+        let (c, _) = Config::parse("theme=paper\nbg_color=#010203\nbg_color=invalid", |w| warnings.push(w.to_string()));
+        assert_eq!(warnings, ["WARN config.ini line 3: invalid bg_color; using default"]);
+        assert_eq!(c.bg_color, preset.0);
+    }
+
+    #[test]
+    fn portrait_migration_respects_explicit_card_style_and_last_dock_mode() {
+        for (text, dock, style, migrate) in [
+            ("dock_mode=portrait", DockMode::Floating, CardStyle::Portrait, true),
+            ("card_style=horizontal\ndock_mode=portrait", DockMode::Floating, CardStyle::Horizontal, true),
+            ("dock_mode=portrait\ndock_mode=mini_left", DockMode::MiniLeft, CardStyle::Horizontal, false),
+        ] {
+            let (c, rewrite) = Config::parse(text, |_| {});
+            assert_eq!((c.dock_mode, c.card_style, rewrite), (dock, style, migrate));
+        }
+    }
+
+    #[test]
+    fn font_family_requires_a_valid_preset_to_keep_custom_text() {
+        for (text, family) in [
+            ("font=plex\nfont_family=Microsoft YaHei UI", "IBM Plex Sans"),
+            ("font=inter\nfont_family=Consolas", "Inter"),
+            ("font=inter\nfont_family=思源宋体", "思源宋体"),
+            ("font=bogus\nfont_family=Custom", SEGOE_PRESET_FAMILY),
+        ] {
+            let (c, _) = Config::parse(text, |_| {});
+            assert_eq!(c.effective_font_family(), family);
+        }
+    }
 }

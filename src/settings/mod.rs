@@ -16,6 +16,7 @@ use crate::{
         Spring, Surface,
     },
     smtc::MediaSnapshot,
+    win32::{mouse_xy, track_mouse_leave},
 };
 use std::{
     cell::{Cell, RefCell},
@@ -998,7 +999,7 @@ struct Page {
 unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     let mut bounds = RECT::default();
     GetWindowRect(main, &mut bounds)?;
-    let m = crate::MORPH.get();
+    let m = crate::interaction::MORPH.get();
     let dpi = GetDpiForWindow(main);
     if dpi == 0 {
         return Err(Error::from_win32());
@@ -1053,7 +1054,7 @@ impl Page {
     }
 
     unsafe fn sync_timer(&self) -> Result<()> {
-        let delay = if self.resize_modal.get() || crate::FALLBACK_TIMER.get() {
+        let delay = if self.resize_modal.get() || crate::frame::FALLBACK_TIMER.get() {
             self.deadline().map_or(0, |at| {
                 at.saturating_duration_since(Instant::now())
                     .as_nanos().div_ceil(1_000_000).max(1) as u32
@@ -1246,7 +1247,7 @@ impl Page {
                 let active = !done && (u.fade.is_some() || u.moving || self.dirty.get());
                 let animation = active.then(|| {
                     let mode = crate::CONFIG.with(|c| c.borrow().fps_mode);
-                    u.now + crate::animation_interval(mode, self.refresh_hz.get(), true)
+                    u.now + crate::frame::animation_interval(mode, self.refresh_hz.get(), true)
                 });
                 (alpha, animation, pending, done, redrawn)
             };
@@ -1535,8 +1536,8 @@ impl Page {
     }
     unsafe fn pointer(&self, msg: u32, l: LPARAM) {
         let s = self.scale.get();
-        let x = l.0 as i16 as f32 / s;
-        let y = (l.0 >> 16) as i16 as f32 / s;
+        let (x, y) = mouse_xy(l);
+        let (x, y) = (x as f32 / s, y as f32 / s);
         if self.ui.borrow().fade.is_some() {
             return;
         }
@@ -1574,13 +1575,7 @@ impl Page {
                 }
             }
             WM_MOUSEMOVE => {
-                let mut track = TRACKMOUSEEVENT {
-                    cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
-                    dwFlags: TME_LEAVE,
-                    hwndTrack: self.hwnd,
-                    ..Default::default()
-                };
-                let _ = TrackMouseEvent(&mut track);
+                track_mouse_leave(self.hwnd);
                 let mut u = self.ui.borrow_mut();
                 if u.hover == hit && u.pressed.is_none() {
                     return;
@@ -1854,7 +1849,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         CLASS_INSTANCE.set(Some(instance));
     }
     let screen = card_screen_rect(main)?;
-    let work = crate::monitor_bounds(main)?.rcWork;
+    let work = crate::interaction::monitor_bounds(main)?.rcWork;
     let config = crate::CONFIG.with(|slot| slot.borrow().clone());
     let s = GetDpiForWindow(main) as f32 / 96.;
     if s <= 0. {
@@ -1940,7 +1935,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
             )?),
             timer: Cell::new(0),
             resize_modal: Cell::new(false),
-            refresh_hz: Cell::new(crate::monitor_refresh_hz(hwnd)),
+            refresh_hz: Cell::new(crate::frame::monitor_refresh_hz(hwnd)),
             animation_at: Cell::new(None),
             effect_at: Cell::new(None),
             queued: Cell::new(false),
@@ -1954,7 +1949,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         HIDDEN.set(true);
         let _ = ShowWindow(main, SW_HIDE);
         crate::sync_audio();
-        crate::warn("pause hidden card", crate::redraw(main));
+        crate::warn("pause hidden card", crate::frame::redraw(main));
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
         crate::log(format_args!("Settings opened"));
@@ -2042,10 +2037,8 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_ERASEBKGND => return LRESULT(1),
         WM_NCHITTEST => {
-            let mut pos = POINT {
-                x: l.0 as i16 as i32,
-                y: (l.0 >> 16) as i16 as i32,
-            };
+            let (x, y) = mouse_xy(l);
+            let mut pos = POINT { x, y };
             if p.ui.try_borrow().is_ok_and(|u| u.fade.is_none())
                 && ScreenToClient(hwnd, &mut pos).as_bool()
             {
@@ -2122,7 +2115,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_EXITSIZEMOVE => {
             p.resize_modal.set(false);
-            p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
+            p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd));
             crate::warn("stop resize timer", p.clock(0).and_then(|_| p.sync_timer()));
             p.ui.borrow_mut().resize_preview = None;
             let mut rect = RECT::default();
@@ -2167,7 +2160,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             p.request();
         }
         WM_LBUTTONDBLCLK | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_MOUSEMOVE => p.pointer(msg, l),
-        crate::WM_MOUSELEAVE_MSG => {
+        crate::win32::WM_MOUSELEAVE_MSG => {
             p.ui.borrow_mut().hover = None;
             p.request();
         }
@@ -2203,7 +2196,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         rect.bottom - rect.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )?;
-                    p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
+                    p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd));
                     p.new_font()?;
                     p.request();
                     Ok(())
@@ -2211,7 +2204,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::warn("settings DPI", result);
             }
         }
-        WM_DISPLAYCHANGE => p.refresh_hz.set(crate::monitor_refresh_hz(hwnd)),
+        WM_DISPLAYCHANGE => p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd)),
         WM_CLOSE => p.cancel(),
         WM_DESTROY => {
             crate::warn("stop settings timer", p.clock(0));
@@ -2279,7 +2272,7 @@ mod frame_tests {
 
     #[test]
     fn settings_animation_respects_refresh_rate_and_caps() {
-        let period = |mode, hz| crate::animation_interval(mode, hz, true);
+        let period = |mode, hz| crate::frame::animation_interval(mode, hz, true);
         assert_eq!(period(FpsMode::Adaptive, 165), Duration::from_nanos(6_060_606));
         assert!(period(FpsMode::Native, 144) < Duration::from_millis(10));
         assert_eq!(period(FpsMode::Native, 240), Duration::from_nanos(4_166_666));

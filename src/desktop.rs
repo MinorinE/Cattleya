@@ -1,0 +1,477 @@
+use crate::{
+    config::{self, CardStyle, DockMode},
+    frame::{modal, redraw, sync_dock_timer, sync_window_timer, PACE},
+    interaction::{
+        clear_dock_hover, clear_pointer, dock_pinned, monitor_bounds, position, save_position, toggle_dock_pin,
+    },
+    log, reload, render::{self, Pace}, reposition_dock, set_click_through, settings, smtc,
+    sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
+};
+use std::cell::Cell;
+use windows::{
+    core::{w, Error, Result, PWSTR},
+    Win32::{
+        Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Graphics::Gdi::{
+            CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
+            BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+        },
+        System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
+        UI::{
+            HiDpi::GetDpiForWindow,
+            Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIF_MESSAGE, NIF_ICON, NIF_TIP},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+pub(crate) const WM_APP_SYNC_FOREGROUND: u32 = WM_APP + 5;
+pub(crate) const WM_APP_TRAY: u32 = WM_APP + 3;
+
+thread_local! {
+    pub(crate) static FULLSCREEN_HIDDEN: Cell<bool> = const { Cell::new(false) };
+    static TRAY: Cell<Option<Tray>> = const { Cell::new(None) };
+    static TASKBAR_CREATED: Cell<u32> = const { Cell::new(0) };
+}
+
+type WinEventProc = unsafe extern "system" fn(HANDLE, u32, HWND, i32, i32, u32, u32);
+
+#[link(name = "user32")]
+extern "system" {
+    fn SetWinEventHook(min: u32, max: u32, module: HINSTANCE, proc: WinEventProc, pid: u32, tid: u32, flags: u32) -> HANDLE;
+    fn UnhookWinEvent(hook: HANDLE) -> i32;
+}
+
+#[link(name = "dwmapi")]
+extern "system" {
+    fn DwmGetWindowAttribute(hwnd: HWND, attribute: u32, value: *mut core::ffi::c_void, size: u32) -> i32;
+}
+
+const DWMWA_EXTENDED_FRAME_BOUNDS: u32 = 9;
+const DWMWA_CLOAKED: u32 = 14;
+
+const EVENT_SYSTEM_FOREGROUND: u32 = 0x0003;
+const EVENT_SYSTEM_CAPTUREEND: u32 = 0x0009;
+const WINEVENT_OUTOFCONTEXT: u32 = 0x0000;
+const WINEVENT_SKIPOWNPROCESS: u32 = 0x0002;
+
+pub(crate) struct EventHooks([HANDLE; 2]);
+
+impl Drop for EventHooks {
+    fn drop(&mut self) {
+        for &hook in self.0.iter().rev() {
+            if !hook.is_invalid() { unsafe { UnhookWinEvent(hook); } }
+        }
+    }
+}
+
+pub(crate) unsafe fn install_event_hooks() -> EventHooks {
+    EventHooks([
+        SetWinEventHook(EVENT_SYSTEM_FOREGROUND, EVENT_SYSTEM_CAPTUREEND, HINSTANCE::default(),
+            on_win_event, 0, 0, WINEVENT_OUTOFCONTEXT),
+        SetWinEventHook(EVENT_OBJECT_LOCATIONCHANGE, EVENT_OBJECT_LOCATIONCHANGE, HINSTANCE::default(),
+            on_win_event, 0, 0, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS),
+    ])
+}
+
+pub(crate) unsafe fn raise_above_taskbar(hwnd: HWND) {
+    if FULLSCREEN_HIDDEN.get() || settings::holds_main() || !IsWindow(hwnd).as_bool() {
+        return;
+    }
+    if CONFIG.with(|slot| { let c = slot.borrow(); !c.always_on_top || c.dock_mode != DockMode::Island }) {
+        return;
+    }
+    let Ok(tray) = FindWindowW(w!("Shell_TrayWnd"), None) else {
+        return;
+    };
+    let mut cur = GetWindow(hwnd, GW_HWNDPREV);
+    while let Ok(prev) = cur {
+        if prev.0.is_null() {
+            break;
+        }
+        if prev == tray {
+            let _ = apply_topmost(hwnd, true);
+            break;
+        }
+        cur = GetWindow(prev, GW_HWNDPREV);
+    }
+}
+
+pub(crate) unsafe fn apply_topmost(hwnd: HWND, enabled: bool) -> Result<()> {
+    let order = if enabled { HWND_TOPMOST } else { HWND_NOTOPMOST };
+    SetWindowPos(hwnd, order, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+unsafe fn is_explorer_window(hwnd: HWND) -> bool {
+    let mut pid = 0u32;
+    GetWindowThreadProcessId(hwnd, Some(&mut pid));
+    if pid == 0 {
+        return false;
+    }
+    let shell = GetShellWindow();
+    if !shell.0.is_null() {
+        let mut shell_pid = 0u32;
+        GetWindowThreadProcessId(shell, Some(&mut shell_pid));
+        if shell_pid != 0 && pid == shell_pid {
+            return true;
+        }
+    }
+    let Ok(process) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+        return false;
+    };
+    let mut path = [0u16; 512];
+    let mut len = path.len() as u32;
+    let ok = QueryFullProcessImageNameW(
+        process,
+        PROCESS_NAME_WIN32,
+        PWSTR(path.as_mut_ptr()),
+        &mut len,
+    )
+    .is_ok();
+    let _ = CloseHandle(process);
+    if !ok {
+        return false;
+    }
+    let slice = &path[..(len as usize).min(path.len())];
+    let start = slice
+        .iter()
+        .rposition(|&c| c == b'\\' as u16 || c == b'/' as u16)
+        .map_or(0, |i| i + 1);
+    let base = &slice[start..];
+    base.len() == "explorer.exe".len()
+        && base
+            .iter()
+            .zip("explorer.exe".bytes())
+            .all(|(&w, b)| w <= 0x7f && (w as u8).to_ascii_lowercase() == b)
+}
+
+unsafe fn foreground_fullscreen(main: HWND) -> bool {
+    let fg = GetForegroundWindow();
+    if fg.0.is_null()
+        || fg == main
+        || fg == GetDesktopWindow()
+        || fg == GetShellWindow()
+        || !IsWindowVisible(fg).as_bool()
+        || IsIconic(fg).as_bool()
+    {
+        return false;
+    }
+    let ex_style = GetWindowLongPtrW(fg, GWL_EXSTYLE) as u32;
+    if (ex_style & (WS_EX_TOOLWINDOW.0 | WS_EX_NOACTIVATE.0)) != 0 {
+        return false;
+    }
+    let mut cloaked = 0u32;
+    if DwmGetWindowAttribute(
+        fg,
+        DWMWA_CLOAKED,
+        (&mut cloaked as *mut u32).cast(),
+        std::mem::size_of::<u32>() as u32,
+    ) >= 0
+        && cloaked != 0
+    {
+        return false;
+    }
+    let mut name = [0u16; 256];
+    let len = GetClassNameW(fg, &mut name) as usize;
+    if [
+        "CattleyaSettingsClass",
+        "Progman",
+        "WorkerW",
+        "Shell_TrayWnd",
+        "Shell_SecondaryTrayWnd",
+        "TaskListThumbnailWnd",
+        "XamlExplorerHostIslandWindow",
+        "TopLevelWindowForOverflowXamlIsland",
+        "NotifyIconOverflowWindow",
+        "Windows.UI.Core.CoreWindow",
+    ]
+    .iter()
+    .any(|class| name[..len].iter().copied().eq(class.encode_utf16()))
+    {
+        return false;
+    }
+    let mut bounds = RECT::default();
+    let has_bounds = DwmGetWindowAttribute(
+        fg,
+        DWMWA_EXTENDED_FRAME_BOUNDS,
+        (&mut bounds as *mut RECT).cast(),
+        std::mem::size_of::<RECT>() as u32,
+    ) >= 0
+        || GetWindowRect(fg, &mut bounds).is_ok();
+    let mut info = MONITORINFO {
+        cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+        ..Default::default()
+    };
+    if !has_bounds
+        || !GetMonitorInfoW(MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST), &mut info).as_bool()
+    {
+        return false;
+    }
+    let screen = info.rcMonitor;
+    if !(bounds.left <= screen.left
+        && bounds.top <= screen.top
+        && bounds.right >= screen.right
+        && bounds.bottom >= screen.bottom)
+    {
+        return false;
+    }
+    !is_explorer_window(fg)
+}
+
+pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
+    let (enabled, topmost) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.hide_on_fullscreen, c.always_on_top)
+    });
+    let hidden = enabled && foreground_fullscreen(hwnd);
+    if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
+    sync_audio();
+    if hidden {
+        PACE.set(Pace::Idle);
+        sync_dock_timer(hwnd, None)?;
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() {
+                    renderer.suspend();
+                }
+            }
+        });
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        sync_window_timer(hwnd)
+    } else {
+        if !settings::holds_main() {
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            if topmost { apply_topmost(hwnd, true)?; }
+        }
+        redraw(hwnd)
+    }
+}
+
+unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, object: i32, child: i32, _: u32, _: u32) {
+    if event == EVENT_OBJECT_LOCATIONCHANGE && (object != 0 || child != 0 || target != GetForegroundWindow()) {
+        return;
+    }
+    if let Some(hwnd) = MAIN_HWND.get() {
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(0), LPARAM(0));
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Tray { icon: HICON, owned: bool }
+
+unsafe fn badge() -> Result<HICON> {
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: 32, biHeight: -32,
+            biPlanes: 1, biBitCount: 32, biCompression: BI_RGB.0, ..Default::default()
+        }, ..Default::default()
+    };
+    let mut pixels = std::ptr::null_mut();
+    let bitmap = CreateDIBSection(None, &info, DIB_RGB_COLORS, &mut pixels, None, 0)?;
+    if pixels.is_null() {
+        let _ = DeleteObject(bitmap);
+        return Err(Error::new(windows::Win32::Foundation::E_FAIL, "Null tray DIB"));
+    }
+    let pixels = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), 32*32);
+    for (i, pixel) in pixels.iter_mut().enumerate() {
+        let x = (i % 32) as f32 + 0.5;
+        let y = (i / 32) as f32 + 0.5;
+        let dx = ((x-16.0).abs()-8.0).max(0.0);
+        let dy = ((y-16.0).abs()-8.0).max(0.0);
+        let alpha = (7.5-dx.hypot(dy)).clamp(0.0, 1.0);
+        let play = x >= 12.0 && x + 1.6*(y-16.0).abs() <= 23.0;
+        let (r,g,b) = if play { (255.0,255.0,255.0) } else { (244.0,93.0,98.0) };
+        *pixel = ((255.0*alpha) as u32) << 24 | ((r*alpha) as u32) << 16
+            | ((g*alpha) as u32) << 8 | (b*alpha) as u32;
+    }
+    let mask_bits = [0u8; 128];
+    let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr().cast()));
+    let result = if mask.is_invalid() { Err(Error::from_win32()) } else {
+        let icon = CreateIconIndirect(&ICONINFO { fIcon: true.into(), hbmColor: bitmap, hbmMask: mask, ..Default::default() });
+        let _ = DeleteObject(mask);
+        icon
+    };
+    let _ = DeleteObject(bitmap);
+    result
+}
+
+unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool {
+    let mut nid = NOTIFYICONDATAW { cbSize: std::mem::size_of::<NOTIFYICONDATAW>() as u32,
+        hWnd: hwnd, uID: 1, uCallbackMessage: WM_APP_TRAY, hIcon: tray.icon,
+        uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, ..Default::default() };
+    if operation != NIM_DELETE {
+        let (_, snapshot) = smtc::shared_snapshot();
+        let title = snapshot.as_ref().map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Cattleya");
+        let mut tip = [0u16; 128];
+        let mut used = 0;
+        for ch in title.chars().take_while(|ch| *ch != '\0') {
+            if used + ch.len_utf16() >= tip.len() { break; }
+            used += ch.encode_utf16(&mut tip[used..]).len();
+        }
+        nid.szTip = tip;
+    }
+    Shell_NotifyIconW(operation, &nid).as_bool()
+}
+
+pub(crate) unsafe fn install_tray(hwnd: HWND) -> Result<()> {
+    TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
+    let tray = match badge() {
+        Ok(icon) => Tray { icon, owned: true },
+        Err(err) => {
+            log(format_args!("WARN custom tray badge: {err}"));
+            Tray { icon: LoadIconW(None, IDI_APPLICATION)?, owned: false }
+        }
+    };
+    TRAY.set(Some(tray));
+    if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray registration failed")); }
+    Ok(())
+}
+
+pub(crate) unsafe fn on_taskbar_created(hwnd: HWND, message: u32) -> bool {
+    if message == 0 || message != TASKBAR_CREATED.get() { return false; }
+    warn("taskbar position", reposition_dock(hwnd));
+    if let Some(tray) = TRAY.get() {
+        if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray re-registration failed")); }
+    }
+    true
+}
+
+pub(crate) unsafe fn on_tray(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
+    if wparam.0 != 1 { return; }
+    match lparam.0 as u32 {
+        WM_LBUTTONDBLCLK => warn("open settings", settings::open(hwnd)),
+        WM_RBUTTONUP => warn("tray menu", menu(hwnd)),
+        _ => (),
+    }
+}
+
+pub(crate) unsafe fn update_tray(hwnd: HWND) {
+    if let Some(tray) = TRAY.get() { notify(hwnd, tray, NIM_MODIFY); }
+}
+
+pub(crate) unsafe fn remove_tray(hwnd: HWND) {
+    if let Some(tray) = TRAY.take() {
+        notify(hwnd, tray, NIM_DELETE);
+        if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }
+    }
+}
+
+pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
+    let mut point = POINT::default();
+    GetCursorPos(&mut point)?;
+    let _ = SetForegroundWindow(hwnd);
+    let popup = CreatePopupMenu()?;
+    let (locked, topmost, hide) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen)
+    });
+    let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
+        (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
+        (DockMode::IslandTop,w!("顶部灵动岛"))];
+    let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
+    let choice = (|| -> Result<i32> {
+        AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        let (mode, style) = CONFIG.with(|slot| {
+            let c = slot.borrow();
+            (c.dock_mode, c.card_style)
+        });
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("停靠形态"))?;
+        for (i,(item,label)) in modes.iter().enumerate() {
+            AppendMenuW(popup,MF_STRING|if *item==mode {MF_CHECKED} else {MF_UNCHECKED},10+i,*label)?;
+        }
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(popup, MF_STRING | MF_GRAYED, 0, w!("主卡样式"))?;
+        for (i, (item, label)) in styles.iter().enumerate() {
+            let check = if *item == style { MF_CHECKED } else { MF_UNCHECKED };
+            AppendMenuW(popup, MF_STRING | check, 20 + i, *label)?;
+        }
+        AppendMenuW(popup,MF_SEPARATOR,0,None)?;
+        AppendMenuW(popup, MF_STRING, 1, w!("重载配置"))?;
+        for (id, label, enabled) in [(5, w!("窗口置顶"), topmost), (6, w!("全屏时自动隐藏"), hide)] {
+            AppendMenuW(popup, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED }, id, label)?;
+        }
+        if mode.is_mini() {
+            let pinned = dock_pinned();
+            AppendMenuW(popup, MF_STRING | if pinned { MF_CHECKED } else { MF_UNCHECKED }, 7, w!("固定展开"))?;
+        }
+        let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
+        AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
+        AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
+        AppendMenuW(popup, MF_STRING, 3, w!("退出 Cattleya"))?;
+        Ok(modal(hwnd, || TrackPopupMenu(popup, TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON,
+            point.x, point.y, 0, hwnd, None).0))
+    })();
+    let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
+    DestroyMenu(popup)?;
+    match choice? {
+        7 => {
+            toggle_dock_pin();
+            redraw(hwnd)?;
+        }
+        4 => settings::open(hwnd)?,
+        id @ 10..=14=>{
+            let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            c.dock_mode = modes[(id-10) as usize].0;
+            let floating = c.dock_mode == DockMode::Floating;
+            if floating && c.edge_snap_enabled {
+                let dpi = GetDpiForWindow(hwnd);
+                if dpi == 0 { return Err(Error::from_win32()); }
+                let scale = dpi as f32 / 96.0;
+                let size = render::physical_size(&c, render::effective_scale(&c, dpi));
+                let work = monitor_bounds(hwnd)?.rcWork;
+                let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
+                let margin = threshold.saturating_add(8);
+                let min_x = work.left.saturating_add(margin);
+                let max_x = work.right.saturating_sub(size.cx).saturating_sub(margin).max(min_x);
+                let x = ((c.x as f32 * scale).round() as i32).clamp(min_x, max_x);
+                let scale = f64::from(scale);
+                let first = (f64::from(min_x) / scale).ceil();
+                let last = (f64::from(max_x) / scale).floor();
+                let logical = (f64::from(x) / scale).round();
+                c.x = if first <= last { logical.clamp(first, last) } else { logical } as i32;
+            }
+            clear_dock_hover();
+            position(hwnd, &c, c.dock_mode.is_free())?;
+            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            save_position(hwnd, false)?;
+            redraw(hwnd)?;
+        }
+        id @ 20..=21 => {
+            let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            c.card_style = styles[(id - 20) as usize].0;
+            clear_pointer(hwnd);
+            position(hwnd, &c, true)?;
+            let style = c.card_style;
+            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            config::update_keys(&[("card_style", style.as_str())]);
+            settings::sync_external();
+            redraw(hwnd)?;
+        }
+        1 => reload(hwnd)?,
+        2 => {
+            let locked = !locked;
+            clear_pointer(hwnd);
+            set_click_through(hwnd, locked)?;
+            CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
+            settings::sync_external();
+            config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
+            redraw(hwnd)?;
+        }
+        5 => {
+            apply_topmost(hwnd, !topmost)?;
+            CONFIG.with(|slot| slot.borrow_mut().always_on_top = !topmost);
+            config::update_keys(&[("always_on_top", if topmost { "false" } else { "true" })]);
+            settings::sync_external();
+        }
+        6 => {
+            CONFIG.with(|slot| slot.borrow_mut().hide_on_fullscreen = !hide);
+            config::update_keys(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
+            settings::sync_external();
+            sync_fullscreen(hwnd)?;
+        }
+        3 => DestroyWindow(hwnd)?,
+        _ => (),
+    }
+    Ok(())
+}

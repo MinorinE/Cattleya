@@ -265,7 +265,6 @@ impl Spectrum {
     }
 
     fn silence(&mut self) {
-        if self.used != 0 { self.samples.fill(0.0); }
         self.used = 0;
         self.decay();
     }
@@ -328,5 +327,41 @@ impl Spectrum {
             std::array::from_fn(|i| self.held[i].max(cur[i]))
         };
         publish(self.hwnd, self.held);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PeekMessageW, PM_REMOVE};
+
+    #[test]
+    fn silence_discards_partial_window_and_wakes_once_on_fresh_audio() {
+        // A null HWND posts to this thread's own queue; no desktop window or audio endpoint.
+        let wake = || unsafe {
+            let id = crate::WM_APP_AUDIO_ACTIVE;
+            PeekMessageW(&mut MSG::default(), None, id, id, PM_REMOVE).as_bool()
+        };
+        assert!(!wake());
+        let mut fft = Spectrum::new(HWND::default(), 48_000);
+        for _ in 0..N-1 { fft.push(0.9); }
+        fft.held[0] = 0.1;
+        fft.held[1] = 0.001;
+        fft.silence();
+        assert_eq!(fft.held[0], 0.1 * 0.78);
+        assert_eq!(fft.held[1], 0.0);
+        let decayed = fft.held;
+        let tone = |i: usize| (std::f32::consts::TAU * i as f32 / 32.0).sin();
+        for i in 0..N-1 { fft.push(tone(i)); }
+        assert_eq!(fft.used, N-1);
+        assert_eq!(fft.held, decayed);
+        assert!(!wake());
+        fft.push(tone(N-1));
+        assert_eq!(fft.used, N-HOP);
+        assert!(has_signal() && wake());
+        for i in N..N+HOP { fft.push(tone(i)); }
+        assert!(!wake());
+        publish(fft.hwnd, [0.0; BANDS]);
+        assert_eq!(levels(), [0.0; BANDS]);
     }
 }
