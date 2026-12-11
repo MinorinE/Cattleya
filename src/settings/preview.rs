@@ -166,7 +166,7 @@ pub(super) unsafe fn draw(
         }
         surf.set_opacity(style_alpha);
         let result = crate::RENDERER.with(|r| {
-            r.borrow_mut().as_mut().ok_or(E_FAIL)?.preview(
+            r.borrow_mut().as_mut().ok_or(E_FAIL)?.draw_cached_preview(
                 surf,
                 &c,
                 g.s * goal,

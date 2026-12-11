@@ -1192,6 +1192,92 @@ mod tests {
     use crate::{config::Theme, render::ThemePalette};
 
     #[test]
+    fn blit_image_preserves_premultiplied_bytes_at_alpha_edges() {
+        let src = Image { w: 4, h: 1, pixels: vec![0, 0x01010000, 0x80008000, 0xffff0000] };
+        let blue = 0xff0000ff;
+        for (opacity, row) in [
+            (0, [blue; 4]),
+            (1, [blue, blue, 0xff0001fe, 0xff0100fe]),
+            (255, [blue, 0xff0100fe, 0xff00807f, 0xffff0000]),
+        ] {
+            let mut out = Image { w: 6, h: 1, pixels: vec![blue; 6] };
+            let mut s = Surface::from_image(&mut out);
+            s.blit_image_rect(&src, rect(0., 0., 4., 1.), rect(1., 0., 5., 1.), opacity as f32 / 255.);
+            assert_eq!(s.pixels(), &[blue, row[0], row[1], row[2], row[3], blue]);
+        }
+    }
+
+    #[test]
+    fn top_island_mask_leaves_top_square_and_antialiases_bottom() {
+        for bottom_only in [false, true] {
+            let mut out = Image { w: 16, h: 12, pixels: vec![u32::MAX; 16 * 12] };
+            let mut s = Surface::from_image(&mut out);
+            s.mask_card_corners(rect(0., 0., 16., 12.), 4., bottom_only);
+            let p = s.pixels();
+            assert_eq!(&p[..2], if bottom_only { &[u32::MAX; 2] } else { &[0, 0x33333333] });
+            assert_eq!(&p[11 * 16..11 * 16 + 2], &[0, 0x33333333]);
+            assert_eq!(&p[12 * 16 - 2..], &[0x33333333, 0]);
+            assert_eq!(p[11 * 16 + 8], u32::MAX);
+        }
+    }
+
+    #[test]
+    fn scissored_left_and_right_redraw_match_full_pixels_only_in_damage() {
+        let all = rect(0., 0., 16., 8.);
+        let src = Image { w: 2, h: 1, pixels: vec![0x80408000, 0xff102030] };
+        let draw = |s: &mut Surface<'_>| {
+            s.clear();
+            s.set_clip(all);
+            s.blit_image_rect(&src, rect(0., 0., 2., 1.), all, 0.75);
+        };
+        let old = 0xffabcdef;
+        let canvas = || Image { w: 16, h: 8, pixels: vec![old; 16 * 8] };
+        let mut full = canvas();
+        draw(&mut Surface::from_image(&mut full));
+        for x0 in [0, 12] {
+            let mut partial = canvas();
+            let mut s = Surface::from_image(&mut partial);
+            s.restrict_to(rect(x0 as f32, 2., (x0 + 4) as f32, 6.));
+            draw(&mut s);
+            for (i, &p) in partial.pixels.iter().enumerate() {
+                let dirty = (x0..x0 + 4).contains(&(i % 16)) && (2..6).contains(&(i / 16));
+                assert_eq!(p, if dirty { full.pixels[i] } else { old });
+            }
+        }
+    }
+
+    #[test]
+    fn restored_plate_and_identity_cover_layer_match_full_surface_pixels() {
+        let tokens = ThemePalette::preset(Theme::Graphite);
+        let cover = Image { w: 2, h: 2, pixels: vec![0, 0xffff0000, 0x80008000, 0xff0000ff] };
+        for dpi in [96, 144, 192] {
+            let k = dpi as f32 / 96.;
+            let (w, h) = (32 * dpi / 96, 24 * dpi / 96);
+            let image = |pixel| Image { w, h, pixels: vec![pixel; (w * h) as usize] };
+            let bounds = rect(0., 0., w as f32, h as f32);
+            let tile = rect(2. * k, 4. * k, 18. * k, 20. * k);
+            for alpha in [0, 1, 255] {
+                let mut base = image(0);
+                let mut s = Surface::from_image(&mut base);
+                s.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                let mut hit = image(0xdeadbeef);
+                let mut cached = Surface::from_image(&mut hit);
+                assert!(cached.copy_from(s.pixels()));
+                cached.blit_cover_layer(&cover, tile, 3. * k, 1., 0., 0., 1., 1.);
+                cached.mask_card_corners(bounds, 6. * k, true);
+
+                let mut full = image(0);
+                let mut fresh = Surface::from_image(&mut full);
+                fresh.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                fresh.blit_cover(&cover, tile, 3. * k, 1.);
+                fresh.mask_card_corners(bounds, 6. * k, true);
+                assert_ne!(fresh.pixels(), s.pixels(), "cover must change the plate");
+                assert_eq!(cached.pixels(), fresh.pixels(), "DPI {dpi}, plate alpha {alpha}");
+            }
+        }
+    }
+
+    #[test]
     fn frameless_plate_keeps_only_one_alpha_byte_inside_its_shape() {
         let tokens = ThemePalette::preset(Theme::Graphite);
         let bounds = rect(2.0, 2.0, 46.0, 30.0);

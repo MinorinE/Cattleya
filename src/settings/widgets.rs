@@ -1,5 +1,7 @@
 //! Dark-album settings palette and small state helpers shared by controls.
 
+pub(super) use crate::render::contrast_ratio as contrast;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) struct Palette {
     pub(super) bg: u32,
@@ -450,22 +452,6 @@ pub(super) unsafe fn row_draw(
         g.stroke(surf, r.inset(-2.), 8., WHITE, 0.30 * pulse);
     }
     g.alpha = parent;
-}
-
-pub(super) fn contrast(a: u32, b: u32) -> f32 {
-    fn luminance(c: u32) -> f32 {
-        let linear = |shift: u32| {
-            let v = ((c >> shift) & 255) as f32 / 255.;
-            if v <= 0.04045 {
-                v / 12.92
-            } else {
-                ((v + 0.055) / 1.055).powf(2.4)
-            }
-        };
-        0.2126 * linear(16) + 0.7152 * linear(8) + 0.0722 * linear(0)
-    }
-    let (x, y) = (luminance(a), luminance(b));
-    (x.max(y) + 0.05) / (x.min(y) + 0.05)
 }
 
 impl Ui {

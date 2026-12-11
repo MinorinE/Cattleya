@@ -1,9 +1,10 @@
 use super::animation::Animation;
+use super::card::{draw_controls, CONTROL_ORDER};
 use super::layout::{lerp, ControlButton, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_text, Fonts};
 use super::theme::ThemePalette;
-use super::{draw_controls, ArtistMask, Cache, TitleMask};
+use super::{Cache, TitleMask};
 use crate::config::Config;
 use crate::smtc::MediaSnapshot;
 use windows::core::Result;
@@ -22,12 +23,7 @@ fn favorite(s: f32) -> RectF {
 }
 
 fn buttons(s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
-    [
-        ControlButton::Order,
-        ControlButton::Previous,
-        ControlButton::PlayPause,
-        ControlButton::Next,
-    ]
+    CONTROL_ORDER
     .into_iter()
     .enumerate()
     .map(move |(i, button)| {
@@ -165,20 +161,8 @@ impl Cache {
             c.bg_alpha == 0,
         );
 
-        let artist = media.map_or("等待媒体播放", |m| {
-            if m.artist.is_empty() { &m.app } else { &m.artist }
-        });
         let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
-        if !self.artist.as_ref().is_some_and(|a| {
-            a.text == artist && a.width == artist_w && a.height == artist_h
-        }) {
-            self.artist = Some(ArtistMask {
-                text: artist.to_owned(),
-                width: artist_w,
-                height: artist_h,
-                mask: rasterize_text(write, artist, &fonts.artist, artist_w, artist_h)?,
-            });
-        }
+        self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;
         if let Some(artist) = &self.artist {
             let clip = area(12.0, 216.0, 180.0, 234.0);
             surf.draw_card_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha, c.bg_alpha == 0);

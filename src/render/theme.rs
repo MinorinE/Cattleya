@@ -241,13 +241,17 @@ fn relative_luminance_u32(rgb: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
+fn luminance_ratio(a: f32, b: f32) -> f32 {
+    (a.max(b) + 0.05) / (a.min(b) + 0.05)
+}
+
+pub(crate) fn contrast_ratio(a: u32, b: u32) -> f32 {
+    luminance_ratio(relative_luminance_u32(a), relative_luminance_u32(b))
+}
+
 fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
     let background = relative_luminance_u32(hsl_to_rgb(bg));
-    let contrast = |candidate: Hsl| {
-        let luminance = relative_luminance_u32(hsl_to_rgb(candidate));
-        let (hi, lo) = if luminance >= background { (luminance, background) } else { (background, luminance) };
-        (hi + 0.05) / (lo + 0.05)
-    };
+    let contrast = |candidate| luminance_ratio(relative_luminance_u32(hsl_to_rgb(candidate)), background);
     if contrast(color) >= min_ratio {
         return color;
     }
@@ -277,6 +281,15 @@ fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+
+    #[test]
+    fn rgb_contrast_respects_wcag_endpoints_and_text_warning_boundary() {
+        assert!((contrast_ratio(0, 0xffffff) - 21.0).abs() < 0.00001);
+        assert_eq!(contrast_ratio(0x123456, 0x123456), 1.0);
+        assert!(contrast_ratio(0x767676, 0xffffff) >= 4.5);
+        assert!(contrast_ratio(0x777777, 0xffffff) < 4.5);
+        assert_eq!(contrast_ratio(0x767676, 0xffffff), contrast_ratio(0xffffff, 0x767676));
+    }
 
     #[test]
     fn contrast_search_preserves_passing_colors_and_crosses_the_quantized_threshold() {

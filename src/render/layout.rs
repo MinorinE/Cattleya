@@ -1,3 +1,4 @@
+use super::card::CONTROL_ORDER;
 use super::{mini, portrait};
 use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES};
 use crate::config::{CardStyle, Config, DockMode, MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_UI_SCALE, MIN_WIDTH, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_UI_SCALE, MAX_WIDTH};
@@ -195,19 +196,16 @@ pub(crate) fn contains(c: &Config, m: f32, s: f32, x: i32, y: i32) -> bool {
 pub(super) fn buttons(size: SIZE, s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
     let (w, h) = (size.cx as f32, size.cy as f32);
     let right = w - 12.0 * s;
-    let area = |i: f32| {
+    let area = move |i: f32| {
         let x = right + (36.0 * i - 104.0) * s;
         rect(x, h - 44.0 * s, x + 32.0 * s, h - 12.0 * s)
     };
-    [
-        (ControlButton::Order, area(-1.0)),
-        (ControlButton::Previous, area(0.0)),
-        (ControlButton::PlayPause, area(1.0)),
-        (ControlButton::Next, area(2.0)),
-    ].into_iter().enumerate().filter(move |(_, (button, area))| {
-        // Reserve the spectrum and its clearance on custom narrow cards.
-        *button != ControlButton::Order || area.left + 0.5 >= 184.0 * s
-    })
+    CONTROL_ORDER.into_iter().enumerate()
+        .map(move |(i, button)| (i, (button, area(i as f32 - 1.0))))
+        .filter(move |(_, (button, area))| {
+            // Reserve the spectrum and its clearance on custom narrow cards.
+            *button != ControlButton::Order || area.left + 0.5 >= 184.0 * s
+        })
 }
 
 pub(super) fn favorite_rect(size: SIZE, s: f32) -> Option<RectF> {

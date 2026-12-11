@@ -1,3 +1,6 @@
+use super::{portrait, ArtistMask, Cache};
+use crate::config::{CardStyle, Config};
+use crate::smtc::MediaSnapshot;
 use super::surface::div255;
 use std::{cell::OnceCell, ffi::c_void};
 use windows::core::{w, Error, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
@@ -457,7 +460,7 @@ pub(super) struct Fonts {
     pub(super) note_mask: GlyphMask,
 }
 
-pub(super) unsafe fn font(
+unsafe fn font(
     factory: &IDWriteFactory2,
     family: PCWSTR,
     collection: Option<&IDWriteFontCollection>,
@@ -489,6 +492,116 @@ pub(super) unsafe fn font(
         )?;
     }
     Ok(fmt)
+}
+
+impl Cache {
+    pub(super) unsafe fn ensure_artist_for(
+        &mut self, write: &IDWriteFactory2, media: Option<&MediaSnapshot>, format: &IDWriteTextFormat,
+        width: f32, height: f32,
+    ) -> Result<()> {
+        let artist = media.map_or("等待媒体播放", |m| {
+            if m.artist.is_empty() { &m.app } else { &m.artist }
+        });
+        if !self.artist.as_ref().is_some_and(|a| a.text == artist && a.width == width && a.height == height) {
+            let mask = rasterize_text(write, artist, format, width, height)?;
+            self.artist = Some(ArtistMask { text: artist.to_owned(), width, height, mask });
+        }
+        Ok(())
+    }
+}
+
+pub(super) unsafe fn ensure_fonts_for(
+    write: &IDWriteFactory2,
+    catalog: &FontCatalog,
+    icon_family: PCWSTR,
+    slot: &mut Option<Fonts>,
+    cache: &mut Cache,
+    c: &Config,
+    scale: f32,
+) -> Result<()> {
+    let scale_bits = scale.to_bits();
+    let (title_size, artist_size) = match c.card_style {
+        CardStyle::Horizontal => (c.title_size, c.artist_size),
+        CardStyle::Portrait => (portrait::TITLE_SIZE, portrait::ARTIST_SIZE),
+    };
+    let sizes = (title_size.to_bits(), artist_size.to_bits());
+    let requested = c.effective_font_family();
+    if slot
+        .as_ref()
+        .map(|f| (f.scale_bits, f.requested.as_str(), f.sizes))
+        != Some((scale_bits, requested, sizes))
+    {
+        cache.clear_text();
+        cache.clear_static_base();
+        let resolved = catalog.resolve_font_family(requested)?;
+        let name = HSTRING::from(resolved.family.as_str());
+        let family = PCWSTR(name.as_ptr());
+        let title = font(
+            write,
+            family,
+            Some(resolved.collection),
+            title_size * scale,
+            DWRITE_FONT_WEIGHT_SEMI_BOLD,
+            false,
+        )?;
+        let artist = font(
+            write,
+            family,
+            Some(resolved.collection),
+            artist_size * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            false,
+        )?;
+        let main_fmt = font(
+            write,
+            icon_family,
+            None,
+            20.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let note_fmt = font(
+            write,
+            icon_family,
+            None,
+            24.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let icon_fmt = font(
+            write,
+            icon_family,
+            None,
+            16.0 * scale,
+            DWRITE_FONT_WEIGHT_NORMAL,
+            true,
+        )?;
+        let btn = 32.0 * scale;
+        let icon = |symbol: &str| rasterize_text(write, symbol, &icon_fmt, btn, btn);
+        let favorite_mask = icon("\u{EB51}")?;
+        let order_masks = [icon("\u{E8EE}")?, icon("\u{E8ED}")?, icon("\u{E8B1}")?];
+        let prev_mask = rasterize_text(write, "\u{E892}", &icon_fmt, btn, btn)?;
+        let next_mask = rasterize_text(write, "\u{E893}", &icon_fmt, btn, btn)?;
+        let play_mask = rasterize_text(write, "\u{E768}", &main_fmt, btn, btn)?;
+        let pause_mask = rasterize_text(write, "\u{E769}", &main_fmt, btn, btn)?;
+        let note_mask = rasterize_text(write, "\u{E8D6}", &note_fmt, 72.0 * scale, 72.0 * scale)?;
+        *slot = Some(Fonts {
+            scale_bits,
+            requested: requested.to_owned(),
+            family: resolved.family,
+            sizes,
+            title,
+            artist,
+            favorite_mask,
+            order_masks,
+            prev_mask,
+            next_mask,
+            play_mask,
+            pause_mask,
+            note_mask,
+        });
+    }
+    Ok(())
 }
 
 #[cfg(test)]

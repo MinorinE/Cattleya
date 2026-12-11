@@ -1,3 +1,4 @@
+use super::card::CONTROL_ORDER;
 use super::layout::ControlButton;
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
@@ -318,15 +319,7 @@ impl Animation {
             self.order_mix = Spring::fixed(if animate { 0.0 } else { 1.0 }, now);
         }
         tween |= self.order_mix.update(1.0, 36.0, now);
-        for (i, button) in [
-            ControlButton::Order,
-            ControlButton::Previous,
-            ControlButton::PlayPause,
-            ControlButton::Next,
-        ]
-        .into_iter()
-        .enumerate()
-        {
+        for (i, button) in CONTROL_ORDER.into_iter().enumerate() {
             let enabled = media.is_some_and(|m| button != ControlButton::Order || m.order.next().is_some());
             let hot = enabled && hover == Some(button);
             let down = hot && press == Some(button);
