@@ -6,9 +6,9 @@ body:
   - type: markdown
     attributes:
       value: |
-        Floatune deliberately stays tiny: a single `windows` crate dependency, no runtime
+        Cattleya deliberately stays tiny: a single `windows` crate dependency, no runtime
         dependencies, and `0 %` idle CPU. Ideas that keep it that way win.
-        Floatune 刻意保持极小：单一 `windows` 依赖、零外部运行时、空闲 `0 %` CPU。符合这条前提的方案优先。
+        Cattleya 刻意保持极小：单一 `windows` 依赖、零外部运行时、空闲 `0 %` CPU。符合这条前提的方案优先。
 
   - type: textarea
     id: problem

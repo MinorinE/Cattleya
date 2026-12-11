@@ -1,0 +1,438 @@
+//! Dark-album settings palette and small state helpers shared by controls.
+
+pub(super) use crate::render::contrast_ratio as contrast;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) struct Palette {
+    pub(super) bg: u32,
+    pub(super) panel: u32,
+    pub(super) line: u32,
+    pub(super) track: u32,
+    pub(super) label: u32,
+    pub(super) dim: u32,
+    pub(super) fg: u32,
+    pub(super) hi: u32,
+    pub(super) knob: u32,
+    pub(super) focus: u32,
+    pub(super) warn: u32,
+    pub(super) err: u32,
+    pub(super) ok: u32,
+}
+
+pub(super) const PALETTE: Palette = Palette {
+    bg: 0x111112,
+    panel: 0x161618,
+    line: 0x232325,
+    track: 0x333335,
+    label: 0x777777,
+    dim: 0x666666,
+    fg: 0xEEEEEE,
+    hi: 0xFFFFFF,
+    knob: 0xE8E4DC,
+    focus: 0xE8E4DC,
+    warn: 0xC9A46A,
+    err: 0xD27A6E,
+    ok: 0x8FB596,
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum StatusKind {
+    Error,
+    FontFallback,
+    PlayerFallback,
+    Saved,
+    Dirty,
+    Empty,
+}
+
+pub(super) fn status_priority(
+    error: bool,
+    font_fallback: bool,
+    player_fallback: bool,
+    saved: bool,
+    dirty: bool,
+) -> StatusKind {
+    if error {
+        StatusKind::Error
+    } else if font_fallback {
+        StatusKind::FontFallback
+    } else if player_fallback {
+        StatusKind::PlayerFallback
+    } else if saved {
+        StatusKind::Saved
+    } else if dirty {
+        StatusKind::Dirty
+    } else {
+        StatusKind::Empty
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn status_uses_the_six_design_priorities() {
+        assert_eq!(
+            status_priority(true, true, true, true, true),
+            StatusKind::Error
+        );
+        assert_eq!(
+            status_priority(false, true, true, true, true),
+            StatusKind::FontFallback
+        );
+        assert_eq!(
+            status_priority(false, false, true, true, true),
+            StatusKind::PlayerFallback
+        );
+        assert_eq!(
+            status_priority(false, false, false, true, true),
+            StatusKind::Saved
+        );
+        assert_eq!(
+            status_priority(false, false, false, false, true),
+            StatusKind::Dirty
+        );
+        assert_eq!(
+            status_priority(false, false, false, false, false),
+            StatusKind::Empty
+        );
+    }
+}
+
+use super::*;
+pub(super) fn effects(u: &mut Ui, id: Hit) -> (f32, f32, f32) {
+    let hover = u.hover == Some(id);
+    let press = u.pressed == Some(id);
+    let focus = u.focus == Some(id);
+    (
+        u.anim(
+            Motion::Hover(id),
+            flag(hover),
+            if hover { 50. } else { 40. },
+            0.,
+        ),
+        u.anim(
+            Motion::Press(id),
+            flag(press),
+            if press {
+                if matches!(id,Hit::Field(k) if matches!(k.row().kind,Slider(..))) {
+                    60.
+                } else {
+                    70.
+                }
+            } else {
+                40.
+            },
+            0.,
+        ),
+        u.anim(
+            Motion::Focus(id),
+            flag(focus),
+            if focus { 40. } else { 34. },
+            0.,
+        ),
+    )
+}
+pub(super) unsafe fn button(
+    g: &mut Canvas,
+    surf: &mut Surface<'_>,
+    u: &mut Ui,
+    id: Hit,
+    r: Box2,
+    title: &str,
+    primary: bool,
+) {
+    let (h, p, f) = effects(u, id);
+    let secondary = id == Hit::Button(1);
+    let close = id == Hit::Close;
+    g.fill(
+        surf,
+        r,
+        8.,
+        WHITE,
+        if primary {
+            0.92 + 0.08 * h - 0.08 * p
+        } else {
+            (if secondary { 0.05 } else { 0. }) + 0.06 * h + 0.10 * p
+        },
+    );
+    if !primary && (!close || f > 0.) {
+        g.stroke(
+            surf,
+            r,
+            8.,
+            WHITE,
+            if close { 0.55 * f } else { 0.1 + 0.45 * f },
+        );
+    }
+    g.text(
+        surf,
+        r,
+        title,
+        if close { 5 } else { 0 },
+        CENTER,
+        if primary { WIN } else { WHITE },
+        if primary || secondary {
+            1.
+        } else {
+            0.62 + 0.38 * h
+        },
+    );
+}
+unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, id: Hit, r: Box2) {
+    let (h, p, f) = effects(u, id);
+    let invalid = u.error.as_ref().is_some_and(|e| e.0 == k);
+    g.fill(surf, r, 6., WHITE, 0.05 + 0.03 * h + 0.02 * f + 0.04 * p);
+    g.stroke(
+        surf,
+        r,
+        6.,
+        WHITE,
+        if invalid { 0.55 } else { 0.10 + 0.45 * f },
+    );
+    if u.editing != Some(k) {
+        g.text(
+            surf,
+            layout::edit_text(r),
+            &u.value(k),
+            0,
+            LEFT,
+            WHITE,
+            1.,
+        );
+    }
+}
+pub(super) fn toggle(g: &Canvas, surf: &mut Surface<'_>, r: Box2, t: f32, focus: f32) {
+    g.fill(surf, r, 7., PALETTE.track, 1.);
+    g.fill(surf, r, 7., PALETTE.knob, t);
+    let dot = area(r.x + 3. + 14. * t, r.y + 3., 8., 8.);
+    g.fill(surf, dot, 4., WHITE, 1.);
+    g.fill(surf, dot, 4., WIN, t);
+    g.stroke(surf, r.inset(-2.), 9., WHITE, focus * 0.55);
+}
+pub(super) unsafe fn row_draw(
+    g: &mut Canvas,
+    surf: &mut Surface<'_>,
+    u: &mut Ui,
+    row: Row,
+    label: Box2,
+    r: Box2,
+) {
+    let k = row.key;
+    let v = k.value(&u.draft);
+    let dim = flag(k.dim(&u.draft));
+    let dim = u.anim(Motion::Dim(k), dim, 30., dim);
+    let parent = g.alpha;
+    g.text(
+        surf,
+        label,
+        row.label,
+        0,
+        LEFT,
+        if u.error.as_ref().is_some_and(|e| e.0 == k) {
+            PALETTE.err
+        } else {
+            PALETTE.fg
+        },
+        if u.error.as_ref().is_some_and(|e| e.0 == k) {
+            1.
+        } else {
+            0.62 * (1. - 0.45 * dim)
+        },
+    );
+    g.alpha *= 1. - 0.55 * dim;
+    match row.kind {
+        Text | Number => field_box(g, surf, u, k, Hit::Field(k), r),
+        Color => {
+            let c = layout::color_rects(r);
+            let sw = c.swatch;
+            let (h, _, f) = effects(u, Hit::Swatch(k));
+            g.fill(surf, sw, 6., color(&v).unwrap_or(0), 1.);
+            g.stroke(surf, sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
+            field_box(g, surf, u, k, Hit::Field(k), c.edit);
+            let (rh, _, rf) = effects(u, Hit::ResetColor(k));
+            g.stroke(surf, c.reset, 4., WHITE, 0.15 * rh + 0.4 * rf);
+            g.text(
+                surf,
+                c.reset,
+                "↺",
+                0,
+                CENTER,
+                PALETTE.label,
+                1.,
+            );
+        }
+        Slider(min, max, _) => {
+            let (h, p, f) = effects(u, Hit::Field(k));
+            let val = v.parse::<f32>().unwrap_or(min);
+            let slider = layout::slider_rects(r);
+            let fraction = |n: f32| (n - min) / (max - min);
+            let default = k.value(&u.defaults).parse::<f32>().unwrap_or(min);
+            g.fill(surf, slider.track, 0., PALETTE.track, 1.);
+            g.fill(surf, slider.tick(fraction(default)), 0., 0x444444, 1.);
+            let radius = 4.5 + h.max(p);
+            g.fill(surf, slider.knob(fraction(val), radius), radius, PALETTE.knob, 1.);
+            g.stroke(
+                surf,
+                slider.knob(fraction(val), 8.5),
+                8.5,
+                PALETTE.focus,
+                (0.25 * p).max(f * 0.4),
+            );
+            let read = match k {
+                DurationSec => format!("{val} ms"),
+                Alpha if val == 0. => "0 · 无框".into(),
+                Alpha => format!("{}% ({val})", (val * 100. / 255.).round()),
+                UiScale | MiniScale => format!("{}%", (val * 100.).round()),
+                _ => v,
+            };
+            if k == Alpha && val == 0. {
+                g.text(
+                    surf,
+                    layout::alpha_note(label, r),
+                    "外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。",
+                    1,
+                    LEFT,
+                    PALETTE.label,
+                    1.,
+                );
+            }
+            let (_, _, focus) = effects(u, Hit::Readout(k));
+            g.stroke(surf, slider.readout, 4., WHITE, 0.4 * focus);
+            if u.editing != Some(k) {
+                g.text(
+                    surf,
+                    slider.readout,
+                    &read,
+                    6,
+                    DWRITE_TEXT_ALIGNMENT_TRAILING,
+                    if k == Alpha && val == 0. {
+                        PALETTE.warn
+                    } else {
+                        PALETTE.fg
+                    },
+                    1.,
+                );
+            }
+        }
+        Switch => {
+            let to = flag(v == "true");
+            let t = u.tween(Motion::Value(k), to, 160., 0.);
+            let (_, _, f) = effects(u, Hit::Field(k));
+            toggle(g, surf, layout::switch_rect(r), t, f);
+        }
+        Segments => {
+            let idx = v.parse::<usize>().unwrap_or(0);
+            let boxes = layout::segments(k, r);
+            let t = u
+                .tween(Motion::Value(k), idx as f32, 180., 0.)
+                .clamp(0., (boxes.len() - 1) as f32);
+            for (i, (&seg, &name)) in boxes.iter().zip(k.segment_names()).enumerate() {
+                let (h, _, f) = effects(u, Hit::Segment(k, i));
+                if k == ThemeKey {
+                    let (bg, _, _, accent) = Theme::ALL[i].preset_colors();
+                    let cx = seg.x + seg.w / 2.;
+                    let dot = area(cx - 9., seg.y, 18., 18.);
+                    g.fill(surf, dot, 9., bg, 1.);
+                    if Theme::ALL[i] == Theme::Ambient {
+                        let hues = [0xc98588, 0xcbac78, 0x8eb69b, 0x73a3b7, 0x958abf, 0xc48ba9];
+                        for y in 0..18 {
+                            for x in 0..18 {
+                                let dx = x as f32 - 8.5;
+                                let dy = y as f32 - 8.5;
+                                if dx * dx + dy * dy <= 81. {
+                                    let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU) * 6.
+                                        / std::f32::consts::TAU;
+                                    g.fill(
+                                        surf,
+                                        area(dot.x + x as f32, dot.y + y as f32, 1., 1.),
+                                        0.,
+                                        hues[angle as usize % 6],
+                                        1.,
+                                    );
+                                }
+                            }
+                        }
+                    } else {
+                        for line in 0..18 {
+                            let dy = line as f32 + 0.5 - 9.;
+                            let dx = (81. - dy * dy).sqrt();
+                            let start = (-dy + 1.).clamp(-dx, dx);
+                            g.fill(
+                                surf,
+                                area(cx + start, seg.y + line as f32, dx - start, 1.),
+                                0.,
+                                accent,
+                                1.,
+                            );
+                        }
+                    }
+                    g.stroke(
+                        surf,
+                        dot.inset(-3.),
+                        12.,
+                        WHITE,
+                        if i == idx { 0.86 } else { h * 0.4 },
+                    );
+                    g.text(
+                        surf,
+                        area(seg.x, seg.y + 18., seg.w, 16.),
+                        name,
+                        1,
+                        CENTER,
+                        WHITE,
+                        if i == idx { 1. } else { 0.55 },
+                    );
+                } else {
+                    let font = if k == FontKey { 7 + i } else { 0 };
+                    g.text(
+                        surf,
+                        seg,
+                        name,
+                        font,
+                        CENTER,
+                        WHITE,
+                        if i == idx { 1. } else { 0.55 + h * 0.4 },
+                    );
+                    if k == FontKey && g.font_fallbacks[i] {
+                        g.text(
+                            surf,
+                            area(seg.x + seg.w - 1., seg.y, 10., 16.),
+                            "*",
+                            1,
+                            LEFT,
+                            PALETTE.warn,
+                            1.,
+                        );
+                    }
+                }
+                g.stroke(surf, seg, 3., WHITE, f * 0.5);
+            }
+            if k != ThemeKey {
+                let lo = t.floor() as usize;
+                let hi = (lo + 1).min(boxes.len() - 1);
+                let b = boxes[lo].lerp(boxes[hi], t.fract());
+                g.fill(
+                    surf,
+                    area(b.x, b.y + b.h - 1., b.w, 1.),
+                    0.,
+                    PALETTE.knob,
+                    1.,
+                );
+            }
+        }
+    }
+    let until = u.pulses.get(&k).copied();
+    let active = until.is_some_and(|end| end > u.now);
+    let pulse = u.anim(
+        Motion::Pulse(k),
+        flag(active),
+        if active { 40. } else { 14. },
+        0.,
+    );
+    if pulse > 0. {
+        g.stroke(surf, r.inset(-2.), 8., WHITE, 0.30 * pulse);
+    }
+    g.alpha = parent;
+}

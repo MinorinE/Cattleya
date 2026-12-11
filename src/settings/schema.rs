@@ -1,0 +1,382 @@
+//! The inventory order is also the tab order within each page.
+use super::*;
+
+macro_rules! settings {
+    ($(($key:ident, $label:literal, $page:literal, $kind:expr)),+ $(,)?) => {
+        #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+        pub(super) enum Key { $($key),+ }
+        pub(super) const ROWS: &[Row] = &[$(Row { key: Key::$key, label: $label, page: $page, kind: $kind }),+];
+    };
+}
+#[derive(Clone, Copy)]
+pub(super) enum Kind {
+    Number,
+    Text,
+    Slider(f32, f32, f32),
+    Color,
+    Switch,
+    Segments,
+}
+#[derive(Clone, Copy)]
+pub(super) struct Row {
+    pub(super) key: Key,
+    pub(super) label: &'static str,
+    pub(super) page: usize,
+    pub(super) kind: Kind,
+}
+settings![
+    (ThemeKey, "配色主题", 0, Segments),
+    (Style, "主卡样式", 0, Segments),
+    (Transition, "封面转场", 0, Segments),
+    (FontKey, "字体预设", 0, Segments),
+    (UiScale, "整体缩放", 0, Slider(0.75, 1.60, 0.01)),
+    (Radius, "圆角", 0, Slider(0., 48., 1.)),
+    (Alpha, "不透明度", 0, Slider(0., 255., 1.)),
+    (Dock, "停靠形态", 1, Segments),
+    (Mini, "Mini 形态", 1, Segments),
+    (
+        MiniScale,
+        "Mini 缩放",
+        1,
+        Slider(MIN_MINI_SCALE, MAX_MINI_SCALE, 0.01)
+    ),
+    (IslandWidth, "灵动岛宽度", 1, Slider(176., 300., 1.)),
+    (Snap, "边缘吸附", 1, Switch),
+    (Peek, "切歌自动弹出", 2, Switch),
+    (DurationSec, "停留时长", 2, Slider(600., 6000., 100.)),
+    (Spectrum, "显示频谱", 2, Switch),
+    (Progress, "显示进度条", 2, Switch),
+    (AlwaysOnTop, "窗口置顶", 2, Switch),
+    (HideOnFullscreen, "全屏时隐藏", 2, Switch),
+    (Through, "鼠标穿透", 2, Switch),
+    (Fps, "帧率档位", 2, Segments),
+    (Width, "画布宽度", 3, Number),
+    (Height, "画布高度", 3, Number),
+    (Bg, "背景色", 3, Color),
+    (TitleColor, "歌名色", 3, Color),
+    (ArtistColor, "歌手色", 3, Color),
+    (Accent, "强调色", 3, Color),
+    (Family, "自定义字体名", 4, Text),
+    (TitleSize, "歌名字号", 4, Number),
+    (ArtistSize, "歌手字号", 4, Number),
+    (X, "位置 X", 5, Number),
+    (Y, "位置 Y", 5, Number),
+    (OffsetX, "灵动岛偏移 X", 5, Number),
+    (OffsetY, "灵动岛偏移 Y", 5, Number),
+    (Distance, "边缘吸附距离", 5, Number),
+    (App, "首选播放器", 6, Text),
+    (Fallback, "回退到其他播放器", 6, Switch),
+];
+impl Key {
+    pub(super) fn row(self) -> Row {
+        ROWS[self as usize]
+    }
+    pub(super) fn value(self, c: &Config) -> String {
+        match self {
+            Transition => (c.cover_transition as usize).to_string(),
+            Width => c.width.to_string(),
+            Height => c.height.to_string(),
+            Radius => c.corner_radius.to_string(),
+            Alpha => c.bg_alpha.to_string(),
+            ThemeKey => (c.theme as usize).to_string(),
+            Bg => format!("#{:06X}", c.bg_color),
+            TitleColor => format!("#{:06X}", c.title_color),
+            ArtistColor => format!("#{:06X}", c.artist_color),
+            Accent => format!("#{:06X}", c.accent_color),
+            FontKey => (c.font as usize).to_string(),
+            Style => (c.card_style as usize).to_string(),
+            UiScale => format!("{:.2}", c.ui_scale),
+            MiniScale => format!("{:.2}", c.mini_scale),
+            Family => c.font_family.to_string(),
+            TitleSize => c.title_size.to_string(),
+            ArtistSize => c.artist_size.to_string(),
+            Dock => (c.dock_mode as usize).to_string(),
+            Mini => (c.mini_style as usize).to_string(),
+            X => c.x.to_string(),
+            Y => c.y.to_string(),
+            OffsetX => c.island_offset_x.to_string(),
+            OffsetY => c.island_offset_y.to_string(),
+            Snap => c.edge_snap_enabled.to_string(),
+            Peek => c.peek_on_track_change.to_string(),
+            Distance => c.edge_snap_distance.to_string(),
+            DurationSec => (c.peek_duration_sec * 1000.).round().to_string(),
+            IslandWidth => c.island_width.to_string(),
+            Fps => (c.fps_mode as usize).to_string(),
+            App => c.preferred_app.clone().unwrap_or_default(),
+            Fallback => c.fallback_any_player.to_string(),
+            Spectrum => c.spectrum_enabled.to_string(),
+            Progress => c.progress_enabled.to_string(),
+            Through => c.click_through.to_string(),
+            AlwaysOnTop => c.always_on_top.to_string(),
+            HideOnFullscreen => c.hide_on_fullscreen.to_string(),
+        }
+    }
+    pub(super) fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
+        let v = v.trim();
+        let bad = || format!("{}必须是有效整数。", self.row().label);
+        match self {
+            Width => {
+                c.width = {
+                    let n = v.parse().map_err(|_| bad())?;
+                    if !(crate::config::MIN_WIDTH..=MAX_WIDTH).contains(&n) {
+                        return Err(format!(
+                            "画布宽度必须在 {} 到 {MAX_WIDTH} 之间。",
+                            crate::config::MIN_WIDTH
+                        ));
+                    }
+                    n
+                }
+            }
+            Height => {
+                c.height = {
+                    let n = v.parse().map_err(|_| bad())?;
+                    if !(crate::config::MIN_HEIGHT..=MAX_HEIGHT).contains(&n) {
+                        return Err(format!(
+                            "画布高度必须在 {} 到 {MAX_HEIGHT} 之间。",
+                            crate::config::MIN_HEIGHT
+                        ));
+                    }
+                    n
+                }
+            }
+            Radius => {
+                c.corner_radius = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| {
+                        n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n)
+                    })
+                    .ok_or_else(|| {
+                        format!("圆角必须在 {MIN_CORNER_RADIUS} 到 {MAX_CORNER_RADIUS} 之间。")
+                    })?;
+            }
+            Alpha => c.bg_alpha = v.parse().map_err(|_| bad())?,
+            ThemeKey => {
+                let theme = *Theme::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+                c.apply_theme_preset(theme);
+            }
+            key @ (Bg | TitleColor | ArtistColor | Accent) => {
+                let (bg, title, artist, accent) = c.theme.preset_colors();
+                let (dest, default) = match key {
+                    Bg => (&mut c.bg_color, bg),
+                    TitleColor => (&mut c.title_color, title),
+                    ArtistColor => (&mut c.artist_color, artist),
+                    _ => (&mut c.accent_color, accent),
+                };
+                *dest = if v.is_empty() {
+                    default
+                } else {
+                    let hex = v.trim_start_matches('#');
+                    if !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+                        return Err("请输入有效的十六进制颜色。".into());
+                    }
+                    let rgb = match hex.len() {
+                        3 => hex.chars().flat_map(|c| [c, c]).collect::<String>(),
+                        6 => hex.to_owned(),
+                        8 => hex[..6].to_owned(),
+                        _ => return Err("颜色需要 3、6 或 8 位十六进制数。".into()),
+                    };
+                    u32::from_str_radix(&rgb, 16).map_err(|_| bad())?
+                };
+            }
+            FontKey => {
+                let preset = *FontPreset::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+                c.apply_font_preset(preset);
+            }
+            Mini => {
+                c.mini_style = *MiniStyle::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+            }
+            Transition => {
+                c.cover_transition = *CoverTransition::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?;
+            }
+            Style => {
+                c.card_style = *CardStyle::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
+            UiScale => {
+                c.ui_scale = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(n))
+                    .ok_or_else(|| {
+                        format!("整体缩放必须在 {MIN_UI_SCALE:.2} 到 {MAX_UI_SCALE:.2} 之间。")
+                    })?;
+            }
+            MiniScale => {
+                c.mini_scale = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| (MIN_MINI_SCALE..=MAX_MINI_SCALE).contains(n))
+                    .ok_or_else(|| {
+                        format!("Mini 缩放必须在 {MIN_MINI_SCALE:.2} 到 {MAX_MINI_SCALE:.2} 之间。")
+                    })?;
+            }
+            Family => {
+                if v.is_empty() || v.contains('\0') {
+                    return Err("请输入字体名称。".into());
+                }
+                c.set_font_family(v.to_owned());
+            }
+            TitleSize => {
+                c.title_size = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))
+                    .ok_or_else(|| {
+                        format!("歌名字号必须在 {MIN_TITLE_SIZE} 到 {MAX_TITLE_SIZE} 之间。")
+                    })?;
+            }
+            ArtistSize => {
+                c.artist_size = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))
+                    .ok_or_else(|| {
+                        format!("歌手字号必须在 {MIN_ARTIST_SIZE} 到 {MAX_ARTIST_SIZE} 之间。")
+                    })?;
+            }
+            Dock => {
+                c.dock_mode = *MODES
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
+            X => c.x = v.parse().map_err(|_| bad())?,
+            Y => c.y = v.parse().map_err(|_| bad())?,
+            OffsetX => c.island_offset_x = v.parse().map_err(|_| bad())?,
+            OffsetY => c.island_offset_y = v.parse().map_err(|_| bad())?,
+            Snap => c.edge_snap_enabled = v.parse().map_err(|_| bad())?,
+            Peek => c.peek_on_track_change = v.parse().map_err(|_| bad())?,
+            Distance => {
+                c.edge_snap_distance = v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (MIN_EDGE_SNAP_DISTANCE..=MAX_EDGE_SNAP_DISTANCE).contains(n))
+                    .ok_or_else(|| format!("吸附距离必须在 {MIN_EDGE_SNAP_DISTANCE} 到 {MAX_EDGE_SNAP_DISTANCE} 之间。"))?;
+            }
+            DurationSec => {
+                c.peek_duration_sec = v
+                    .parse::<f32>()
+                    .ok()
+                    .filter(|n| n.is_finite() && (600.0..=6000.0).contains(n))
+                    .ok_or_else(|| "停留时长必须在 600 到 6000 毫秒之间。".to_owned())?
+                    / 1000.;
+            }
+            IslandWidth => {
+                c.island_width = v
+                    .parse::<i32>()
+                    .ok()
+                    .filter(|n| (MIN_ISLAND_WIDTH..=MAX_ISLAND_WIDTH).contains(n))
+                    .ok_or_else(|| {
+                        format!("胶囊宽度必须在 {MIN_ISLAND_WIDTH} 到 {MAX_ISLAND_WIDTH} 之间。")
+                    })?;
+            }
+            Fps => {
+                c.fps_mode = *FpsMode::ALL
+                    .get(v.parse::<usize>().map_err(|_| bad())?)
+                    .ok_or_else(bad)?
+            }
+            App => c.preferred_app = (!v.is_empty()).then(|| v.to_owned()),
+            Fallback => c.fallback_any_player = v.parse().map_err(|_| bad())?,
+            Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
+            Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
+            Through => c.click_through = v.parse().map_err(|_| bad())?,
+            AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
+            HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
+        }
+        Ok(())
+    }
+    pub(super) fn dim(self, c: &Config) -> bool {
+        match self {
+            Mini | MiniScale => !c.dock_mode.is_mini(),
+            Snap => matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
+            IslandWidth => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
+            OffsetX | OffsetY => c.dock_mode != DockMode::Island,
+            Distance => !c.edge_snap_enabled,
+            DurationSec => !c.peek_on_track_change,
+            Fallback => c.preferred_app.is_none(),
+            Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
+            _ => false,
+        }
+    }
+}
+
+pub(super) fn advanced_custom_count(c: &Config, defaults: &Config) -> usize {
+    ROWS.iter()
+        .filter(|r| r.page >= 3 && r.key.value(c) != r.key.value(defaults))
+        .count()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn inventory_and_lookup_agree() {
+        assert_eq!(ROWS.len(), 36);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 20);
+        for r in ROWS {
+            assert_eq!(r.key.row().key, r.key);
+        }
+    }
+    #[test]
+    fn advanced_count_and_validation() {
+        let defaults = Config::default();
+        let mut c = defaults.clone();
+        c.width += 1;
+        c.x += 1;
+        c.progress_enabled = !c.progress_enabled;
+        assert_eq!(advanced_custom_count(&c, &defaults), 2);
+        assert!(Width.assign(&mut c, "2").is_err());
+        assert!(DurationSec.assign(&mut c, "6001").is_err());
+        assert!(DurationSec.assign(&mut c, "1700").is_ok());
+        assert_eq!(DurationSec.value(&c), "1700");
+    }
+}
+
+pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
+    match key {
+        Width => dst.width = src.width,
+        Height => dst.height = src.height,
+        Radius => dst.corner_radius = src.corner_radius,
+        Alpha => dst.bg_alpha = src.bg_alpha,
+        ThemeKey => dst.theme = src.theme,
+        Bg => dst.bg_color = src.bg_color,
+        TitleColor => dst.title_color = src.title_color,
+        ArtistColor => dst.artist_color = src.artist_color,
+        Accent => dst.accent_color = src.accent_color,
+        FontKey => dst.font = src.font,
+        Transition => dst.cover_transition = src.cover_transition,
+        Style => dst.card_style = src.card_style,
+        UiScale => dst.ui_scale = src.ui_scale,
+        Family => dst.font_family = src.font_family.clone(),
+        TitleSize => dst.title_size = src.title_size,
+        ArtistSize => dst.artist_size = src.artist_size,
+        Dock => dst.dock_mode = src.dock_mode,
+        Mini => dst.mini_style = src.mini_style,
+        MiniScale => dst.mini_scale = src.mini_scale,
+        X => dst.x = src.x,
+        Y => dst.y = src.y,
+        OffsetX => dst.island_offset_x = src.island_offset_x,
+        OffsetY => dst.island_offset_y = src.island_offset_y,
+        Snap => dst.edge_snap_enabled = src.edge_snap_enabled,
+        Peek => dst.peek_on_track_change = src.peek_on_track_change,
+        Distance => dst.edge_snap_distance = src.edge_snap_distance,
+        DurationSec => dst.peek_duration_sec = src.peek_duration_sec,
+        IslandWidth => dst.island_width = src.island_width,
+        Fps => dst.fps_mode = src.fps_mode,
+        App => dst.preferred_app = src.preferred_app.clone(),
+        Fallback => dst.fallback_any_player = src.fallback_any_player,
+        Spectrum => dst.spectrum_enabled = src.spectrum_enabled,
+        Progress => dst.progress_enabled = src.progress_enabled,
+        Through => dst.click_through = src.click_through,
+        AlwaysOnTop => dst.always_on_top = src.always_on_top,
+        HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
+    }
+}

@@ -4,6 +4,21 @@ use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
+pub(crate) const MAX_DIB_EDGE: i32 = 4096;
+pub(crate) const MAX_DIB_BYTES: usize = 16 * 1024 * 1024;
+pub(crate) const MAX_CARD_DIB_BYTES: usize = 8 * 1024 * 1024;
+
+pub(crate) fn check_dib_budget(size: SIZE, max_bytes: usize) -> Option<usize> {
+    if size.cx <= 0 || size.cy <= 0 || size.cx > MAX_DIB_EDGE || size.cy > MAX_DIB_EDGE {
+        return None;
+    }
+    let pixels = usize::try_from(size.cx)
+        .ok()?
+        .checked_mul(usize::try_from(size.cy).ok()?)?;
+    let bytes = pixels.checked_mul(4)?;
+    (bytes <= max_bytes && bytes <= isize::MAX as usize).then_some(pixels)
+}
+
 pub(crate) struct Dib {
     pub(crate) pixels: *mut u32,
     pub(crate) dc: HDC,
@@ -14,11 +29,12 @@ pub(crate) struct Dib {
 
 impl Dib {
     pub(crate) unsafe fn new(size: SIZE) -> Result<Self> {
-        if size.cx <= 0
-            || size.cy <= 0
-            || size.cx.checked_mul(size.cy).and_then(|n| n.checked_mul(4)).is_none()
-        {
-            return Err(Error::new(E_INVALIDARG, "Invalid DIB dimensions"));
+        Self::new_with_budget(size, MAX_DIB_BYTES)
+    }
+
+    pub(crate) unsafe fn new_with_budget(size: SIZE, max_bytes: usize) -> Result<Self> {
+        if check_dib_budget(size, max_bytes).is_none() {
+            return Err(Error::new(E_INVALIDARG, "DIB dimensions exceed budget"));
         }
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -44,6 +60,11 @@ impl Dib {
                 return Err(err);
             }
         };
+        if pixels.is_null() {
+            let _ = DeleteObject(bitmap);
+            let _ = DeleteDC(dc);
+            return Err(Error::new(E_FAIL, "Null DIB pixel pointer"));
+        }
         let old = SelectObject(dc, bitmap);
         if old.is_invalid() {
             let _ = DeleteObject(bitmap);
@@ -169,7 +190,7 @@ fn blend_over(dst: &mut u32, sr: u32, sg: u32, sb: u32, a8: u32) {
 }
 
 #[inline(always)]
-fn rrect_sdf(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
+pub(super) fn rrect_sdf(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
     let qx = (x - cx).abs() - bx;
     let qy = (y - cy).abs() - by;
     let ox = qx.max(0.0);
@@ -216,6 +237,7 @@ pub(crate) struct Surface<'a> {
     w: i32,
     h: i32,
     clip: RECT,
+    scissor: Option<RECT>,
     scale: f32,
     tx: f32,
     ty: f32,
@@ -231,6 +253,7 @@ impl<'a> Surface<'a> {
             w,
             h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
+            scissor: None,
             scale: 1.0,
             tx: 0.0,
             ty: 0.0,
@@ -238,14 +261,14 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(super) fn from_image(image: &'a mut Image) -> Self {
+    #[cfg(test)]
+    fn from_image(image: &'a mut Image) -> Self {
         let (w, h) = (image.w as i32, image.h as i32);
         Self { pixels: &mut image.pixels, w, h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
+            scissor: None,
             scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
     }
-
-    pub(super) fn bounds(&self) -> RECT { self.clip }
 
     pub(super) fn pixels(&self) -> &[u32] {
         self.pixels
@@ -260,7 +283,19 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn clear(&mut self) {
-        self.pixels.fill(0);
+        if let Some(r) = self.scissor {
+            let stride = self.w as usize;
+            for y in r.top as usize..r.bottom as usize {
+                self.pixels[y * stride + r.left as usize..y * stride + r.right as usize].fill(0);
+            }
+        } else {
+            self.pixels.fill(0);
+        }
+    }
+
+    pub(super) fn restrict_to(&mut self, r: RectF) {
+        self.set_clip(r);
+        self.scissor = Some(self.clip);
     }
 
     pub(crate) fn set_clip(&mut self, r: RectF) {
@@ -270,6 +305,12 @@ impl<'a> Surface<'a> {
             right: (r.right.ceil() as i32).clamp(0, self.w),
             bottom: (r.bottom.ceil() as i32).clamp(0, self.h),
         };
+        if let Some(scissor) = self.scissor {
+            self.clip.left = self.clip.left.max(scissor.left);
+            self.clip.top = self.clip.top.max(scissor.top);
+            self.clip.right = self.clip.right.min(scissor.right);
+            self.clip.bottom = self.clip.bottom.min(scissor.bottom);
+        }
     }
 
     pub(crate) fn set_transform(&mut self, scale: f32, tx: f32, ty: f32) {
@@ -295,6 +336,74 @@ impl<'a> Surface<'a> {
             top: r.top * self.scale + self.ty,
             right: r.right * self.scale + self.tx,
             bottom: r.bottom * self.scale + self.ty,
+        }
+    }
+
+    pub(super) fn shade(&mut self, bounds: RectF, rgb: u32, coverage: impl Fn(f32, f32) -> f32) {
+        let stride = self.w as usize;
+        let x0 = (bounds.left.floor() as i32).max(self.clip.left);
+        let x1 = (bounds.right.ceil() as i32).min(self.clip.right);
+        let opacity = self.opacity;
+        for y in (bounds.top.floor() as i32).max(self.clip.top)..(bounds.bottom.ceil() as i32).min(self.clip.bottom) {
+            let row = &mut self.pixels[y as usize * stride..][..stride];
+            for x in x0..x1 {
+                let alpha = coverage(x as f32 + 0.5, y as f32 + 0.5) * opacity;
+                let a = (alpha * 255.0 + 0.5) as u32;
+                if a != 0 {
+                    let r = div255(((rgb >> 16) & 255) * a);
+                    let g = div255(((rgb >> 8) & 255) * a);
+                    let b = div255((rgb & 255) * a);
+                    blend_premul_over(&mut row[x as usize], a, r, g, b);
+                }
+            }
+        }
+    }
+
+    pub(super) fn draw_card_plate(
+        &mut self,
+        bounds: RectF,
+        (top_radius, bottom_radius): (f32, f32),
+        opacity: u8,
+        tokens: &super::ThemePalette,
+        stroke_width: f32,
+    ) {
+        // A one-byte black fill keeps the layered window hit-testable inside the shape.
+        let (rgb, alpha) = if opacity == 0 { (0, 1) } else { (tokens.card, opacity) };
+        let alpha = f32::from(alpha) / 255.0;
+        if top_radius == bottom_radius {
+            self.fill_rounded_rect(bounds, bottom_radius, rgb, alpha);
+        } else {
+            self.fill_rounded_rect_tb(bounds, top_radius, bottom_radius, rgb, alpha);
+        }
+        if opacity == 0 {
+            return;
+        }
+
+        let q = self.xform_rect(bounds);
+        let (hw, hh) = ((q.right - q.left) * 0.5, (q.bottom - q.top) * 0.5);
+        let rad = (top_radius * self.scale).min(hw.min(hh));
+        self.card_highlight(q, |x, y| {
+            if rad == 0.0 || (q.left + rad..=q.right - rad).contains(&x) || y >= q.top + rad {
+                1.0
+            } else {
+                let d = rrect_sdf(x, y, q.left + hw, q.top + hh, hw - rad, hh - rad, rad);
+                (0.5 - d).clamp(0.0, 1.0)
+            }
+        });
+        if top_radius == bottom_radius {
+            self.stroke_rounded_rect_width(bounds, bottom_radius, tokens.ln.rgb, tokens.ln.alpha, stroke_width);
+        } else {
+            self.stroke_rounded_rect_tb(bounds, top_radius, bottom_radius, tokens.ln.rgb, tokens.ln.alpha);
+        }
+    }
+
+    pub(super) fn card_highlight(&mut self, bounds: RectF, coverage: impl Fn(f32, f32) -> f32) {
+        let height = (bounds.bottom - bounds.top) * 0.40;
+        if height > 0.0 {
+            let top = rect(bounds.left, bounds.top, bounds.right, bounds.top + height);
+            self.shade(top, 0xffffff, |x, y| {
+                (1.0 - (y - top.top) / height).clamp(0.0, 1.0) * 0.045 * coverage(x, y)
+            });
         }
     }
 
@@ -735,52 +844,65 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(crate) fn blit_image_rect(&mut self, img: &Image, src: RectF, dst: RectF, opacity: f32) {
-        let eff = (opacity * self.opacity).clamp(0.0, 1.0);
-        if eff <= 0.0 || img.w == 0 || img.h == 0 {
-            return;
-        }
-        let q = self.xform_rect(dst);
-        let dw = q.right - q.left;
-        let dh = q.bottom - q.top;
-        let sw = src.right - src.left;
-        let sh = src.bottom - src.top;
-        if dw <= 0.0 || dh <= 0.0 || sw <= 0.0 || sh <= 0.0 {
-            return;
-        }
-        let x0 = (q.left.floor() as i32).max(self.clip.left);
-        let y0 = (q.top.floor() as i32).max(self.clip.top);
-        let x1 = (q.right.ceil() as i32).min(self.clip.right);
-        let y1 = (q.bottom.ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let k = (eff * 255.0 + 0.5) as u32;
-        if k == 0 {
-            return;
-        }
-        let sx_scale = sw / dw;
-        let sy_scale = sh / dh;
-        let stride = self.w as usize;
-        for py in y0..y1 {
-            let sy = src.top + (py as f32 + 0.5 - q.top) * sy_scale - 0.5;
-            let row = &mut self.pixels[py as usize * stride..][..stride];
-            for px in x0..x1 {
-                let sx = src.left + (px as f32 + 0.5 - q.left) * sx_scale - 0.5;
-                let (pa, pr, pg, pb) = sample_bilinear_premul(img, sx, sy);
-                if k >= 255 {
-                    blend_premul_over(&mut row[px as usize], pa, pr, pg, pb);
-                } else {
-                    blend_premul_over(
-                        &mut row[px as usize],
-                        div255(pa * k),
-                        div255(pr * k),
-                        div255(pg * k),
-                        div255(pb * k),
-                    );
-                }
+    // Invert the image transform around the cover's center. The rounded aperture
+    // stays in destination space while the sampled square moves underneath it.
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn blit_cover_layer(&mut self, img: &Image, tile: RectF, radius: f32,
+        scale: f32, angle: f32, shift: f32, alpha: f32, reveal: f32) {
+        if alpha <= 0.0 || reveal <= 0.0 || img.w == 0 || img.h == 0 { return; }
+        let q = self.xform_rect(tile);
+        let half = (q.right - q.left) * 0.5;
+        if half <= 0.0 { return; }
+        let rad = (radius * self.scale).clamp(0.0, half);
+        let cx = (q.left + q.right) * 0.5;
+        let cy = (q.top + q.bottom) * 0.5;
+        let (sin, cos) = angle.sin_cos();
+        let inv_sin = sin / scale;
+        let inv_cos = cos / scale;
+        let offset = shift * 2.0 * half;
+        let source_scale = (img.w.min(img.h) as f32) / (2.0 * half);
+        let opacity = self.opacity * alpha;
+        for py in (q.top.floor() as i32).max(self.clip.top)..(q.bottom.ceil() as i32).min(self.clip.bottom) {
+            let y = py as f32 + 0.5 - cy;
+            let shutter = (half * reveal - y.abs() + 0.5).clamp(0.0, 1.0);
+            if shutter <= 0.0 { continue; }
+            for px in (q.left.floor() as i32).max(self.clip.left)..(q.right.ceil() as i32).min(self.clip.right) {
+                let x = px as f32 + 0.5 - cx;
+                let d = rrect_sdf(x, y, 0.0, 0.0, half - rad, half - rad, rad);
+                let dx = x - offset;
+                let u = inv_cos * dx + inv_sin * y;
+                let v = -inv_sin * dx + inv_cos * y;
+                let edge = (half - u.abs().max(v.abs())) * scale + 0.5;
+                let cov = (0.5 - d).min(edge).min(shutter).clamp(0.0, 1.0);
+                let k = (opacity * cov * 255.0 + 0.5) as u32;
+                if k == 0 { continue; }
+                let sx = u * source_scale + (img.w as f32 - 1.0) * 0.5;
+                let sy = v * source_scale + (img.h as f32 - 1.0) * 0.5;
+                let (a, r, g, b) = sample_bilinear_premul(img, sx, sy);
+                let dst = &mut self.pixels[py as usize * self.w as usize + px as usize];
+                blend_premul_over(dst, div255(a*k), div255(r*k), div255(g*k), div255(b*k));
             }
         }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(super) fn draw_card_mask(
+        &mut self,
+        mask: &GlyphMask,
+        x: f32,
+        y: f32,
+        clip_box: RectF,
+        rgb: u32,
+        alpha: f32,
+        shadow: bool,
+    ) {
+        if shadow && alpha * self.opacity > 0.0 && mask.w > 0 && mask.h > 0 {
+            let dy = 1.0 / self.scale;
+            let shadow_clip = rect(clip_box.left - 3.0, clip_box.top - 3.0 + dy,
+                                   clip_box.right + 3.0, clip_box.bottom + 3.0 + dy);
+            self.draw_mask(mask.shadow(), x, y + dy, shadow_clip, 0, alpha * 0.45);
+        }
+        self.draw_mask(mask, x, y, clip_box, rgb, alpha);
     }
 
     pub(crate) fn draw_mask(&mut self, mask: &GlyphMask, x: f32, y: f32, clip_box: RectF, rgb: u32, alpha: f32) {
@@ -931,6 +1053,123 @@ impl<'a> Surface<'a> {
                     }
                 }
             }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{config::Theme, render::ThemePalette};
+
+    #[test]
+    fn blit_cover_preserves_premultiplied_bytes_at_alpha_edges() {
+        let src = Image { w: 4, h: 1, pixels: vec![0, 0x01010000, 0x80008000, 0xffff0000] };
+        let blue = 0xff0000ff;
+        for (opacity, row) in [
+            (0, [blue; 4]),
+            (1, [blue, blue, 0xff0001fe, 0xff0100fe]),
+            (255, [blue, 0xff0100fe, 0xff00807f, 0xffff0000]),
+        ] {
+            let mut out = Image { w: 6, h: 1, pixels: vec![blue; 6] };
+            let mut s = Surface::from_image(&mut out);
+            s.blit_cover(&src, rect(1., 0., 5., 1.), 0., opacity as f32 / 255.);
+            assert_eq!(s.pixels(), &[blue, row[0], row[1], row[2], row[3], blue]);
+        }
+    }
+
+    #[test]
+    fn top_island_mask_leaves_top_square_and_antialiases_bottom() {
+        for bottom_only in [false, true] {
+            let mut out = Image { w: 16, h: 12, pixels: vec![u32::MAX; 16 * 12] };
+            let mut s = Surface::from_image(&mut out);
+            s.mask_card_corners(rect(0., 0., 16., 12.), 4., bottom_only);
+            let p = s.pixels();
+            assert_eq!(&p[..2], if bottom_only { &[u32::MAX; 2] } else { &[0, 0x33333333] });
+            assert_eq!(&p[11 * 16..11 * 16 + 2], &[0, 0x33333333]);
+            assert_eq!(&p[12 * 16 - 2..], &[0x33333333, 0]);
+            assert_eq!(p[11 * 16 + 8], u32::MAX);
+        }
+    }
+
+    #[test]
+    fn scissored_left_and_right_redraw_match_full_pixels_only_in_damage() {
+        let all = rect(0., 0., 16., 8.);
+        let src = Image { w: 2, h: 1, pixels: vec![0x80408000, 0xff102030] };
+        let draw = |s: &mut Surface<'_>| {
+            s.clear();
+            s.set_clip(all);
+            s.blit_cover(&src, all, 0., 0.75);
+        };
+        let old = 0xffabcdef;
+        let canvas = || Image { w: 16, h: 8, pixels: vec![old; 16 * 8] };
+        let mut full = canvas();
+        draw(&mut Surface::from_image(&mut full));
+        for x0 in [0, 12] {
+            let mut partial = canvas();
+            let mut s = Surface::from_image(&mut partial);
+            s.restrict_to(rect(x0 as f32, 2., (x0 + 4) as f32, 6.));
+            draw(&mut s);
+            for (i, &p) in partial.pixels.iter().enumerate() {
+                let dirty = (x0..x0 + 4).contains(&(i % 16)) && (2..6).contains(&(i / 16));
+                assert_eq!(p, if dirty { full.pixels[i] } else { old });
+            }
+        }
+    }
+
+    #[test]
+    fn restored_plate_and_identity_cover_layer_match_full_surface_pixels() {
+        let tokens = ThemePalette::preset(Theme::Graphite);
+        let cover = Image { w: 2, h: 2, pixels: vec![0, 0xffff0000, 0x80008000, 0xff0000ff] };
+        for dpi in [96, 144, 192] {
+            let k = dpi as f32 / 96.;
+            let (w, h) = (32 * dpi / 96, 24 * dpi / 96);
+            let image = |pixel| Image { w, h, pixels: vec![pixel; (w * h) as usize] };
+            let bounds = rect(0., 0., w as f32, h as f32);
+            let tile = rect(2. * k, 4. * k, 18. * k, 20. * k);
+            for alpha in [0, 1, 255] {
+                let mut base = image(0);
+                let mut s = Surface::from_image(&mut base);
+                s.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                let mut hit = image(0xdeadbeef);
+                let mut cached = Surface::from_image(&mut hit);
+                assert!(cached.copy_from(s.pixels()));
+                cached.blit_cover_layer(&cover, tile, 3. * k, 1., 0., 0., 1., 1.);
+                cached.mask_card_corners(bounds, 6. * k, true);
+
+                let mut full = image(0);
+                let mut fresh = Surface::from_image(&mut full);
+                fresh.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                fresh.blit_cover(&cover, tile, 3. * k, 1.);
+                fresh.mask_card_corners(bounds, 6. * k, true);
+                assert_ne!(fresh.pixels(), s.pixels(), "cover must change the plate");
+                assert_eq!(cached.pixels(), fresh.pixels(), "DPI {dpi}, plate alpha {alpha}");
+            }
+        }
+    }
+
+    #[test]
+    fn frameless_plate_keeps_only_one_alpha_byte_inside_its_shape() {
+        let tokens = ThemePalette::preset(Theme::Graphite);
+        let bounds = rect(2.0, 2.0, 46.0, 30.0);
+        for top_radius in [0.0, 8.0] {
+            let mut image = Image { w: 48, h: 32, pixels: vec![0; 48 * 32] };
+            let mut surface = Surface::from_image(&mut image);
+            surface.set_clip(bounds);
+            surface.draw_card_plate(bounds, (top_radius, 8.0), 0, &tokens, 1.0);
+            let pixel = |x: usize, y: usize| surface.pixels()[y * 48 + x];
+            assert_eq!(pixel(24, 14), 0x01000000, "center hit area");
+            assert_eq!(pixel(24, 5), 0x01000000, "no top highlight");
+            assert_eq!(pixel(24, 29), 0x01000000, "no outline at bottom edge");
+            assert_eq!(pixel(2, 2), if top_radius == 0.0 { 0x01000000 } else { 0 });
+            assert_eq!(pixel(2, 29), 0, "rounded bottom corner");
+            assert_eq!(pixel(24, 30), 0, "outside plate");
+            assert!(surface.pixels().iter().all(|&p| p == 0 || p == 0x01000000));
+
+            surface.clear();
+            surface.draw_card_plate(bounds, (top_radius, 8.0), 1, &tokens, 1.0);
+            assert!(surface.pixels()[5 * 48 + 24] >> 24 > 1, "visible top highlight");
+            assert!(surface.pixels()[29 * 48 + 24] >> 24 > 1, "visible bottom outline");
         }
     }
 }

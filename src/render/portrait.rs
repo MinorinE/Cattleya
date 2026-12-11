@@ -1,8 +1,10 @@
 use super::animation::Animation;
+use super::card::{draw_controls, CONTROL_ORDER};
 use super::layout::{lerp, ControlButton, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_text, Fonts};
-use super::{draw_controls, ArtistMask, Cache, TitleMask};
+use super::theme::ThemePalette;
+use super::{Cache, TitleMask};
 use crate::config::Config;
 use crate::smtc::MediaSnapshot;
 use windows::core::Result;
@@ -21,12 +23,7 @@ fn favorite(s: f32) -> RectF {
 }
 
 fn buttons(s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
-    [
-        ControlButton::Order,
-        ControlButton::Previous,
-        ControlButton::PlayPause,
-        ControlButton::Next,
-    ]
+    CONTROL_ORDER
     .into_iter()
     .enumerate()
     .map(move |(i, button)| {
@@ -47,7 +44,7 @@ pub(super) fn hit_test(x: f32, y: f32) -> Option<ControlHit> {
     })
 }
 
-fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
+fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, s: f32, a: &Animation) {
     if !c.spectrum_enabled {
         return;
     }
@@ -57,29 +54,35 @@ fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
         surf.fill_rounded_rect(
             area(x, 172.0 - band.value, x + 3.0, 172.0),
             1.5 * s,
-            c.accent_color,
+            tokens.ac,
             0.50,
         );
     }
 }
 
-fn draw_progress(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
+fn draw_progress(surf: &mut Surface<'_>, tokens: &ThemePalette, s: f32, a: &Animation) {
     if a.bar.value <= 0.0 {
         return;
     }
     let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-    surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, c.accent_color, 0.10 * a.bar.value);
+    surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, tokens.ac, 0.10 * a.bar.value);
     surf.fill_rounded_rect(
         area(12.0, 242.0, 12.0 + 168.0 * a.progress, 244.0),
         s,
-        c.accent_color,
+        tokens.ac,
         0.82 * a.bar.value,
     );
 }
 
-pub(super) fn draw_dynamic(surf: &mut Surface<'_>, c: &Config, s: f32, a: &Animation) {
-    draw_spectrum(surf, c, s, a);
-    draw_progress(surf, c, s, a);
+pub(super) fn draw_dynamic(
+    surf: &mut Surface<'_>,
+    c: &Config,
+    tokens: &ThemePalette,
+    s: f32,
+    a: &Animation,
+) {
+    draw_spectrum(surf, c, tokens, s, a);
+    draw_progress(surf, tokens, s, a);
 }
 
 impl Cache {
@@ -88,36 +91,34 @@ impl Cache {
         &mut self,
         surf: &mut Surface<'_>,
         c: &Config,
+        tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
         s: f32,
         a: &Animation,
         write: &IDWriteFactory2,
         transform: (f32, f32, f32),
-        cover_zoom: f32,
         include_dynamic: bool,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-        let inset = COVER_SIZE * (1.0 - cover_zoom) * 0.5;
-        let edge = 12.0 + COVER_SIZE - inset;
-        let tile = area(12.0 + inset, 12.0 + inset, edge, edge);
-        let radius = COVER_RADIUS * s * cover_zoom;
-        let shade_top = tile.bottom - 40.0 * s * cover_zoom;
+        let tile = area(12.0, 12.0, 12.0 + COVER_SIZE, 12.0 + COVER_SIZE);
+        let radius = COVER_RADIUS * s;
+        let shade_top = tile.bottom - 40.0 * s;
         // Start the clip above the transparent stop so only its bottom corners affect the gradient.
         surf.fill_linear_gradient(
             rect(tile.left, shade_top - radius, tile.right, tile.bottom),
             radius,
             (tile.left, shade_top),
             (tile.left, tile.bottom),
-            &[(0x000000, 0.0), (0x000000, 0.35)],
+            &[(tokens.card, 0.0), (tokens.card, 0.35)],
             a.cover_shade.value,
         );
 
         if include_dynamic {
-            draw_spectrum(surf, c, s, a);
+            draw_spectrum(surf, c, tokens, s, a);
         }
 
-        let title = media.map_or("Floatune", |m| m.title.as_str());
+        let title = media.map_or("Cattleya", |m| m.title.as_str());
         let title_box = area(12.0, 192.0, 130.0, 215.0);
         let (room, title_h) = (118.0 * s, 23.0 * s);
         if !self.title.as_ref().is_some_and(|t| {
@@ -139,49 +140,38 @@ impl Cache {
             });
         }
         if let Some(title) = &self.title {
-            surf.draw_mask(&title.mask, title_box.left, title_box.top, title_box, c.title_color, 1.0);
+            surf.draw_card_mask(&title.mask, title_box.left, title_box.top, title_box, tokens.fg, a.text_alpha, c.bg_alpha == 0);
             if media.is_some() {
                 let x = title_box.left + title.width + 8.0 * s;
                 let y = title_box.top + title.dot_offset;
                 let dot = a.dot.value;
-                surf.fill_circle(x, y, 4.0 * s, c.accent_color, 0.14 * dot);
+                surf.fill_circle(x, y, 4.0 * s, tokens.ac, 0.14 * dot);
                 surf.fill_circle(
                     x, y, 2.0 * s,
-                    lerp_rgb(c.artist_color, c.accent_color, dot),
+                    lerp_rgb(tokens.mut_fg, tokens.ac, dot),
                     lerp(0.45, 0.95, dot),
                 );
             }
         }
 
         let heart = favorite(s);
-        surf.draw_mask(
-            &fonts.favorite_mask, heart.left, heart.top, heart, c.accent_color,
+        surf.draw_card_mask(
+            &fonts.favorite_mask, heart.left, heart.top, heart, tokens.ac,
             if media.is_some() { 0.62 } else { 0.22 },
+            c.bg_alpha == 0,
         );
 
-        let artist = media.map_or("等待媒体播放", |m| {
-            if m.artist.is_empty() { &m.app } else { &m.artist }
-        });
         let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
-        if !self.artist.as_ref().is_some_and(|a| {
-            a.text == artist && a.width == artist_w && a.height == artist_h
-        }) {
-            self.artist = Some(ArtistMask {
-                text: artist.to_owned(),
-                width: artist_w,
-                height: artist_h,
-                mask: rasterize_text(write, artist, &fonts.artist, artist_w, artist_h)?,
-            });
-        }
+        self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;
         if let Some(artist) = &self.artist {
             let clip = area(12.0, 216.0, 180.0, 234.0);
-            surf.draw_mask(&artist.mask, clip.left, clip.top, clip, c.artist_color, 1.0);
+            surf.draw_card_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha, c.bg_alpha == 0);
         }
 
         if include_dynamic {
-            draw_progress(surf, c, s, a);
+            draw_progress(surf, tokens, s, a);
         }
-        draw_controls(surf, c, media, fonts, s, a, transform, buttons(s));
+        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(s), c.bg_alpha == 0);
         Ok(())
     }
 }

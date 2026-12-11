@@ -1,11 +1,15 @@
 # 更新日志
 
-记录 Floatune 自首个公开版本起的重要变更。
+记录 Cattleya 自首个公开版本起的重要变更。
 [English](CHANGELOG.md)
 
 格式参考 [Keep a Changelog](https://keepachangelog.com/zh-CN/1.1.0/)。发布日期以 UTC 为准。
 
 ## [未发布]
+
+### 变更
+
+- 项目由 Floatune 更名为 Cattleya，可执行文件改为 `cattleya.exe`；`config.ini` 和 `debug.log` 仍在可执行文件同目录。
 
 ### 新增
 
@@ -34,5 +38,5 @@ Floatune 的首个公开版本，适用于 Windows 10 和 11（x64）。
 - 修复点击展开卡片时，若鼠标已在卡片外，卡片可能不自动收起的问题。
 - 修复圆形中心列重复混合造成的接缝。
 
-[未发布]: https://github.com/MinorinE/Floatune/compare/v0.1.0...HEAD
-[v0.1.0]: https://github.com/MinorinE/Floatune/releases/tag/v0.1.0
+[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.1.0...HEAD
+[v0.1.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.1.0

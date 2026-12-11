@@ -3,7 +3,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result};
-use windows::Win32::Foundation::E_INVALIDARG;
+use windows::Win32::Foundation::{E_INVALIDARG, HWND, LPARAM, WPARAM};
+use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 use windows::Win32::Media::Audio::*;
 use windows::Win32::Media::KernelStreaming::{KSDATAFORMAT_SUBTYPE_PCM, WAVE_FORMAT_EXTENSIBLE};
 use windows::Win32::Media::Multimedia::{KSDATAFORMAT_SUBTYPE_IEEE_FLOAT, WAVE_FORMAT_IEEE_FLOAT};
@@ -14,7 +15,12 @@ const HOP: usize = N / 2;
 const BANDS: usize = 12;
 const EQ_DB: [f32; BANDS] = [2.5, 1.5, 1.0, 0.0, 0.8, 1.8, 3.2, 4.8, 6.6, 8.5, 10.2, 11.5];
 static CONSUMED: AtomicBool = AtomicBool::new(true);
+static AUDIBLE: AtomicBool = AtomicBool::new(false);
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
+
+pub(crate) fn has_signal() -> bool {
+    AUDIBLE.load(Ordering::Acquire)
+}
 
 pub(crate) fn levels() -> [f32; 12] {
     let snapshot = std::array::from_fn(|i| f32::from_bits(LEVELS[i].load(Ordering::Relaxed)));
@@ -22,9 +28,14 @@ pub(crate) fn levels() -> [f32; 12] {
     snapshot
 }
 
-fn publish(values: [f32; BANDS]) {
+fn publish(hwnd: HWND, values: [f32; BANDS]) {
     for (slot, value) in LEVELS.iter().zip(values) {
         slot.store(value.to_bits(), Ordering::Relaxed);
+    }
+    let audible = crate::render::audible(&values);
+    let was_audible = AUDIBLE.swap(audible, Ordering::AcqRel);
+    if audible && !was_audible {
+        let _ = unsafe { PostMessageW(hwnd, crate::WM_APP_AUDIO_ACTIVE, WPARAM(0), LPARAM(0)) };
     }
 }
 
@@ -71,7 +82,8 @@ impl Handle {
     }
 }
 
-pub(crate) fn start() -> std::io::Result<Handle> {
+pub(crate) fn start(hwnd: HWND) -> std::io::Result<Handle> {
+    let hwnd = hwnd.0 as usize;
     let control = Arc::new(Control::default());
     let shared = control.clone();
     let worker = thread::Builder::new().name("WASAPI loopback".into()).stack_size(256 * 1024).spawn(move || unsafe {
@@ -79,6 +91,7 @@ pub(crate) fn start() -> std::io::Result<Handle> {
             crate::log(format_args!("WARN audio COM initialization: {err}"));
             return;
         }
+        let hwnd = HWND(hwnd as *mut core::ffi::c_void);
         let _apartment = Apartment;
         let mut warned = false;
         loop {
@@ -89,8 +102,8 @@ pub(crate) fn start() -> std::io::Result<Handle> {
             if state.quit { break; }
             let generation = state.generation;
             drop(state);
-            let result = capture(&shared, generation, &mut warned);
-            publish([0.0; BANDS]);
+            let result = capture(hwnd, &shared, generation, &mut warned);
+            publish(hwnd, [0.0; BANDS]);
             if let Err(err) = result {
                 if !warned { crate::log(format_args!("WARN loopback capture: {err}")); }
                 warned = true;
@@ -127,7 +140,7 @@ unsafe fn endpoint_id(device: &IMMDevice) -> Result<Vec<u16>> {
     Ok(id.as_wide().to_vec())
 }
 
-unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Result<()> {
+unsafe fn capture(hwnd: HWND, control: &Control, generation: u64, warned: &mut bool) -> Result<()> {
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let id = endpoint_id(&device)?;
@@ -137,7 +150,7 @@ unsafe fn capture(control: &Control, generation: u64, warned: &mut bool) -> Resu
     client.Initialize(AUDCLNT_SHAREMODE_SHARED, AUDCLNT_STREAMFLAGS_LOOPBACK, 400_000,
         0, mix.0, None)?;
     let packets: IAudioCaptureClient = client.GetService()?;
-    let mut fft = Spectrum::new(format.rate);
+    let mut fft = Spectrum::new(hwnd, format.rate);
     if !control.running(generation) { return Ok(()); }
     client.Start()?;
     let _started = Started(client);
@@ -220,6 +233,7 @@ impl Format {
 }
 
 struct Spectrum {
+    hwnd: HWND,
     ref_db: f32,
     held: [f32; BANDS],
     samples: [f32; N],
@@ -229,7 +243,7 @@ struct Spectrum {
 }
 
 impl Spectrum {
-    fn new(rate: u32) -> Self {
+    fn new(hwnd: HWND, rate: u32) -> Self {
         let window = std::array::from_fn(|i| {
             0.5 - 0.5 * (std::f32::consts::TAU * i as f32 / (N-1) as f32).cos()
         });
@@ -242,16 +256,15 @@ impl Spectrum {
             edges[i] = ((hz / bin).ceil() as usize).max(first).min(limit);
         }
         edges[BANDS] = limit;
-        Self { samples: [0.0; N], used: 0, window, edges, ref_db: -36.0, held: [0.0; BANDS] }
+        Self { hwnd, samples: [0.0; N], used: 0, window, edges, ref_db: -36.0, held: [0.0; BANDS] }
     }
 
     fn decay(&mut self) {
         self.held = self.held.map(|v| if v < 0.002 { 0.0 } else { v * 0.78 });
-        publish(self.held);
+        publish(self.hwnd, self.held);
     }
 
     fn silence(&mut self) {
-        if self.used != 0 { self.samples.fill(0.0); }
         self.used = 0;
         self.decay();
     }
@@ -313,6 +326,42 @@ impl Spectrum {
         self.held = if CONSUMED.swap(false, Ordering::AcqRel) { cur } else {
             std::array::from_fn(|i| self.held[i].max(cur[i]))
         };
-        publish(self.held);
+        publish(self.hwnd, self.held);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::UI::WindowsAndMessaging::{MSG, PeekMessageW, PM_REMOVE};
+
+    #[test]
+    fn silence_discards_partial_window_and_wakes_once_on_fresh_audio() {
+        // A null HWND posts to this thread's own queue; no desktop window or audio endpoint.
+        let wake = || unsafe {
+            let id = crate::WM_APP_AUDIO_ACTIVE;
+            PeekMessageW(&mut MSG::default(), None, id, id, PM_REMOVE).as_bool()
+        };
+        assert!(!wake());
+        let mut fft = Spectrum::new(HWND::default(), 48_000);
+        for _ in 0..N-1 { fft.push(0.9); }
+        fft.held[0] = 0.1;
+        fft.held[1] = 0.001;
+        fft.silence();
+        assert_eq!(fft.held[0], 0.1 * 0.78);
+        assert_eq!(fft.held[1], 0.0);
+        let decayed = fft.held;
+        let tone = |i: usize| (std::f32::consts::TAU * i as f32 / 32.0).sin();
+        for i in 0..N-1 { fft.push(tone(i)); }
+        assert_eq!(fft.used, N-1);
+        assert_eq!(fft.held, decayed);
+        assert!(!wake());
+        fft.push(tone(N-1));
+        assert_eq!(fft.used, N-HOP);
+        assert!(has_signal() && wake());
+        for i in N..N+HOP { fft.push(tone(i)); }
+        assert!(!wake());
+        publish(fft.hwnd, [0.0; BANDS]);
+        assert_eq!(levels(), [0.0; BANDS]);
     }
 }

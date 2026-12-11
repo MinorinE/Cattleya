@@ -1,10 +1,13 @@
-use std::sync::{mpsc, Arc, Mutex, OnceLock};
+use std::sync::{mpsc, Arc, Condvar, Mutex, MutexGuard, OnceLock};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use std::thread::{self, JoinHandle};
 
-use windows::core::Result;
-use windows::Foundation::{EventRegistrationToken, TypedEventHandler};
+use windows::core::{Error, Interface, Result, RuntimeType};
+use windows::Foundation::{
+    AsyncOperationCompletedHandler, AsyncStatus, EventRegistrationToken, IAsyncInfo,
+    IAsyncOperation, TypedEventHandler,
+};
 use windows::Media::Control::{
     GlobalSystemMediaTransportControlsSession as Session,
     GlobalSystemMediaTransportControlsSessionManager as Manager,
@@ -13,11 +16,141 @@ use windows::Media::Control::{
 };
 use windows::Media::MediaPlaybackAutoRepeatMode as Repeat;
 use windows::Storage::Streams::DataReader;
-use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
+use windows::Win32::Foundation::{E_ABORT, E_OUTOFMEMORY, HWND, LPARAM, WPARAM};
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_MULTITHREADED};
 use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{log, WM_APP_MEDIA_UPDATE};
+
+const MANAGER_TIMEOUT: Duration = Duration::from_millis(2500);
+const PROPS_TIMEOUT: Duration = Duration::from_millis(1500);
+const COVER_TIMEOUT: Duration = Duration::from_millis(1500);
+const COMMAND_TIMEOUT: Duration = Duration::from_millis(1000);
+
+#[derive(Default)]
+struct CancelState {
+    shutdown: bool,
+    wait_id: u64,
+    completed_id: u64,
+}
+
+struct Cancel {
+    state: Mutex<CancelState>,
+    wake: Condvar,
+    target: Mutex<Option<isize>>,
+}
+
+impl Cancel {
+    fn new(raw: isize) -> Self {
+        Self {
+            state: Mutex::new(CancelState::default()),
+            wake: Condvar::new(),
+            target: Mutex::new(Some(raw)),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, CancelState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn is_shutdown(&self) -> bool {
+        self.lock().shutdown
+    }
+
+    fn shutdown(&self) {
+        *self.target.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        let mut st = self.lock();
+        st.shutdown = true;
+        self.wake.notify_all();
+    }
+
+    fn post_update(&self, generation: u64) -> Result<bool> {
+        let target = self.target.lock().unwrap_or_else(|e| e.into_inner());
+        let Some(raw) = *target else {
+            return Ok(false);
+        };
+        unsafe {
+            PostMessageW(
+                HWND(raw as *mut core::ffi::c_void),
+                WM_APP_MEDIA_UPDATE,
+                WPARAM(generation as usize),
+                LPARAM(0),
+            )?;
+        }
+        Ok(true)
+    }
+}
+
+fn wait_op<T: RuntimeType + 'static>(
+    op: &IAsyncOperation<T>,
+    cancel: &Arc<Cancel>,
+    timeout: Duration,
+) -> Result<T> {
+    let info: IAsyncInfo = op.cast()?;
+    if cancel.is_shutdown() {
+        let _ = info.Cancel();
+        return Err(Error::from(E_ABORT));
+    }
+    if info.Status()? != AsyncStatus::Started {
+        return op.GetResults();
+    }
+    let id = {
+        let mut st = cancel.lock();
+        if st.shutdown {
+            None
+        } else {
+            st.wait_id = st.wait_id.wrapping_add(1);
+            Some(st.wait_id)
+        }
+    };
+    let Some(id) = id else {
+        let _ = info.Cancel();
+        return Err(Error::from(E_ABORT));
+    };
+    let notify = cancel.clone();
+    if let Err(err) = op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
+        let mut st = notify.lock();
+        if st.wait_id == id {
+            st.completed_id = id;
+            notify.wake.notify_all();
+        }
+        Ok(())
+    })) {
+        let _ = info.Cancel();
+        return Err(err);
+    }
+    let deadline = Instant::now() + timeout;
+    let completed = {
+        let mut st = cancel.lock();
+        loop {
+            if st.shutdown {
+                break false;
+            }
+            if st.completed_id == id {
+                break true;
+            }
+            let Some(remaining) = deadline.checked_duration_since(Instant::now()) else {
+                break false;
+            };
+            if remaining.is_zero() {
+                break false;
+            }
+            let (guard, result) = cancel
+                .wake
+                .wait_timeout(st, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            st = guard;
+            if result.timed_out() && st.completed_id != id {
+                break false;
+            }
+        }
+    };
+    if !completed {
+        let _ = info.Cancel();
+        return Err(Error::from(E_ABORT));
+    }
+    op.GetResults()
+}
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimelineSnapshot {
@@ -101,16 +234,23 @@ impl PlaybackOrder {
         })
     }
 
-    fn advance(session: &Session) -> Result<bool> {
+    fn advance(session: &Session, cancel: &Arc<Cancel>) -> Result<bool> {
         let current = Self::read(session)?;
         let Some(target) = current.next() else { return Ok(false) };
-        if target == Order::Shuffle { return session.TryChangeShuffleActiveAsync(true)?.get(); }
+        if target == Order::Shuffle {
+            let op = session.TryChangeShuffleActiveAsync(true)?;
+            return wait_op(&op, cancel, COMMAND_TIMEOUT);
+        }
         let repeat = match target { Order::Track => Repeat::Track, Order::List => Repeat::List, _ => Repeat::None };
-        if current.shuffle == Some(true) && !session.TryChangeShuffleActiveAsync(false)?.get()? {
-            return Ok(false);
+        if current.shuffle == Some(true) {
+            let op = session.TryChangeShuffleActiveAsync(false)?;
+            if !wait_op(&op, cancel, COMMAND_TIMEOUT)? {
+                return Ok(false);
+            }
         }
         if current.repeat.is_some() && current.repeat != Some(repeat) {
-            return session.TryChangeAutoRepeatModeAsync(repeat)?.get();
+            let op = session.TryChangeAutoRepeatModeAsync(repeat)?;
+            return wait_op(&op, cancel, COMMAND_TIMEOUT);
         }
         Ok(true)
     }
@@ -129,15 +269,25 @@ pub(crate) struct MediaSnapshot {
     pub(crate) cover_hash: u64,
 }
 
-type Shared = Arc<Mutex<Option<MediaSnapshot>>>;
+type Shared = Arc<Mutex<Option<Arc<MediaSnapshot>>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
 // Guarded by the snapshot mutex, including updates that clear the snapshot.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn latest_snapshot() -> (u64, Option<MediaSnapshot>) {
+pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
+    current_snapshot(shared, &GENERATION)
+}
+
+fn current_snapshot(shared: &Shared, generation: &AtomicU64) -> (u64, Option<Arc<MediaSnapshot>>) {
     let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    (GENERATION.load(Ordering::Relaxed), slot.clone())
+    (generation.load(Ordering::Relaxed), slot.clone())
+}
+
+fn publish_snapshot(shared: &Shared, generation: &AtomicU64, snapshot: Option<MediaSnapshot>) -> u64 {
+    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
+    *slot = snapshot.map(Arc::new);
+    generation.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub(crate) fn log_update(generation: u64) {
@@ -164,19 +314,30 @@ enum Signal {
     SetFilter(Option<String>, bool),
 }
 
-fn execute(session: &Session, cmd: MediaCommand) -> Result<bool> {
+fn execute(session: &Session, cmd: MediaCommand, cancel: &Arc<Cancel>) -> Result<bool> {
     match cmd {
-        MediaCommand::CycleOrder => PlaybackOrder::advance(session),
-        MediaCommand::Previous => session.TrySkipPreviousAsync()?.get(),
-        MediaCommand::Next => session.TrySkipNextAsync()?.get(),
+        MediaCommand::CycleOrder => PlaybackOrder::advance(session, cancel),
+        MediaCommand::Previous => {
+            let op = session.TrySkipPreviousAsync()?;
+            wait_op(&op, cancel, COMMAND_TIMEOUT)
+        }
+        MediaCommand::Next => {
+            let op = session.TrySkipNextAsync()?;
+            wait_op(&op, cancel, COMMAND_TIMEOUT)
+        }
         MediaCommand::PlayPause => {
-            let toggled = session.TryTogglePlayPauseAsync().and_then(|op| op.get());
+            let toggled = session
+                .TryTogglePlayPauseAsync()
+                .and_then(|op| wait_op(&op, cancel, COMMAND_TIMEOUT));
             if matches!(toggled, Ok(true)) { return Ok(true); }
+            if cancel.is_shutdown() { return Err(Error::from(E_ABORT)); }
             log(format_args!("SMTC toggle={toggled:?}; trying explicit play/pause"));
             if status(session)? == Status::Playing {
-                session.TryPauseAsync()?.get()
+                let op = session.TryPauseAsync()?;
+                wait_op(&op, cancel, COMMAND_TIMEOUT)
             } else {
-                session.TryPlayAsync()?.get()
+                let op = session.TryPlayAsync()?;
+                wait_op(&op, cancel, COMMAND_TIMEOUT)
             }
         }
     }
@@ -184,6 +345,7 @@ fn execute(session: &Session, cmd: MediaCommand) -> Result<bool> {
 
 pub(crate) struct Handle {
     tx: mpsc::Sender<Signal>,
+    cancel: Arc<Cancel>,
     worker: JoinHandle<()>,
 }
 
@@ -197,9 +359,12 @@ impl Handle {
     }
 
     pub(crate) fn shutdown(self) {
+        self.cancel.shutdown();
         let _ = self.tx.send(Signal::Shutdown);
-        if self.worker.join().is_err() {
-            log(format_args!("WARN SMTC worker panicked"));
+        if self.worker.is_finished() {
+            if self.worker.join().is_err() {
+                log(format_args!("WARN SMTC worker panicked"));
+            }
         }
     }
 }
@@ -208,13 +373,17 @@ pub(crate) fn start(hwnd: HWND, preferred_app: Option<String>, fallback: bool) -
     let raw = hwnd.0 as isize;
     let shared = SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(None))).clone();
     let (tx, rx) = mpsc::channel();
+    let cancel = Arc::new(Cancel::new(raw));
+    let worker_cancel = cancel.clone();
     let sender = tx.clone();
-    let worker = thread::Builder::new().name("floatune-smtc".into()).stack_size(256 * 1024).spawn(move || {
-        if let Err(err) = monitor(raw, shared, sender, rx, preferred_app, fallback) {
-            log(format_args!("ERROR SMTC worker: {err}"));
+    let worker = thread::Builder::new().name("cattleya-smtc".into()).stack_size(256 * 1024).spawn(move || {
+        if let Err(err) = monitor(shared, sender, rx, worker_cancel.clone(), preferred_app, fallback) {
+            if !worker_cancel.is_shutdown() {
+                log(format_args!("ERROR SMTC worker: {err}"));
+            }
         }
     })?;
-    Ok(Handle { tx, worker })
+    Ok(Handle { tx, cancel, worker })
 }
 
 struct ComGuard;
@@ -271,11 +440,12 @@ impl Drop for Binding {
     }
 }
 
-fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
-           preferred: Option<String>, fallback: bool) -> Result<()> {
+fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
+           cancel: Arc<Cancel>, preferred: Option<String>, fallback: bool) -> Result<()> {
     unsafe { CoInitializeEx(None, COINIT_MULTITHREADED).ok()? };
     let _com = ComGuard;
-    let manager = Manager::RequestAsync()?.get()?;
+    let manager_op = Manager::RequestAsync()?;
+    let manager = wait_op(&manager_op, &cancel, MANAGER_TIMEOUT)?;
     let sender = tx.clone();
     let sessions = manager.SessionsChanged(&TypedEventHandler::new(move |_, _| {
         let _ = sender.send(Signal::Select);
@@ -294,6 +464,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
         let mut signal = Signal::Select;
         let mut pending = None;
         'events: loop {
+            if cancel.is_shutdown() { break; }
             // Only coalesce consecutive notifications. Commands and filter changes
             // are FIFO barriers, each followed by its own snapshot refresh.
             let mut select = matches!(signal, Signal::Select);
@@ -308,7 +479,8 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                     select = true;
                 }
                 Signal::Command(cmd) => {
-                    let result = binding.as_ref().map(|b| execute(&b.session, cmd));
+                    let result = binding.as_ref().map(|b| execute(&b.session, cmd, &cancel));
+                    if cancel.is_shutdown() { break; }
                     refresh = matches!(cmd, MediaCommand::Next | MediaCommand::Previous);
                     playback = !refresh;
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
@@ -327,6 +499,7 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                 }
             }
             let result = (|| -> Result<()> {
+                if cancel.is_shutdown() { return Ok(()); }
                 if refresh {
                     if let Some(b) = binding.as_mut() { b.cached = None; }
                 }
@@ -365,27 +538,24 @@ fn monitor(raw: isize, shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Recei
                             cached.timeline = timeline(&b.session, cached.status == "Playing").ok();
                         }
                     } else if !timeline_only {
-                        b.cached = Some(read_snapshot(&b.session)?);
+                        b.cached = Some(read_snapshot(&b.session, &cancel)?);
                     }
                     b.cached.clone()
                 } else { None };
+                if cancel.is_shutdown() { return Ok(()); }
                 let fingerprint = snapshot.as_ref().map(|s| (
                     s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
                     s.cover_bytes.len(), s.cover_hash, s.timeline, s.order,
                 ));
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
-                let generation = {
-                    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-                    *slot = snapshot;
-                    GENERATION.fetch_add(1, Ordering::Relaxed) + 1
-                };
-                unsafe {
-                    PostMessageW(HWND(raw as *mut core::ffi::c_void), WM_APP_MEDIA_UPDATE,
-                                 WPARAM(generation as usize), LPARAM(0))?;
+                let generation = publish_snapshot(&shared, &GENERATION, snapshot);
+                if !cancel.post_update(generation)? {
+                    return Ok(());
                 }
                 last = Some(fingerprint);
                 Ok(())
             })();
+            if cancel.is_shutdown() { break; }
             if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
             match pending.take().or_else(|| rx.recv().ok()) {
                 Some(next) => signal = next,
@@ -449,12 +619,17 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
     Ok(selected)
 }
 
-fn read_snapshot(session: &Session) -> Result<MediaSnapshot> {
-    let props = session.TryGetMediaPropertiesAsync()?.get()?;
-    let cover_bytes = read_cover(&props).unwrap_or_else(|err| {
-        log(format_args!("WARN SMTC thumbnail read failed: {err}"));
-        Vec::new()
-    });
+fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapshot> {
+    let props_op = session.TryGetMediaPropertiesAsync()?;
+    let props = wait_op(&props_op, cancel, PROPS_TIMEOUT)?;
+    let cover_bytes = match read_cover(&props, cancel) {
+        Ok(bytes) => bytes,
+        Err(err) if cancel.is_shutdown() => return Err(err),
+        Err(err) => {
+            log(format_args!("WARN SMTC thumbnail read failed: {err}"));
+            Vec::new()
+        }
+    };
     let state = status(session)?;
     Ok(MediaSnapshot {
         order: PlaybackOrder::read(session).unwrap_or_default(),
@@ -478,9 +653,10 @@ impl<F: FnOnce()> Drop for CloseOnDrop<F> {
     }
 }
 
-fn read_cover(props: &Properties) -> Result<Vec<u8>> {
+fn read_cover(props: &Properties, cancel: &Arc<Cancel>) -> Result<Vec<u8>> {
     let Ok(reference) = props.Thumbnail() else { return Ok(Vec::new()) };
-    let stream = reference.OpenReadAsync()?.get()?;
+    let open_op = reference.OpenReadAsync()?;
+    let stream = wait_op(&open_op, cancel, COVER_TIMEOUT)?;
     let _close_stream = CloseOnDrop(Some(|| { let _ = stream.Close(); }));
     let size = stream.Size()?;
     if size == 0 || size > 16 * 1024 * 1024 { return Ok(Vec::new()); }
@@ -488,8 +664,16 @@ fn read_cover(props: &Properties) -> Result<Vec<u8>> {
     let _close_input = CloseOnDrop(Some(|| { let _ = input.Close(); }));
     let reader = DataReader::CreateDataReader(&input)?;
     let _close_reader = CloseOnDrop(Some(|| { let _ = reader.Close(); }));
-    let loaded = reader.LoadAsync(size as u32)?.get()?;
-    let mut bytes = vec![0; loaded as usize];
+    let load_op: IAsyncOperation<u32> = reader.LoadAsync(size as u32)?.cast()?;
+    let loaded = wait_op(&load_op, cancel, COVER_TIMEOUT)?;
+    if loaded == 0 || u64::from(loaded) > size {
+        return Ok(Vec::new());
+    }
+    let mut bytes = Vec::new();
+    bytes
+        .try_reserve_exact(loaded as usize)
+        .map_err(|_| Error::from(E_OUTOFMEMORY))?;
+    bytes.resize(loaded as usize, 0);
     reader.ReadBytes(&mut bytes)?;
     Ok(bytes)
 }
@@ -510,4 +694,32 @@ fn format_of(bytes: &[u8]) -> &'static str {
     else if bytes.starts_with(b"II\x2a\0") || bytes.starts_with(b"MM\0\x2a") { "TIFF" }
     else if bytes.starts_with(b"\0\0\x01\0") { "ICO" }
     else { "unknown" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_share_a_publication_and_keep_it_after_clear() {
+        let slot = Arc::new(Mutex::new(None));
+        let generation = AtomicU64::new(0);
+        assert!(matches!(current_snapshot(&slot, &generation), (0, None)));
+
+        let snapshot = MediaSnapshot {
+            order: PlaybackOrder::default(), timeline: None, app: "player".into(), status: "Playing",
+            title: "song".into(), artist: String::new(), album: String::new(),
+            cover_bytes: Arc::from([1u8, 2, 3]), cover_hash: 1,
+        };
+        assert_eq!(publish_snapshot(&slot, &generation, Some(snapshot)), 1);
+        let first = current_snapshot(&slot, &generation);
+        let second = current_snapshot(&slot, &generation);
+        let ((1, Some(a)), (1, Some(b))) = (first, second) else { panic!("expected publication 1") };
+        assert!(Arc::ptr_eq(&a, &b));
+
+        assert_eq!(publish_snapshot(&slot, &generation, None), 2);
+        assert!(matches!(current_snapshot(&slot, &generation), (2, None)));
+        assert_eq!(a.title, "song");
+        assert_eq!(&*b.cover_bytes, &[1, 2, 3]);
+    }
 }

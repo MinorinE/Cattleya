@@ -1,5 +1,32 @@
 use std::{fs, io::{self, Write}};
 
+const LEGACY_DEFAULT_COLORS: (u32, u32, u32, u32) = (0x141416, 0xFFFFFF, 0x8A8A93, 0xF2F2F4);
+const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
+pub(crate) const SEGOE_PRESET_FAMILY: &str = "Segoe UI Variable";
+
+pub(crate) const MIN_WIDTH: i32 = 176;
+pub(crate) const MAX_WIDTH: i32 = 1600;
+pub(crate) const MIN_HEIGHT: i32 = 96;
+pub(crate) const MAX_HEIGHT: i32 = 800;
+pub(crate) const MIN_SETTINGS_WIDTH: i32 = 640;
+pub(crate) const MIN_SETTINGS_HEIGHT: i32 = 420;
+pub(crate) const MIN_UI_SCALE: f32 = 0.75;
+pub(crate) const MAX_UI_SCALE: f32 = 1.60;
+pub(crate) const MIN_MINI_SCALE: f32 = 0.75;
+pub(crate) const MAX_MINI_SCALE: f32 = 1.60;
+pub(crate) const MIN_ISLAND_WIDTH: i32 = 176;
+pub(crate) const MAX_ISLAND_WIDTH: i32 = 300;
+pub(crate) const MIN_CORNER_RADIUS: f32 = 0.0;
+pub(crate) const MAX_CORNER_RADIUS: f32 = 48.0;
+pub(crate) const MIN_TITLE_SIZE: f32 = 10.0;
+pub(crate) const MAX_TITLE_SIZE: f32 = 32.0;
+pub(crate) const MIN_ARTIST_SIZE: f32 = 8.0;
+pub(crate) const MAX_ARTIST_SIZE: f32 = 24.0;
+pub(crate) const MIN_EDGE_SNAP_DISTANCE: i32 = 0;
+pub(crate) const MAX_EDGE_SNAP_DISTANCE: i32 = 96;
+pub(crate) const MIN_PEEK_DURATION_SEC: f32 = 0.0;
+pub(crate) const MAX_PEEK_DURATION_SEC: f32 = 15.0;
+
 const TEMPLATE: &str = "\
 # 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）
 x=100
@@ -10,15 +37,17 @@ ui_scale=1.0
 island_width=176
 corner_radius=18
 
-# 外观配色（暗黑画册风默认预设：全卡无彩色，封面为唯一色彩源）
-bg_color=#141416
+# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient）
+theme=graphite
+bg_color=#18191B
 bg_alpha=240
-title_color=#FFFFFF
-artist_color=#8A8A93
-accent_color=#F2F2F4
+title_color=#E6E6E3
+artist_color=#7D7F83
+accent_color=#D8D8D4
 
-# 字体与字号
-font_family=Microsoft YaHei UI
+# 字体与字号（font: segoe | inter | plex | noto_serif | consolas；Segoe 按系统版本选择）
+font=segoe
+font_family=Segoe UI Variable
 title_size=16
 artist_size=12
 
@@ -29,6 +58,10 @@ fps_mode=adaptive
 
 # 展开后的主卡样式（card_style: horizontal | portrait）
 card_style=horizontal
+# 贴边 Mini 形态（mini_style: capsule | tab | half_disc | vinyl）
+mini_style=capsule
+mini_scale=1.00
+cover_transition=lens
 
 # 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
 dock_mode=floating
@@ -37,7 +70,7 @@ edge_snap_distance=24
 island_offset_x=12
 island_offset_y=6
 peek_on_track_change=true
-peek_duration_sec=3.5
+peek_duration_sec=1.7
 
 # 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）
 preferred_app=
@@ -45,6 +78,13 @@ fallback_any_player=true
 click_through=false
 always_on_top=true
 hide_on_fullscreen=true
+
+# 设置窗界面状态（坐标留空表示居中）
+settings_w=760
+settings_h=500
+settings_x=
+settings_y=
+settings_advanced=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +93,10 @@ pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
 impl DockMode {
     pub(crate) fn is_free(self) -> bool {
         self == Self::Floating
+    }
+
+    pub(crate) fn is_mini(self) -> bool {
+        matches!(self, Self::MiniLeft | Self::MiniRight)
     }
 
     pub(crate) fn as_str(self)->&'static str {
@@ -74,7 +118,148 @@ impl CardStyle {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum MiniStyle {
+    #[default]
+    Capsule,
+    Tab,
+    HalfDisc,
+    Vinyl,
+}
+
+impl MiniStyle {
+    pub(crate) const ALL: [Self; 4] = [Self::Capsule, Self::Tab, Self::HalfDisc, Self::Vinyl];
+    pub(crate) const LABELS: [&'static str; 4] = ["竖胶囊", "磁吸标签", "半张唱片", "旋转唱片"];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Capsule => "capsule",
+            Self::Tab => "tab",
+            Self::HalfDisc => "half_disc",
+            Self::Vinyl => "vinyl",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CoverTransition { Lens, Push, Swap, Shutter }
+
+impl CoverTransition {
+    pub(crate) const ALL: [Self; 4] = [Self::Lens, Self::Push, Self::Swap, Self::Shutter];
+    pub(crate) const LABELS: [&'static str; 4] = ["镜头推近", "卡带推入", "唱片换盘", "快门开合"];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Lens => "lens",
+            Self::Push => "push",
+            Self::Swap => "swap",
+            Self::Shutter => "shutter",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Theme {
+    Graphite,
+    Vinyl,
+    Studio,
+    Paper,
+    Amber,
+    Ambient,
+}
+
+impl Theme {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Graphite,
+        Self::Vinyl,
+        Self::Studio,
+        Self::Paper,
+        Self::Amber,
+        Self::Ambient,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Graphite => "graphite",
+            Self::Vinyl => "vinyl",
+            Self::Studio => "studio",
+            Self::Paper => "paper",
+            Self::Amber => "amber",
+            Self::Ambient => "ambient",
+        }
+    }
+
+    pub(crate) const LABELS: [&'static str; 6] = [
+        "深邃石墨",
+        "黑胶炭",
+        "监听室",
+        "宣纸白",
+        "琥珀 Hi-Fi",
+        "封面氛围",
+    ];
+
+    pub(crate) const fn preset_colors(self) -> (u32, u32, u32, u32) {
+        let palette = crate::render::ThemePalette::preset(self);
+        (palette.card, palette.fg, palette.mut_fg, palette.ac)
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FontPreset {
+    Segoe,
+    Inter,
+    Plex,
+    NotoSerif,
+    Consolas,
+}
+
+impl FontPreset {
+    pub(crate) const ALL: [Self; 5] = [
+        Self::Segoe,
+        Self::Inter,
+        Self::Plex,
+        Self::NotoSerif,
+        Self::Consolas,
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Segoe => "segoe",
+            Self::Inter => "inter",
+            Self::Plex => "plex",
+            Self::NotoSerif => "noto_serif",
+            Self::Consolas => "consolas",
+        }
+    }
+
+    pub(crate) fn family(self) -> &'static str {
+        match self {
+            Self::Segoe => SEGOE_PRESET_FAMILY,
+            Self::Inter => "Inter",
+            Self::Plex => "IBM Plex Sans",
+            Self::NotoSerif => "Noto Serif SC",
+            Self::Consolas => "Consolas",
+        }
+    }
+
+    pub(crate) const LABELS: [&'static str; 5] = [
+        "系统 Segoe",
+        "Inter",
+        "IBM Plex Sans",
+        "Noto Serif SC",
+        "Consolas",
+    ];
+
+    pub(crate) fn from_family(family: &str) -> Option<Self> {
+        let name = family.trim();
+        Self::ALL.into_iter().find(|preset| {
+            preset.family().eq_ignore_ascii_case(name)
+                || (*preset == Self::Segoe && name.eq_ignore_ascii_case("Segoe UI Variable Text"))
+        })
+    }
+}
+
+#[derive(Clone, PartialEq)]
 pub(crate) struct Config {
     pub fps_mode: FpsMode,
     pub x: i32,
@@ -84,18 +269,23 @@ pub(crate) struct Config {
     pub ui_scale: f32,
     pub island_width: i32,
     pub corner_radius: f32,
+    pub theme: Theme,
     pub bg_color: u32,
     pub bg_alpha: u8,
     pub title_color: u32,
     pub artist_color: u32,
     pub accent_color: u32,
+    pub font: FontPreset,
     pub font_family: String,
     pub title_size: f32,
     pub artist_size: f32,
     pub spectrum_enabled: bool,
     pub progress_enabled: bool,
     pub dock_mode: DockMode,
+    pub cover_transition: CoverTransition,
     pub card_style: CardStyle,
+    pub mini_style: MiniStyle,
+    pub mini_scale: f32,
     pub edge_snap_enabled: bool,
     pub edge_snap_distance: i32,
     pub island_offset_x: i32,
@@ -107,6 +297,11 @@ pub(crate) struct Config {
     pub click_through: bool,
     pub always_on_top: bool,
     pub hide_on_fullscreen: bool,
+    pub settings_w: i32,
+    pub settings_h: i32,
+    pub settings_x: Option<i32>,
+    pub settings_y: Option<i32>,
+    pub settings_advanced: bool,
 }
 
 impl Default for Config {
@@ -120,29 +315,39 @@ impl Default for Config {
             ui_scale: 1.0,
             island_width: 176,
             corner_radius: 18.0,
-            bg_color: 0x141416,
+            theme: Theme::Graphite,
+            bg_color: 0x18191B,
             bg_alpha: 240,
-            title_color: 0xFFFFFF,
-            artist_color: 0x8A8A93,
-            accent_color: 0xF2F2F4,
-            font_family: "Microsoft YaHei UI".into(),
+            title_color: 0xE6E6E3,
+            artist_color: 0x7D7F83,
+            accent_color: 0xD8D8D4,
+            font: FontPreset::Segoe,
+            font_family: SEGOE_PRESET_FAMILY.into(),
             title_size: 16.0,
             artist_size: 12.0,
             spectrum_enabled: true,
             progress_enabled: true,
             dock_mode: DockMode::Floating,
+            cover_transition: CoverTransition::Lens,
             card_style: CardStyle::Horizontal,
+            mini_style: MiniStyle::default(),
+            mini_scale: 1.0,
             edge_snap_enabled: true,
             edge_snap_distance: 24,
             island_offset_x: 12,
             island_offset_y: 6,
             peek_on_track_change: true,
-            peek_duration_sec: 3.5,
+            peek_duration_sec: 1.7,
             preferred_app: None,
             fallback_any_player: true,
             click_through: false,
             always_on_top: true,
             hide_on_fullscreen: true,
+            settings_w: 760,
+            settings_h: 500,
+            settings_x: None,
+            settings_y: None,
+            settings_advanced: false,
         }
     }
 }
@@ -166,27 +371,71 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 }
 
 impl Config {
+    pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
+        self.theme = theme;
+        let (bg, title, artist, accent) = theme.preset_colors();
+        self.bg_color = bg;
+        self.title_color = title;
+        self.artist_color = artist;
+        self.accent_color = accent;
+    }
+
+    pub(crate) fn has_custom_colors(&self) -> bool {
+        (self.bg_color, self.title_color, self.artist_color, self.accent_color)
+            != self.theme.preset_colors()
+    }
+
+    pub(crate) fn apply_font_preset(&mut self, preset: FontPreset) {
+        self.font = preset;
+        self.font_family = preset.family().to_owned();
+    }
+
+    pub(crate) fn set_font_family(&mut self, family: String) {
+        if let Some(preset) = FontPreset::from_family(&family) {
+            self.apply_font_preset(preset);
+        } else {
+            self.font_family = family;
+        }
+    }
+
+    pub(crate) fn effective_font_family(&self) -> &str {
+        let family = self.font_family.trim();
+        if family.is_empty()
+            || family.eq_ignore_ascii_case(LEGACY_DEFAULT_FONT_FAMILY)
+            || FontPreset::from_family(family).is_some()
+        {
+            self.font.family()
+        } else {
+            family
+        }
+    }
+
     pub fn save(&self) -> io::Result<()> {
         let values = [
             ("x", self.x.to_string()),
             ("y", self.y.to_string()),
             ("width", self.width.to_string()),
             ("height", self.height.to_string()),
-            ("ui_scale", format!("{:.2}", self.ui_scale)),
+            ("ui_scale", self.ui_scale.to_string()),
             ("island_width", self.island_width.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
+            ("theme", self.theme.as_str().to_owned()),
             ("bg_color", format!("#{:06X}", self.bg_color)),
             ("bg_alpha", self.bg_alpha.to_string()),
             ("title_color", format!("#{:06X}", self.title_color)),
             ("artist_color", format!("#{:06X}", self.artist_color)),
             ("accent_color", format!("#{:06X}", self.accent_color)),
+            ("font", self.font.as_str().to_owned()),
             ("font_family", self.font_family.to_string()),
             ("title_size", self.title_size.to_string()),
             ("artist_size", self.artist_size.to_string()),
             ("spectrum_enabled", self.spectrum_enabled.to_string()),
             ("progress_enabled", self.progress_enabled.to_string()),
             ("dock_mode", self.dock_mode.as_str().to_owned()),
+            ("cover_transition", self.cover_transition.as_str().to_owned()),
             ("card_style", self.card_style.as_str().to_owned()),
+            ("mini_style", self.mini_style.as_str().to_owned()),
+            ("mini_scale", self.mini_scale.to_string()),
             ("edge_snap_enabled", self.edge_snap_enabled.to_string()),
             ("edge_snap_distance", self.edge_snap_distance.to_string()),
             ("island_offset_x", self.island_offset_x.to_string()),
@@ -199,34 +448,65 @@ impl Config {
             ("always_on_top", self.always_on_top.to_string()),
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
+            ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
+            ("settings_h", self.settings_h.clamp(MIN_SETTINGS_HEIGHT, 2160).to_string()),
+            ("settings_x", self.settings_x.map_or_else(String::new, |x| x.to_string())),
+            ("settings_y", self.settings_y.map_or_else(String::new, |y| y.to_string())),
+            ("settings_advanced", self.settings_advanced.to_string()),
         ];
         write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
     }
 
+    pub(crate) fn read_saved() -> io::Result<Self> {
+        let path = std::env::current_exe()?.with_file_name("config.ini");
+        let text = fs::read_to_string(path)?;
+        Ok(Self::parse(&text, crate::log).0)
+    }
+
     pub fn load() -> Self {
-        let mut config = Self::default();
-        let defaults = Self::default();
         let text = match config_text() {
             Ok(text) => text,
             Err(err) => {
                 crate::log(format_args!("WARN config.ini: {err}; using defaults"));
-                return config;
+                return Self::default();
             }
         };
+        let (config, legacy_portrait) = Self::parse(&text, crate::log);
+        if legacy_portrait {
+            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
+        }
+        config
+    }
+
+    fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
+        let mut config = Self::default();
+        let defaults = Self::default();
         let mut legacy_portrait = false;
         let mut has_card_style = false;
+        let mut loaded_bg = None;
+        let mut loaded_title = None;
+        let mut loaded_artist = None;
+        let mut loaded_accent = None;
+        let mut font_valid = false;
+        let mut has_font_family = false;
         for (index, line) in text.trim_start_matches('\u{feff}').lines().enumerate() {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
             let Some((key, value)) = line.split_once('=') else {
-                crate::log(format_args!("WARN config.ini line {}: expected key=value", index + 1));
+                warn(format_args!("WARN config.ini line {}: expected key=value", index + 1));
                 continue;
             };
             let value = value.trim();
+            let mut invalid = || warn(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+            let mut read_color = || {
+                let parsed = color(value);
+                if parsed.is_none() { invalid(); }
+                parsed
+            };
             macro_rules! field {
                 ($name:ident, $parsed:expr) => {
                     config.$name = $parsed.unwrap_or_else(|| {
-                        crate::log(format_args!("WARN config.ini line {}: invalid {}; using default", index + 1, key));
+                        invalid();
                         defaults.$name.clone()
                     })
                 }
@@ -235,50 +515,100 @@ impl Config {
                 "fps_mode" => field!(fps_mode, FpsMode::ALL.into_iter().find(|mode| mode.as_str() == value)),
                 "x" => field!(x, value.parse::<i32>().ok()),
                 "y" => field!(y, value.parse::<i32>().ok()),
-                "width" => field!(width, value.parse::<i32>().ok().filter(|n| *n > 0)),
-                "height" => field!(height, value.parse::<i32>().ok().filter(|n| *n > 0)),
-                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(0.75, 1.60))),
-                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(176, 300))),
-                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
-                "bg_color" => field!(bg_color, color(value)),
+                "width" => field!(width, value.parse::<i32>().ok().filter(|n| (MIN_WIDTH..=MAX_WIDTH).contains(n))),
+                "height" => field!(height, value.parse::<i32>().ok().filter(|n| (MIN_HEIGHT..=MAX_HEIGHT).contains(n))),
+                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_UI_SCALE, MAX_UI_SCALE))),
+                "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH))),
+                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n))),
+                "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
+                "bg_color" => loaded_bg = read_color(),
                 "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
-                "title_color" => field!(title_color, color(value)),
-                "artist_color" => field!(artist_color, color(value)),
-                "accent_color" => field!(accent_color, color(value)),
-                "font_family" => field!(font_family, (!value.is_empty() && !value.contains('\0')).then(|| value.to_owned())),
-                "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
-                "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n > 0.0)),
+                "title_color" => loaded_title = read_color(),
+                "artist_color" => loaded_artist = read_color(),
+                "accent_color" => loaded_accent = read_color(),
+                "font" => {
+                    if let Some(preset) = FontPreset::ALL.into_iter().find(|p| p.as_str() == value) {
+                        config.font = preset;
+                        font_valid = true;
+                    } else {
+                        invalid();
+                        config.font = defaults.font;
+                        font_valid = false;
+                    }
+                }
+                "font_family" => {
+                    if !value.is_empty() && !value.contains('\0') {
+                        config.font_family = value.to_owned();
+                        has_font_family = true;
+                    } else {
+                        invalid();
+                        config.font_family = defaults.font_family.clone();
+                        has_font_family = false;
+                    }
+                }
+                "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))),
+                "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
                 "dock_mode" => {
                     legacy_portrait = value == "portrait";
                     field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
                 }
+                "mini_scale" => field!(mini_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_MINI_SCALE, MAX_MINI_SCALE))),
+                "mini_style" => field!(mini_style, MiniStyle::ALL.into_iter().find(|style| style.as_str() == value)),
+                "cover_transition" => field!(cover_transition, CoverTransition::ALL.into_iter().find(|t| t.as_str() == value)),
                 "card_style" => {
                     has_card_style = true;
                     field!(card_style, CardStyle::ALL.into_iter().find(|style| style.as_str() == value));
                 }
                 "edge_snap_enabled" => field!(edge_snap_enabled, value.parse::<bool>().ok()),
-                "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| *n >= 0)),
+                "edge_snap_distance" => field!(edge_snap_distance, value.parse::<i32>().ok().filter(|n| (MIN_EDGE_SNAP_DISTANCE..=MAX_EDGE_SNAP_DISTANCE).contains(n))),
                 "island_offset_x" => field!(island_offset_x, value.parse::<i32>().ok()),
                 "island_offset_y" => field!(island_offset_y, value.parse::<i32>().ok()),
                 "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
-                "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && *n >= 0.0)),
-                "preferred_app" => field!(preferred_app, Some((!value.is_empty()).then(|| value.to_owned()))),
+                "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
+                "preferred_app" => config.preferred_app = (!value.is_empty()).then(|| value.to_owned()),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
                 "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
-                _ => crate::log(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
+                "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_WIDTH, 3840))),
+                "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_HEIGHT, 2160))),
+                "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
+                "settings_y" => field!(settings_y, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
+                "settings_advanced" => field!(settings_advanced, value.parse::<bool>().ok()),
+                "settings_preview_collapsed" => {}, // Removed; accept older config files.
+                _ => warn(format_args!("WARN config.ini line {}: unknown key {key}", index + 1)),
             }
         }
-        if legacy_portrait {
-            if !has_card_style {
-                config.card_style = CardStyle::Portrait;
-            }
-            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
+        let matches_palette = |palette: (u32, u32, u32, u32)| {
+            (loaded_bg.is_none() || loaded_bg == Some(palette.0))
+                && (loaded_title.is_none() || loaded_title == Some(palette.1))
+                && (loaded_artist.is_none() || loaded_artist == Some(palette.2))
+                && (loaded_accent.is_none() || loaded_accent == Some(palette.3))
+        };
+        let is_preset_or_legacy = matches_palette(LEGACY_DEFAULT_COLORS)
+            || Theme::ALL.into_iter().any(|t| matches_palette(t.preset_colors()));
+        if is_preset_or_legacy {
+            config.apply_theme_preset(config.theme);
+        } else {
+            let preset = config.theme.preset_colors();
+            config.bg_color = loaded_bg.unwrap_or(preset.0);
+            config.title_color = loaded_title.unwrap_or(preset.1);
+            config.artist_color = loaded_artist.unwrap_or(preset.2);
+            config.accent_color = loaded_accent.unwrap_or(preset.3);
         }
-        config
+        let custom_family = has_font_family
+            && font_valid
+            && !config.font_family.eq_ignore_ascii_case(LEGACY_DEFAULT_FONT_FAMILY)
+            && FontPreset::from_family(&config.font_family).is_none();
+        if !custom_family {
+            config.font_family = config.font.family().to_owned();
+        }
+        if legacy_portrait && !has_card_style {
+            config.card_style = CardStyle::Portrait;
+        }
+        (config, legacy_portrait)
     }
 }
 
@@ -326,4 +656,67 @@ pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
 
 pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
     if let Err(err) = write_keys(pairs) { crate::log(format_args!("WARN saving config.ini: {err}")); }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ini_preserves_line_numbers_and_last_assignment() {
+        let mut warnings = Vec::new();
+        let (c, migrate) = Config::parse("\u{feff}x=37\r\n; comment\r\nx=-42\r\nbogus\r\nunknown=x\r\nwidth=480\r\nwidth=no\r\npreferred_app=foo\r\npreferred_app=  ", |w| warnings.push(w.to_string()));
+        assert_eq!((c.x, c.width, c.preferred_app), (-42, Config::default().width, None));
+        assert!(!migrate);
+        assert_eq!(warnings, [
+            "WARN config.ini line 4: expected key=value",
+            "WARN config.ini line 5: unknown key unknown",
+            "WARN config.ini line 7: invalid width; using default",
+        ]);
+    }
+
+    #[test]
+    fn palette_distinguishes_old_presets_from_custom_overrides() {
+        let preset = Theme::Paper.preset_colors();
+        for (colors, expected) in [
+            ("", preset),
+            ("artist_color=#8A8A93", preset),
+            ("bg_color=#18191B", preset),
+            ("bg_color=#141416\ntitle_color=#FFFFFF\nartist_color=#8A8A93\naccent_color=#F2F2F4", preset),
+            ("bg_color=#010203", (0x010203, preset.1, preset.2, preset.3)),
+            ("bg_color=#010203\ntitle_color=#020304\nartist_color=#030405\naccent_color=#040506", (0x010203, 0x020304, 0x030405, 0x040506)),
+        ] {
+            let (c, _) = Config::parse(&format!("theme=paper\n{colors}"), |_| {});
+            assert_eq!((c.bg_color, c.title_color, c.artist_color, c.accent_color), expected);
+        }
+        let mut warnings = Vec::new();
+        let (c, _) = Config::parse("theme=paper\nbg_color=#010203\nbg_color=invalid", |w| warnings.push(w.to_string()));
+        assert_eq!(warnings, ["WARN config.ini line 3: invalid bg_color; using default"]);
+        assert_eq!(c.bg_color, preset.0);
+    }
+
+    #[test]
+    fn portrait_migration_respects_explicit_card_style_and_last_dock_mode() {
+        for (text, dock, style, migrate) in [
+            ("dock_mode=portrait", DockMode::Floating, CardStyle::Portrait, true),
+            ("card_style=horizontal\ndock_mode=portrait", DockMode::Floating, CardStyle::Horizontal, true),
+            ("dock_mode=portrait\ndock_mode=mini_left", DockMode::MiniLeft, CardStyle::Horizontal, false),
+        ] {
+            let (c, rewrite) = Config::parse(text, |_| {});
+            assert_eq!((c.dock_mode, c.card_style, rewrite), (dock, style, migrate));
+        }
+    }
+
+    #[test]
+    fn font_family_requires_a_valid_preset_to_keep_custom_text() {
+        for (text, family) in [
+            ("font=plex\nfont_family=Microsoft YaHei UI", "IBM Plex Sans"),
+            ("font=inter\nfont_family=Consolas", "Inter"),
+            ("font=inter\nfont_family=思源宋体", "思源宋体"),
+            ("font=bogus\nfont_family=Custom", SEGOE_PRESET_FAMILY),
+        ] {
+            let (c, _) = Config::parse(text, |_| {});
+            assert_eq!(c.effective_font_family(), family);
+        }
+    }
 }

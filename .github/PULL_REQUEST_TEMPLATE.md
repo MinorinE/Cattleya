@@ -10,7 +10,7 @@ Closes #
 
 ## How was it verified? / 如何验证的
 
-- [ ] Built through `windows-latest` with static CRT and the produced `floatune.exe` actually runs
+- [ ] Built through `windows-latest` with static CRT and the produced `cattleya.exe` actually runs
 - [ ] Checked at 100 % / 150 % / 200 % DPI
 - [ ] Idle CPU still returns to `0.000 %` after playback stops
 - [ ] No new third-party crate (`Cargo.toml` dependency list unchanged)
