@@ -485,7 +485,8 @@ impl Ui {
         }
         for (row, _, r) in self.rows(self.page) {
             let k = row.key;
-            if k.dim(&self.draft) {
+            // Dock-page dimming shows relevance, not a disabled editing target.
+            if row.page != Dock.row().page && k.dim(&self.draft) {
                 continue;
             }
             match row.kind {

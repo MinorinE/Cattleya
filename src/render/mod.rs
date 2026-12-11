@@ -1477,35 +1477,6 @@ impl Renderer {
         self.icon_family
     }
 
-    pub(crate) unsafe fn snapshot_rect(&self, src: RECT) -> Result<Image> {
-        let dib = self.dib.as_ref().ok_or(E_FAIL)?;
-        let x0 = src.left.clamp(0, dib.size.cx);
-        let y0 = src.top.clamp(0, dib.size.cy);
-        let x1 = src.right.clamp(x0, dib.size.cx);
-        let y1 = src.bottom.clamp(y0, dib.size.cy);
-        let w = (x1 - x0) as usize;
-        let h = (y1 - y0) as usize;
-        if w == 0 || h == 0 {
-            return Err(Error::new(E_INVALIDARG, "Empty snapshot rect"));
-        }
-        let count = w.checked_mul(h).ok_or(E_OUTOFMEMORY)?;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(count)
-            .map_err(|_| Error::from(E_OUTOFMEMORY))?;
-        let stride = dib.size.cx as usize;
-        let all = std::slice::from_raw_parts(dib.pixels, stride * dib.size.cy as usize);
-        for y in y0 as usize..y1 as usize {
-            let row = &all[y * stride + x0 as usize..y * stride + x1 as usize];
-            pixels.extend_from_slice(row);
-        }
-        Ok(Image {
-            w: w as u32,
-            h: h as u32,
-            pixels,
-        })
-    }
-
     #[allow(clippy::too_many_arguments)]
     pub(crate) unsafe fn preview(
         &mut self,

@@ -44,6 +44,14 @@ mod tests {
 }
 
 use super::*;
+pub(super) fn stage_for(mode: DockMode) -> usize {
+    match mode {
+        DockMode::Floating => 0,
+        DockMode::MiniLeft | DockMode::MiniRight => 1,
+        DockMode::Island | DockMode::IslandTop => 2,
+    }
+}
+
 pub(super) unsafe fn draw(
     g: &mut Canvas,
     surf: &mut Surface<'_>,
@@ -65,11 +73,13 @@ pub(super) unsafe fn draw(
     }
     let expanded = u.stage_mode == 0;
     let mut c = u.draft.clone();
-    c.dock_mode = match u.stage_mode {
-        1 => DockMode::MiniRight,
-        2 => DockMode::Island,
-        _ => DockMode::Floating,
-    };
+    if stage_for(c.dock_mode) != u.stage_mode {
+        c.dock_mode = match u.stage_mode {
+            1 => DockMode::MiniRight,
+            2 => DockMode::Island,
+            _ => DockMode::Floating,
+        };
+    }
     let m = u.anim(Motion::Stage, flag(expanded), 32., flag(expanded));
     let card = card_rect(&c, m, 1.);
     let goal = fit_scale(
@@ -116,7 +126,7 @@ pub(super) unsafe fn draw(
         let y = preview_area.y * g.s + (preview_area.h * g.s - h) / 2.;
         let (_, current) = crate::smtc::latest_snapshot();
         let mut preview_media = sample.clone();
-        if u.alternate_cover && !u.closing {
+        if u.alternate_cover {
             preview_media.cover_bytes = alternate.clone();
             preview_media.cover_hash = 2;
         } else if let Some(current) = current.as_ref().filter(|m| !m.cover_bytes.is_empty()) {

@@ -43,12 +43,6 @@ const WIN: u32 = widgets::PALETTE.bg;
 const RAIL: u32 = widgets::PALETTE.panel;
 const WHITE: u32 = widgets::PALETTE.hi;
 const PAGES: [&str; 7] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源"];
-const FULL: Box2 = Box2 {
-    x: 0.,
-    y: 0.,
-    w: 860.,
-    h: 620.,
-};
 const MIN_WINDOW_WIDTH: i32 = 780;
 const MIN_WINDOW_HEIGHT: i32 = 560;
 const TITLE_HEIGHT: f32 = 44.;
@@ -78,10 +72,6 @@ fn mix(a: f32, b: f32, t: f32) -> f32 {
     } else {
         a + (b - a) * t
     }
-}
-fn smooth(t: f32) -> f32 {
-    let v = t.clamp(0., 1.);
-    v * v * (3. - 2. * v)
 }
 fn flag(v: bool) -> f32 {
     if v {
@@ -188,6 +178,23 @@ struct Tween {
     start: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct Fade {
+    start: Instant,
+    from: u8,
+    to: u8,
+}
+
+impl Fade {
+    fn alpha(self, now: Instant) -> u8 {
+        let opening = self.to == 255;
+        let duration = if opening { 0.140 } else { 0.110 };
+        let t = (now.saturating_duration_since(self.start).as_secs_f32() / duration).min(1.);
+        let value = mix(self.from as f32, self.to as f32, 1. - (1. - t) * (1. - t));
+        if opening { value.floor() as u8 } else { value.ceil() as u8 }
+    }
+}
+
 struct Ui {
     tweens: HashMap<Motion, Tween>,
     defaults: Config,
@@ -222,10 +229,7 @@ struct Ui {
     popup_open: bool,
     editing: Option<Key>,
     springs: HashMap<Motion, Spring>,
-    u: Spring,
-    closing: bool,
-    origin: Box2,
-    far: bool,
+    fade: Option<Fade>,
     pulses: HashMap<Key, Instant>,
     hint: Option<Instant>,
     moving: bool,
@@ -244,7 +248,7 @@ impl Ui {
             scroll: 0.,
             scroll_goal: 0.,
             scroll_until: None,
-            stage_mode: 0,
+            stage_mode: preview::stage_for(c.dock_mode),
             resize_preview: None,
             base: c.clone(),
             preview_style: c.card_style,
@@ -270,10 +274,7 @@ impl Ui {
             popup_open: false,
             editing: None,
             springs: HashMap::new(),
-            u: Spring::fixed(0., now),
-            closing: false,
-            origin: FULL,
-            far: false,
+            fade: None,
             pulses: HashMap::new(),
             hint: None,
             moving: false,
@@ -318,6 +319,9 @@ impl Ui {
             self.scroll_goal = 0.;
             self.old_page = self.page;
             self.page = page;
+            if page == Dock.row().page {
+                self.stage_mode = preview::stage_for(self.draft.dock_mode);
+            }
             self.manual = None;
             self.preview_mini = false;
             self.springs
@@ -331,6 +335,11 @@ impl Ui {
             .cloned()
             .unwrap_or_else(|| k.value(&self.draft))
     }
+    fn fade_to(&mut self, to: u8) {
+        let start = Instant::now();
+        let from = self.fade.map_or(255, |f| f.alpha(start));
+        self.fade = Some(Fade { start, from, to });
+    }
     fn restart_preview(&mut self) {
         self.springs
             .insert(Motion::Preview, Spring::fixed(0., Instant::now()));
@@ -340,6 +349,12 @@ impl Ui {
         let prev_font = self.draft.effective_font_family().to_owned();
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
+            self.stage_mode = match k {
+                Style => 0,
+                Mini | MiniScale => 1,
+                IslandWidth => 2,
+                _ => preview::stage_for(self.draft.dock_mode),
+            };
             if k == ThemeKey {
                 for ck in [Bg, TitleColor, ArtistColor, Accent] {
                     self.raw.remove(&ck);
@@ -608,8 +623,7 @@ struct Graphics {
     dib: Dib,
     sample: MediaSnapshot,
     alternate: std::sync::Arc<[u8]>,
-    desktop: Option<Image>,
-    transition: Option<Image>,
+    has_frame: bool,
     font_check: Option<(String, (String, bool))>,
 }
 impl Graphics {
@@ -646,111 +660,29 @@ impl Graphics {
                 [244, 189, 130],
                 [63, 44, 71],
             ]),
-            desktop: None,
-            transition: None,
+            has_frame: false,
             font_check: None,
         })
     }
-    unsafe fn capture(&mut self, src: RECT) {
-        self.desktop = crate::RENDERER.with(|r| {
-            r.try_borrow().ok().and_then(|v| {
-                v.as_ref().and_then(|card| match card.snapshot_rect(src) {
-                    Ok(bitmap) => Some(bitmap),
-                    Err(e) => {
-                        crate::log(format_args!("WARN settings handoff bitmap: {e}"));
-                        None
-                    }
-                })
-            })
-        });
-    }
-    unsafe fn capture_transition(&mut self, u: &mut Ui) -> Result<()> {
-        self.transition = None;
-        let w = self.dib.size.cx as u32;
-        let h = self.dib.size.cy as u32;
-        let len = w as usize * h as usize;
-        let mut pixels = Vec::new();
-        pixels
-            .try_reserve_exact(len)
-            .map_err(|_| Error::from(E_OUTOFMEMORY))?;
-        pixels.resize(len, 0);
-        let mut snapshot = Image { w, h, pixels };
-        u.now = Instant::now();
+    unsafe fn draw(&mut self, u: &mut Ui) -> Result<()> {
+        let clip = u.bounds.physical(self.canvas.s);
+        let radius = 16. * self.canvas.s;
+        let mut surf = Surface::new(&mut self.dib);
+        u.moving = false;
         Self::scene(
-            &mut Surface::from_image(&mut snapshot),
+            &mut surf,
             &mut self.canvas,
             &self.sample,
             &self.alternate,
             &mut self.font_check,
             u,
         )?;
-        self.transition = Some(snapshot);
-        Ok(())
-    }
-    unsafe fn draw(&mut self, u: &mut Ui, opening_frame: bool) -> Result<u8> {
-        if self.transition.is_none() && (u.u.value < 1. || u.closing) {
-            self.capture_transition(u)?;
-        }
-        u.now = Instant::now();
-        u.moving = false;
-        if !opening_frame {
-            u.moving =
-                u.u.update(flag(!u.closing), if u.closing { 26. } else { 20. }, u.now);
-        }
-        let t = u.u.value;
-        let shell = u.origin.lerp(u.bounds, t);
-        let rad = mix(
-            u.base
-                .corner_radius
-                .min(u.origin.w / 2.)
-                .min(u.origin.h / 2.),
-            16.,
-            t,
-        )
-        .min(shell.w / 2.)
-        .min(shell.h / 2.);
-        let s = self.canvas.s;
-        let clip = shell.physical(s);
-        let mut surf = Surface::new(&mut self.dib);
-        surf.set_clip(clip);
-        let mut alpha = 255;
-        if t >= 1. && !u.closing {
-            self.transition = None;
-            self.desktop = None;
-            Self::scene(
-                &mut surf,
-                &mut self.canvas,
-                &self.sample,
-                &self.alternate,
-                &mut self.font_check,
-                u,
-            )?;
-        } else {
-            surf.clear();
-            let image_bounds =
-                |img: &Image| crate::render::rect(0., 0., img.w as f32, img.h as f32);
-            let desktop = self.desktop.as_ref().filter(|_| !u.far);
-            let handoff = smooth(t / 0.36);
-            // The exact desktop pixels sit below the fading settings snapshot.
-            if let Some(img) = desktop.filter(|_| handoff < 1.) {
-                surf.blit_image_rect(img, image_bounds(img), clip, 1.);
-            }
-            let snapshot = self.transition.as_ref().ok_or(E_FAIL)?;
-            let opacity = if desktop.is_some() { handoff } else { 1. };
-            surf.blit_image_rect(snapshot, image_bounds(snapshot), clip, opacity);
-            if desktop.is_none() {
-                alpha = (255. * smooth(t)).round() as u8;
-            }
-            if t == 0. && u.closing {
-                self.transition = None;
-                self.desktop = None;
-            }
-        }
         surf.reset_transform();
         surf.set_opacity(1.);
-        surf.mask_rounded_corners(clip, rad * s);
-        surf.stroke_rounded_rect(clip, rad * s, widgets::PALETTE.line, smooth(t / 0.24));
-        Ok(alpha)
+        surf.mask_rounded_corners(clip, radius);
+        surf.stroke_rounded_rect(clip, radius, widgets::PALETTE.line, 1.);
+        self.has_frame = true;
+        Ok(())
     }
     #[allow(clippy::too_many_arguments)]
     unsafe fn scene(
@@ -1046,7 +978,7 @@ impl Drop for EditFont {
     }
 }
 struct Page {
-    moved: Cell<bool>,
+    dirty: Cell<bool>,
     hwnd: HWND,
     main: HWND,
     ui: RefCell<Ui>,
@@ -1063,7 +995,7 @@ struct Page {
     programmatic: Cell<bool>,
     painting: Cell<bool>,
 }
-unsafe fn desktop(main: HWND) -> Result<(RECT, RECT)> {
+unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     let mut bounds = RECT::default();
     GetWindowRect(main, &mut bounds)?;
     let m = crate::MORPH.get();
@@ -1081,13 +1013,14 @@ unsafe fn desktop(main: HWND) -> Result<(RECT, RECT)> {
         top: bounds.top.saturating_add(local.top),
         bottom: bounds.top.saturating_add(local.bottom),
     };
-    Ok((screen, local))
+    Ok(screen)
 }
 impl Page {
     fn edit(&self, want: Key) -> Option<HWND> {
         self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
     }
     unsafe fn request(&self) {
+        self.dirty.set(true);
         // Input updates state immediately; an already scheduled animation frame can paint it.
         if !self.painting.get()
             && (self.animation_at.get().is_some_and(|at| at > Instant::now())
@@ -1137,7 +1070,6 @@ impl Page {
             // A lost software target can be rebuilt without invalidating edits.
             let recovery = (|| -> Result<()> {
                 self.rebuild_graphics(self.scale.get(), self.client_size()?)?;
-                self.anchor()?;
                 self.frame(false)
             })();
             if let Err(e) = recovery {
@@ -1149,10 +1081,7 @@ impl Page {
     }
 
     unsafe fn rebuild_graphics(&self, scale: f32, size: SIZE) -> Result<()> {
-        let mut next = Graphics::new(scale, size)?;
-        let mut current = self.graphics.borrow_mut();
-        next.transition = current.transition.take();
-        *current = next;
+        *self.graphics.borrow_mut() = Graphics::new(scale, size)?;
         Ok(())
     }
 
@@ -1195,35 +1124,6 @@ impl Page {
             cy: r.bottom.max(1),
         })
     }
-    unsafe fn anchor(&self) -> Result<()> {
-        let (screen, src) = desktop(self.main)?;
-        let mut bounds = RECT::default();
-        GetWindowRect(self.hwnd, &mut bounds)?;
-        let s = self.scale.get();
-        let bounds_ui = self.ui.borrow().bounds;
-        let w = ((screen.right as f64 - screen.left as f64) as f32 / s).clamp(1., bounds_ui.w);
-        let h = ((screen.bottom as f64 - screen.top as f64) as f32 / s).clamp(1., bounds_ui.h);
-        let x = (screen.left as f64 - bounds.left as f64) as f32 / s;
-        let y = (screen.top as f64 - bounds.top as f64) as f32 / s;
-        let origin = area(
-            x.clamp(0., bounds_ui.w - w),
-            y.clamp(0., bounds_ui.h - h),
-            w,
-            h,
-        );
-        {
-            let mut u = self.ui.borrow_mut();
-            u.origin = origin;
-            u.far = x + w <= 0.
-                || x >= bounds_ui.w
-                || y + h <= 0.
-                || y >= bounds_ui.h
-                || self.moved.get()
-                    && (x < 0. || y < 0. || x + w > bounds_ui.w || y + h > bounds_ui.h);
-        }
-        self.graphics.borrow_mut().capture(src);
-        Ok(())
-    }
     unsafe fn new_font(&self) -> Result<()> {
         let font = CreateFontW(
             -(13. * self.scale.get()).round() as i32,
@@ -1255,7 +1155,6 @@ impl Page {
     unsafe fn composite_edit(&self, dib: &Dib) {
         let key = {
             let u = self.ui.borrow();
-            if u.u.value < 1. || u.closing { return; }
             u.editing
         };
         let Some(key) = key else { return; };
@@ -1304,6 +1203,7 @@ impl Page {
             let size = self.client_size()?;
             if size.cx != gfx.dib.size.cx || size.cy != gfx.dib.size.cy {
                 gfx.dib = Dib::new(size)?;
+                gfx.has_frame = false;
             }
             self.ui.borrow_mut().bounds = area(
                 0.,
@@ -1311,9 +1211,24 @@ impl Page {
                 size.cx as f32 / self.scale.get(),
                 size.cy as f32 / self.scale.get(),
             );
-            let (alpha, animation, pending, done) = {
+            let (alpha, animation, pending, done, redrawn) = {
                 let mut u = self.ui.borrow_mut();
-                let alpha = gfx.draw(&mut u, first)?;
+                u.now = Instant::now();
+                let redrawn = !gfx.has_frame || u.fade.is_none();
+                if redrawn {
+                    gfx.draw(&mut u)?;
+                    self.dirty.set(false);
+                }
+                if first {
+                    // Start the clock after the full-size first frame is ready.
+                    u.now = Instant::now();
+                    u.fade = Some(Fade { start: u.now, from: 0, to: 255 });
+                }
+                let alpha = u.fade.map_or(255, |f| f.alpha(u.now));
+                let done = u.fade.is_some_and(|f| f.to == 0) && alpha == 0;
+                if alpha == 255 && u.fade.is_some_and(|f| f.to == 255) {
+                    u.fade = None;
+                }
                 let pending = u
                     .hint
                     .into_iter()
@@ -1328,13 +1243,16 @@ impl Page {
                     .chain(u.cancel_armed)
                     .filter(|end| *end > u.now)
                     .min();
-                let animation = u.moving.then(|| {
+                let active = !done && (u.fade.is_some() || u.moving || self.dirty.get());
+                let animation = active.then(|| {
                     let mode = crate::CONFIG.with(|c| c.borrow().fps_mode);
                     u.now + crate::animation_interval(mode, self.refresh_hz.get(), true)
                 });
-                (alpha, animation, pending, u.closing && u.u.value == 0.)
+                (alpha, animation, pending, done, redrawn)
             };
-            self.composite_edit(&gfx.dib);
+            if redrawn {
+                self.composite_edit(&gfx.dib);
+            }
             gfx.dib.present_alpha(self.hwnd, alpha)?;
             Ok((animation, pending, done))
         })();
@@ -1363,7 +1281,7 @@ impl Page {
         }
     }
     unsafe fn close(&self) {
-        if self.ui.borrow().closing {
+        if self.ui.borrow().fade.is_some_and(|f| f.to == 0) {
             return;
         }
         self.blur();
@@ -1373,7 +1291,7 @@ impl Page {
             u.raw.clear();
             u.popup_open = false;
             u.popup = None;
-            u.closing = true;
+            u.fade_to(0);
             u.pressed = None;
             u.base.clone()
         };
@@ -1383,12 +1301,6 @@ impl Page {
                 card.finish_theme_preview(&base, live_media.as_ref());
             }
         });
-        // Refresh the hidden surface once so a saved dock/DPI/size change becomes the return target.
-        HIDDEN.set(false);
-        crate::warn("refresh return card", crate::redraw(self.main));
-        HIDDEN.set(true);
-        crate::warn("settings return anchor", self.anchor());
-        crate::warn("pause hidden card", crate::redraw(self.main));
         self.request();
     }
     unsafe fn show_edit(&self, k: Key) -> Result<()> {
@@ -1397,7 +1309,7 @@ impl Page {
         };
         let (value, r) = {
             let mut u = self.ui.borrow_mut();
-            if u.u.value < 1. || u.closing {
+            if u.fade.is_some() {
                 return Ok(());
             }
             u.editing = Some(k);
@@ -1579,6 +1491,7 @@ impl Page {
                         copy_field(&mut u.draft, &defaults, r.key);
                         u.raw.remove(&r.key);
                     }
+                    u.stage_mode = preview::stage_for(u.draft.dock_mode);
                     u.reset_armed = None;
                     u.error = u.invalid(self.main_dpi());
                 } else {
@@ -1624,7 +1537,7 @@ impl Page {
         let s = self.scale.get();
         let x = l.0 as i16 as f32 / s;
         let y = (l.0 >> 16) as i16 as f32 / s;
-        if self.ui.borrow().u.value < 1. || self.ui.borrow().closing {
+        if self.ui.borrow().fade.is_some() {
             return;
         }
         let hit = self.ui.borrow().hit(x, y);
@@ -1707,7 +1620,7 @@ impl Page {
             }
             return true;
         }
-        if self.ui.borrow().u.value < 1. || self.ui.borrow().closing {
+        if self.ui.borrow().fade.is_some() {
             return true;
         }
         if alt && (49..49 + self.ui.borrow().page_count()).contains(&v) {
@@ -1916,9 +1829,8 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
     if let Some(p) = page() {
         {
             let mut u = p.ui.borrow_mut();
-            if u.closing {
-                u.closing = false;
-                u.far = false;
+            if u.fade.is_some_and(|f| f.to == 0) {
+                u.fade_to(255);
             }
         }
         let _ = ShowWindow(p.hwnd, SW_RESTORE);
@@ -1941,7 +1853,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         }
         CLASS_INSTANCE.set(Some(instance));
     }
-    let (screen, _) = desktop(main)?;
+    let screen = card_screen_rect(main)?;
     let work = crate::monitor_bounds(main)?.rcWork;
     let config = crate::CONFIG.with(|slot| slot.borrow().clone());
     let s = GetDpiForWindow(main) as f32 / 96.;
@@ -2012,7 +1924,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         });
         let s = GetDpiForWindow(hwnd) as f32 / 96.;
         let p = Rc::new(Page {
-            moved: Cell::new(false),
+            dirty: Cell::new(false),
             hwnd,
             main,
             edits,
@@ -2037,7 +1949,6 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         });
         PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
         p.new_font()?;
-        p.anchor()?;
         p.frame(true)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         HIDDEN.set(true);
@@ -2046,7 +1957,6 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         crate::warn("pause hidden card", crate::redraw(main));
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
-        p.request();
         crate::log(format_args!("Settings opened"));
         Ok(())
     })();
@@ -2136,7 +2046,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 x: l.0 as i16 as i32,
                 y: (l.0 >> 16) as i16 as i32,
             };
-            if ScreenToClient(hwnd, &mut pos).as_bool() {
+            if p.ui.try_borrow().is_ok_and(|u| u.fade.is_none())
+                && ScreenToClient(hwnd, &mut pos).as_bool()
+            {
                 let s = p.scale.get();
                 let (x, y) = (pos.x as f32 / s, pos.y as f32 / s);
                 let mut bounds = RECT::default();
@@ -2162,12 +2074,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     };
                     return LRESULT(hit as isize);
                 }
-                if p.ui
-                    .try_borrow()
-                    .is_ok_and(|u| u.u.value == 1. && !u.closing)
-                    && y < TITLE_HEIGHT
-                    && x < width - 168.
-                {
+                if y < TITLE_HEIGHT && x < width - 168. {
                     return LRESULT(HTCAPTION as isize);
                 }
             }
@@ -2217,7 +2124,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             p.resize_modal.set(false);
             p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
             crate::warn("stop resize timer", p.clock(0).and_then(|_| p.sync_timer()));
-            p.moved.set(true);
             p.ui.borrow_mut().resize_preview = None;
             let mut rect = RECT::default();
             if GetWindowRect(hwnd, &mut rect).is_ok() {
@@ -2299,7 +2205,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     )?;
                     p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
                     p.new_font()?;
-                    p.anchor()?;
                     p.request();
                     Ok(())
                 })();
@@ -2334,6 +2239,43 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn fade_uses_fixed_deadlines_and_can_reverse_without_a_jump() {
+        let start = Instant::now();
+        let open = Fade { start, from: 0, to: 255 };
+        let mid = start + Duration::from_millis(70);
+        assert_eq!(open.alpha(start), 0);
+        assert_eq!(open.alpha(mid), 191);
+        assert_eq!(open.alpha(start + Duration::from_millis(140)), 255);
+        let close = Fade { start: mid, from: open.alpha(mid), to: 0 };
+        assert_eq!(close.alpha(mid), open.alpha(mid));
+        assert!(close.alpha(mid + Duration::from_millis(109)) > 0);
+        assert_eq!(close.alpha(mid + Duration::from_millis(110)), 0);
+    }
+
+    #[test]
+    fn dock_edits_resync_the_stage_without_overwriting_the_selected_dock() {
+        let mut u = Ui::new(Config::default());
+        u.change_page(Dock.row().page);
+        for (i, stage) in [0, 2, 1, 1, 2].into_iter().enumerate() {
+            u.stage_mode = (stage + 1) % 3; // manual preview override
+            u.set(Dock, i.to_string());
+            assert_eq!(u.stage_mode, stage);
+            assert_eq!(u.draft.dock_mode, MODES[i]);
+            assert_eq!(Mini.dim(&u.draft), stage != 1);
+            assert_eq!(MiniScale.dim(&u.draft), stage != 1);
+            assert_eq!(IslandWidth.dim(&u.draft), stage != 2);
+            assert_eq!(Snap.dim(&u.draft), stage == 2);
+        }
+        assert!(u.targets().iter().any(|(hit, _)| *hit == Hit::Field(MiniScale)));
+        for (key, value, stage) in [(Mini, "1", 1), (Style, "1", 0),
+            (MiniScale, "1.10", 1), (IslandWidth, "240", 2)] {
+            u.set(key, value.to_owned());
+            assert_eq!(u.stage_mode, stage);
+            assert_eq!(u.draft.dock_mode, DockMode::IslandTop);
+        }
+    }
 
     #[test]
     fn settings_animation_respects_refresh_rate_and_caps() {

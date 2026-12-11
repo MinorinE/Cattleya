@@ -296,6 +296,8 @@ impl Key {
     }
     pub(super) fn dim(self, c: &Config) -> bool {
         match self {
+            Mini | MiniScale => !c.dock_mode.is_mini(),
+            Snap => matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
             IslandWidth => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
