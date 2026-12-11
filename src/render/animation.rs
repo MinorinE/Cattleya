@@ -49,7 +49,169 @@ pub(crate) enum Pace {
     Progress,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Layers {
+    pub shape: f32,
+    pub info: f32,
+    pub controls: f32,
+    pub mini: f32,
+}
+
+impl Layers {
+    fn fixed(open: bool) -> Self {
+        let v = if open { 1.0 } else { 0.0 };
+        Self { shape: v, info: v, controls: v, mini: 1.0 - v }
+    }
+}
+
+fn cubic(t: f32, a: f32, b: f32) -> f32 {
+    let s = 1.0 - t;
+    3.0 * s * t * (s * a + t * b) + t * t * t
+}
+
+fn parameter(x: f32, a: f32, b: f32) -> f32 {
+    if x <= 0.0 || x >= 1.0 { return x.clamp(0.0, 1.0); }
+    let (mut lo, mut hi) = (0.0, 1.0);
+    for _ in 0..20 {
+        let t = (lo + hi) * 0.5;
+        if cubic(t, a, b) < x { lo = t; } else { hi = t; }
+    }
+    (lo + hi) * 0.5
+}
+
+pub(super) fn shape_ease(x: f32) -> f32 { cubic(parameter(x, 0.3, 0.4), 1.0, 1.0) }
+fn ease_in(x: f32) -> f32 { cubic(parameter(x, 0.0, 0.58), 0.0, 1.0) }
+
+pub(super) struct Handoff {
+    from: Layers,
+    open: bool,
+    start: Instant,
+    duration: f32,
+    shape_delay: f32,
+    info_delay: f32,
+    end: f32,
+}
+
+impl Handoff {
+    pub fn fixed(open: bool, now: Instant) -> Self {
+        Self { from: Layers::fixed(open), open, start: now, duration: 0.0, shape_delay: 0.0, info_delay: 0.0, end: 0.0 }
+    }
+
+    pub fn finish(&self) -> Instant { self.start + std::time::Duration::from_secs_f32(self.end / 1000.0) }
+
+    fn sample(&self, ms: f32) -> Layers {
+        if ms >= self.end { return Layers::fixed(self.open); }
+        let stage = |delay: f32, duration: f32| ((ms - delay) / duration).clamp(0.0, 1.0);
+        let f = self.from;
+        let to = Layers::fixed(self.open);
+        let mix = super::layout::lerp;
+        let shape = mix(f.shape, to.shape, shape_ease(stage(self.shape_delay, self.duration)));
+        let (info, controls, mini) = if self.open {
+            (mix(f.info, 1.0, ease_in(stage(self.info_delay, 120.0))),
+             mix(f.controls, 1.0, ease_in(stage(self.info_delay + 50.0, 140.0))),
+             f.mini * (1.0 - stage(0.0, 120.0)))
+        } else {
+            let fade = 1.0 - stage(0.0, 90.0);
+            (f.info * fade, f.controls * fade, mix(f.mini, 1.0, ease_in(stage(self.end - 120.0, 120.0))))
+        };
+        Layers { shape, info, controls, mini }
+    }
+
+    pub fn update(&mut self, open: bool, now: Instant) -> (Layers, bool) {
+        let ms = now.duration_since(self.start).as_secs_f64() * 1000.0;
+        let ms = ms as f32;
+        let frame = self.sample(ms);
+        if open == self.open { return (frame, ms < self.end); }
+        let reversed = ms < self.end;
+        self.from = frame;
+        self.start = now;
+        self.open = open;
+        let distance = (Layers::fixed(open).shape - frame.shape).abs();
+        self.duration = (280.0 * distance).max(120.0);
+        self.shape_delay = if !open && (frame.info > 0.0 || frame.controls > 0.0) { 90.0 } else { 0.0 };
+        self.info_delay = if open && reversed {
+            // Invert E_shape at the fraction still needed to reach 68% geometry.
+            let needed = ((0.68 - frame.shape) / distance.max(f32::EPSILON)).clamp(0.0, 1.0);
+            self.duration * cubic(parameter(needed, 1.0, 1.0), 0.3, 0.4)
+        } else { 190.0 };
+        self.end = self.shape_delay + self.duration;
+        if open { self.end = self.end.max(self.info_delay + 190.0); }
+        if frame == Layers::fixed(open) { self.end = 0.0; }
+        (frame, self.end > 0.0)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::Duration;
+
+    #[test]
+    fn opening_layers_use_independent_deadlines() {
+        let now = Instant::now();
+        let mut h = Handoff::fixed(false, now);
+        h.update(true, now);
+        assert_eq!(h.sample(60.0).mini, 0.5);
+        assert_eq!(h.sample(120.0).mini, 0.0);
+        assert_eq!(h.sample(190.0).info, 0.0);
+        assert!(h.sample(240.0).info > 0.5);
+        assert_eq!(h.sample(240.0).controls, 0.0);
+        assert_eq!(h.sample(280.0).shape, 1.0);
+        assert_eq!(h.sample(310.0).info, 1.0);
+        assert!(h.sample(379.0).controls < 1.0);
+        assert_eq!(h.update(true, now + Duration::from_millis(380)), (Layers::fixed(true), false));
+    }
+
+    #[test]
+    fn closing_waits_for_content_and_finishes_at_370() {
+        let now = Instant::now();
+        let mut h = Handoff::fixed(true, now);
+        h.update(false, now);
+        assert_eq!(h.sample(45.0), Layers { shape: 1.0, info: 0.5, controls: 0.5, mini: 0.0 });
+        assert_eq!(h.sample(90.0).shape, 1.0);
+        assert_eq!(h.sample(90.0).controls, 0.0);
+        assert_eq!(h.sample(250.0).mini, 0.0);
+        assert!(h.sample(310.0).mini > 0.5);
+        assert_eq!(h.update(false, now + Duration::from_millis(370)), (Layers::fixed(false), false));
+    }
+
+    #[test]
+    fn interrupted_opening_only_waits_for_visible_content() {
+        let now = Instant::now();
+        for ms in [12, 180, 210, 260, 340] {
+            let mut h = Handoff::fixed(false, now);
+            h.update(true, now);
+            let frame = h.sample(ms as f32);
+            assert_eq!(h.update(false, now + Duration::from_millis(ms)).0, frame);
+            if ms < 190 { assert!(h.sample(1.0).shape < frame.shape); }
+            else {
+                assert_eq!(h.sample(45.0).info, frame.info * 0.5);
+                assert_eq!(h.sample(90.0).shape, frame.shape);
+            }
+            assert_eq!(h.duration, (280.0 * frame.shape).max(120.0));
+        }
+    }
+
+    #[test]
+    fn rapid_reversals_preserve_all_layers_and_restart_at_threshold() {
+        let now = Instant::now();
+        let mut h = Handoff::fixed(true, now);
+        h.update(false, now);
+        for (ms, open) in [(220, true), (240, false), (253, true), (289, false), (311, true)] {
+            let t = now + Duration::from_millis(ms);
+            let previous = h.update(!open, t).0;
+            assert_eq!(h.update(open, t).0, previous);
+            assert_eq!(h.sample(0.0), previous);
+            if open && previous.shape < 0.68 {
+                assert!((h.sample(h.info_delay).shape - 0.68).abs() < 0.0001);
+            }
+        }
+        assert_eq!(h.update(true, now + Duration::from_secs(1)), (Layers::fixed(true), false));
+    }
+}
+
 pub(super) struct Animation {
+    pub(super) layers: Option<Layers>,
     last_sample: Instant,
     text: Option<(String, String)>,
     text_start: Option<Instant>,
@@ -80,6 +242,7 @@ impl Animation {
         let now = Instant::now();
         let fixed = |v| Spring::fixed(v, now);
         Self {
+            layers: None,
             last_sample: now,
             text: None,
             text_start: None,
@@ -117,6 +280,7 @@ impl Animation {
         let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
         let visible = super::layout::smooth((morph - 0.60) / 0.40) > 0.001
             || (island && 1.0 - super::layout::smooth(morph / 0.30) > 0.001);
+        let visible = self.layers.map_or(visible, |layers| layers.info > 0.0);
         if let Some(m) = media {
             if !self.text.as_ref().is_some_and(|(title, artist)| title == &m.title && artist == &m.artist) {
                 self.text_start = (visible && self.text.is_some()).then_some(now);

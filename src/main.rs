@@ -284,9 +284,33 @@ const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 #[derive(Default)]
 struct DockInteraction {
     inside:bool, hover_expanded:bool, transition:Option<Instant>,
+    pinned: bool, peek_end: Option<Instant>,
     peek:f32, last_tick:Option<Instant>, counting:bool,
     track:Option<(String,String,String)>, initialized:bool,
 }
+#[cfg(test)]
+mod peek_tests {
+    use super::*;
+
+    #[test]
+    fn mini_peek_expires_at_deadline_or_yields_to_hover_or_pin() {
+        let c = config::Config { dock_mode: DockMode::MiniRight, ..Default::default() };
+        let now = Instant::now();
+        let end = now + Duration::from_millis(2080);
+        for (hover, pin) in [(false, false), (true, false), (false, true)] {
+            let mut dock = DockInteraction { peek: 1.7, peek_end: Some(end), ..Default::default() };
+            assert_eq!(dock.advance(&c, false, 1.0, now), (true, Some(end)));
+            dock.pinned = pin;
+            if hover || pin {
+                assert_eq!(dock.advance(&c, hover, 1.0, now), (true, None));
+                assert_eq!(dock.advance(&c, hover, 1.0, end), (true, None));
+            }
+            dock.pinned = false;
+            assert_eq!(dock.advance(&c, false, 1.0, end), (false, None));
+        }
+    }
+}
+
 impl DockInteraction {
     fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,Option<Instant>) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
@@ -299,6 +323,15 @@ impl DockInteraction {
             return (true, None);
         }
         if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
+        if c.dock_mode.is_mini() {
+            self.inside = inside;
+            self.hover_expanded = inside;
+            self.transition = None;
+            if inside || self.pinned || self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
+            if self.peek == 0.0 { self.peek_end = None; }
+            return (inside || self.pinned || self.peek > 0.0, self.peek_end);
+        }
+        self.peek_end = None;
         if self.counting && m >= 0.95 {self.peek=(self.peek-elapsed).max(0.0);}
         if inside!=self.inside {
             self.inside=inside;
@@ -461,7 +494,12 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let mut cursor=POINT::default();
     let inside=!config.dock_mode.is_free() && !config.click_through &&
         GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
-        contains(&config,render::effective_scale(&config, dpi),cursor.x,cursor.y);
+        {
+            let scale = render::effective_scale(&config, dpi);
+            contains(&config, scale, cursor.x, cursor.y) || (config.dock_mode.is_mini()
+                && DOCK.with(|slot| slot.borrow().inside)
+                && render::contains(&config, 0.0, scale, cursor.x, cursor.y))
+        };
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
         let mut track = TRACKMOUSEEVENT {
             cbSize: std::mem::size_of::<TRACKMOUSEEVENT>() as u32,
@@ -486,6 +524,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
                     if state.initialized && !config.dock_mode.is_free() && config.peek_on_track_change {
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
+                        state.peek_end=None;
                     }
                     state.track=Some((snapshot.app.clone(),snapshot.title.clone(),snapshot.artist.clone()));
                 }
@@ -503,6 +542,16 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         if let Some(renderer) = state.as_mut() {
             let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
+            if config.dock_mode.is_mini() && frame.is_ok() {
+                let end = DOCK.with(|slot| {
+                    let mut dock = slot.borrow_mut();
+                    if dock.peek <= 0.0 || dock.peek_end.is_some() { return None; }
+                    let end = renderer.open_at().max(Instant::now()) + Duration::from_secs_f32(dock.peek);
+                    dock.peek_end = Some(end);
+                    Some(end)
+                });
+                if end.is_some() { sync_dock_timer(hwnd, end)?; }
+            }
             let previous_morph = MORPH.replace(renderer.morph());
             if config.dock_mode.is_mini() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
                 sync_audio();
@@ -1043,6 +1092,10 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
         for (id, label, enabled) in [(5, w!("窗口置顶"), topmost), (6, w!("全屏时自动隐藏"), hide)] {
             AppendMenuW(popup, MF_STRING | if enabled { MF_CHECKED } else { MF_UNCHECKED }, id, label)?;
         }
+        if mode.is_mini() {
+            let pinned = DOCK.with(|slot| slot.borrow().pinned);
+            AppendMenuW(popup, MF_STRING | if pinned { MF_CHECKED } else { MF_UNCHECKED }, 7, w!("固定展开"))?;
+        }
         let check = if locked { MF_CHECKED } else { MF_UNCHECKED };
         AppendMenuW(popup, MF_STRING | check, 2, w!("锁定鼠标穿透"))?;
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -1053,6 +1106,10 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
     let _ = PostMessageW(hwnd, WM_NULL, WPARAM(0), LPARAM(0));
     DestroyMenu(popup)?;
     match choice? {
+        7 => {
+            DOCK.with(|slot| { let mut dock = slot.borrow_mut(); dock.pinned = !dock.pinned; });
+            redraw(hwnd)?;
+        }
         4 => settings::open(hwnd)?,
         id @ 10..=14=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
@@ -1077,6 +1134,9 @@ unsafe fn menu(hwnd: HWND) -> Result<()> {
             }
             DOCK.with(|slot| {
                 let mut dock = slot.borrow_mut();
+                dock.pinned = false;
+                dock.peek_end = None;
+                dock.peek = 0.0;
                 dock.hover_expanded = false;
                 dock.transition = None;
                 dock.inside = false;

@@ -718,8 +718,8 @@ impl Cache {
         );
         let bounds = rect(plate.left + ox, plate.top + oy, plate.right + ox, plate.bottom + oy);
         surf.set_clip(bounds);
-        let ac = 1.0 - smooth(m / 0.30);
-        let ae = smooth((m - 0.60) / 0.40);
+        let ac = a.layers.map_or_else(|| 1.0 - smooth(m / 0.30), |l| l.mini);
+        let ae = a.layers.map_or_else(|| smooth((m - 0.60) / 0.40), |l| l.info);
         let portrait = c.card_style == CardStyle::Portrait;
         let title_h = ((if portrait { portrait::TITLE_SIZE } else { c.title_size }) * 1.4).ceil() * s;
         let title = media.map_or("Floatune", |m| m.title.as_str());
@@ -749,7 +749,7 @@ impl Cache {
             surf.stroke_rounded_rect_width(plate, radius, tokens.ln.rgb, tokens.ln.alpha, stroke_width);
         }
 
-        let slot = geometry(c, m.max(0.60));
+        let slot = geometry(c, if c.dock_mode.is_mini() { 1.0 } else { m.max(0.60) });
         let (lw, lh) = canvas_size(c);
         let expanded_cover = match c.card_style {
             CardStyle::Horizontal => 72.0,
@@ -765,7 +765,7 @@ impl Cache {
         let mini_details = mini_plate.as_ref().map(|_| mini::Shape::new(c,
             rect(folded_bounds.left + ox, folded_bounds.top + oy, folded_bounds.right + ox, folded_bounds.bottom + oy), s));
         let (x0, y0, d0, r0) = if let Some(shape) = &mini_cover {
-            let (tile, r) = shape.cover();
+            let (tile, r) = shape.container();
             (tile.left / s, tile.top / s, (tile.right - tile.left) / s, r / s)
         } else {
             match c.dock_mode {
@@ -774,7 +774,7 @@ impl Cache {
                 _ => (8.0, (lh - 40.0) * 0.5, 40.0, 10.0),
             }
         };
-        let q = (m / 0.60).clamp(0.0, 1.0);
+        let q = if c.dock_mode.is_mini() { m } else { (m / 0.60).clamp(0.0, 1.0) };
         let cover_px = |v: f32| {
             let px = v * s;
             if island_top || portrait || mini_cover.is_some() { px } else { px.round() }
@@ -783,14 +783,18 @@ impl Cache {
         let top = cover_px(lerp(y0, slot.oy + 12.0 * slot.k, q));
         let side = cover_px(lerp(d0, expanded_cover * slot.k, q));
         let r = (lerp(r0, expanded_radius, q) * s).min(side * 0.5);
+        let inset = if c.dock_mode.is_mini() && c.mini_style == MiniStyle::Vinyl {
+            side * 0.31 * (1.0 - q)
+        } else { 0.0 };
+        let (pad, top, side, r) = (pad + inset, top + inset, side - 2.0 * inset, (r - inset).max(0.0));
         let tile = rect(pad, top, pad + side, top + side);
         let stroke_width = if portrait { s * slot.k } else { 1.0 };
         let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
         if let Some(shape) = &mini_details {
             if ac > 0.001 { shape.grooves(surf, ac); }
         }
-        let rotation = if m == 0.0 {
-            mini_cover.as_ref().zip(a.mini).map_or(0.0, |(shape, frame)| shape.cover_angle(frame))
+        let rotation = if c.dock_mode.is_mini() {
+            a.mini.map_or(0.0, |frame| mini::Shape::new(c, folded_bounds, s).cover_angle(frame))
         } else {
             0.0
         };
@@ -878,7 +882,8 @@ impl Cache {
             }
         }
         let result = if ae > 0.001 {
-            let transform = (g.k, ox + g.ox * s, oy + g.oy * s);
+            let content = if c.dock_mode.is_mini() { &slot } else { &g };
+            let transform = (content.k, ox + content.ox * s, oy + content.oy * s);
             surf.set_transform(transform.0, transform.1, transform.2);
             surf.set_opacity(ae);
             match c.card_style {
@@ -1110,6 +1115,7 @@ fn draw_controls(
     (k, ox, oy): (f32, f32, f32),
     buttons: impl Iterator<Item = (usize, (ControlButton, RectF))>,
 ) {
+    if let Some(layers) = a.layers { surf.set_opacity(layers.controls); }
     for (i, (button, area)) in buttons {
         let hv = a.hover[i].value;
         let down = a.press[i].value;
@@ -1373,6 +1379,7 @@ pub(crate) struct Renderer {
     animation: Animation,
     mini: mini::Motion,
     mini_stamp: Option<mini::Stamp>,
+    handoff: animation::Handoff,
     morph: Spring,
     theme: ThemeAnimator,
     cache: Cache,
@@ -1405,6 +1412,7 @@ impl Renderer {
             animation: Animation::new(),
             mini: mini::Motion::new(Instant::now()),
             mini_stamp: None,
+            handoff: animation::Handoff::fixed(initial == 1.0, Instant::now()),
             morph: Spring::fixed(initial, Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::new(),
@@ -1417,11 +1425,14 @@ impl Renderer {
         })
     }
 
+    pub fn open_at(&self) -> Instant { self.handoff.finish() }
+
     pub fn morph(&self) -> f32 {
         self.morph.value
     }
 
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
+        self.handoff = animation::Handoff::fixed(expanded, Instant::now());
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
         self.cache.clear_static_base();
     }
@@ -1667,7 +1678,13 @@ impl Renderer {
         let target = self.cache.target_theme(c);
         let theme_moving = self.theme.update(target, now);
         let tokens = self.theme.tokens();
-        let moving = if c.dock_mode.is_free() {
+        self.animation.layers = None;
+        let moving = if c.dock_mode.is_mini() {
+            let (layers, active) = self.handoff.update(expanded, now);
+            self.animation.layers = Some(layers);
+            self.morph.value = layers.shape;
+            active
+        } else if c.dock_mode.is_free() {
             self.morph = Spring::fixed(1.0, now);
             false
         } else {
@@ -1679,6 +1696,7 @@ impl Renderer {
         };
         let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
         let pace = if folded {
+            self.animation.reset_text();
             let pace = self.mini.update(c, media, now);
             if theme_moving || cover_moving { Pace::Mini } else { pace }
         } else {

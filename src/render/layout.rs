@@ -49,7 +49,7 @@ pub(super) fn canvas_size(c: &Config) -> (f32, f32) {
     let (w, h) = expanded_size(c);
     match c.dock_mode {
         DockMode::Island | DockMode::IslandTop => (w.max(island_width(c)), h),
-        DockMode::MiniLeft | DockMode::MiniRight => (w, h.max(mini::size(c.mini_style).1)),
+        DockMode::MiniLeft | DockMode::MiniRight => (w + 24.0, h.max(mini::size(c.mini_style).1)),
         DockMode::Floating => (w, h),
     }
 }
@@ -104,7 +104,7 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
     let (w, h) = expanded_size(c);
     let (canvas_w, canvas_h) = canvas_size(c);
     let pill_w = island_width(c);
-    let left = if c.dock_mode == IslandTop { (canvas_w - w) * 0.5 } else { 0.0 };
+    let left = if c.dock_mode == IslandTop { (canvas_w - w) * 0.5 } else if c.dock_mode == MiniLeft { 24.0 } else { 0.0 };
     let top = (canvas_h - h) * 0.5;
     let expanded_rect = rect(left, top, left + w, top + h);
     let (mini_w, mini_h) = mini::size(c.mini_style);
@@ -113,7 +113,7 @@ pub(super) fn geometry(c: &Config, m: f32) -> Geometry {
         Island => rect(0.0, h - PILL_HEIGHT, pill_w, h),
         IslandTop => rect((canvas_w - pill_w) * 0.5, 0.0, (canvas_w + pill_w) * 0.5, 36.0),
         MiniLeft => rect(0.0, mini_top, mini_w, mini_top + mini_h),
-        MiniRight => rect(w - mini_w, mini_top, w, mini_top + mini_h),
+        MiniRight => rect(canvas_w - mini_w, mini_top, canvas_w, mini_top + mini_h),
         Floating => rect(0.0, 0.0, w, h),
     };
     let card = rect(
@@ -215,7 +215,7 @@ pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<C
         return None;
     }
     let scale = effective_scale(c, dpi);
-    let g = geometry(c, m);
+    let g = geometry(c, if c.dock_mode.is_mini() { 1.0 } else { m });
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
     match c.card_style {
         CardStyle::Horizontal => hit_horizontal(scaled_size(expanded_size(c), scale), scale, x, y),

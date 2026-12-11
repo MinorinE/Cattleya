@@ -184,7 +184,7 @@ macro_rules! row {
         }
     };
 }
-const ROWS: [Row; 35] = [
+const ROWS: &[Row] = &[
     row!(Width, "画布宽度", 0, 0, 1, Number),
     row!(Height, "画布高度", 0, 0, 2, Number),
     row!(Radius, "圆角", 0, 1, 0, Slider(0., 48., 1.)),

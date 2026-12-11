@@ -35,7 +35,7 @@ impl Tween {
     fn value(self, now: Instant, seconds: f32) -> f32 {
         let x = (now.duration_since(self.start).as_secs_f32() / seconds).clamp(0.0, 1.0);
         if seconds == 0.4 {
-            lerp(self.from, self.to, arm_ease(x))
+            lerp(self.from, self.to, super::animation::shape_ease(x))
         } else {
             lerp(self.from, self.to, smooth(x))
         }
@@ -54,21 +54,11 @@ impl Tween {
     }
 }
 
-fn arm_ease(x: f32) -> f32 {
-    if x == 0.0 || x == 1.0 { return x; }
-    let (mut lo, mut hi) = (0.0, 1.0);
-    for _ in 0..16 {
-        let t = (lo + hi) * 0.5;
-        let s = 1.0 - t;
-        let bx = 0.9 * s * s * t + 1.2 * s * t * t + t * t * t;
-        if bx < x { lo = t; } else { hi = t; }
-    }
-    1.0 - (1.0 - (lo + hi) * 0.5).powi(3)
-}
 
 pub(super) struct Motion {
     angle: f32,
     last_spin: Option<Instant>,
+    ramp_start: Option<Instant>,
     arm: Tween,
     ring: Tween,
     style: Option<MiniStyle>,
@@ -104,6 +94,7 @@ impl Motion {
         Self {
             angle: 0.0,
             last_spin: None,
+            ramp_start: None,
             arm: Tween::fixed(30.0, now),
             ring: Tween::fixed(0.4, now),
             style: None,
@@ -117,14 +108,25 @@ impl Motion {
     pub(super) fn stop(&mut self, now: Instant) {
         self.spin(false, now);
         self.style = None;
+        self.ramp_start = Some(now);
     }
 
     pub(super) fn frame(&self) -> Frame { self.frame }
 
     fn spin(&mut self, spinning: bool, now: Instant) {
         if let Some(last) = self.last_spin {
-            self.angle = (self.angle + now.duration_since(last).as_secs_f32() * (TAU / 10.0)) % TAU;
+            let elapsed = if let Some(start) = self.ramp_start {
+                // Integral of the velocity ramp from zero to one over 200 ms.
+                let travel = |t: Instant| {
+                    let x = t.saturating_duration_since(start).as_secs_f32();
+                    if x < 0.2 { 2.5 * x * x } else { x - 0.1 }
+                };
+                travel(now) - travel(last)
+            } else { now.duration_since(last).as_secs_f32() };
+            self.angle = (self.angle + elapsed * (TAU / 10.0)) % TAU;
         }
+        if self.last_spin.is_none() && spinning && self.ramp_start.is_some() { self.ramp_start = Some(now); }
+        if self.ramp_start.is_some_and(|t| now.duration_since(t).as_millis() >= 200) { self.ramp_start = None; }
         self.last_spin = spinning.then_some(now);
     }
 
@@ -307,6 +309,10 @@ impl Shape {
         (self.tile(x, y, d), r * self.s)
     }
 
+    pub(super) fn container(&self) -> (RectF, f32) {
+        if self.style == MiniStyle::Vinyl { (self.tile(6.0, 8.0, 48.0), 24.0 * self.s) } else { self.cover() }
+    }
+
     pub(super) fn cover_angle(&self, frame: Frame) -> f32 {
         if matches!(self.style, MiniStyle::HalfDisc | MiniStyle::Vinyl) {
             frame.angle * self.direction()
@@ -356,17 +362,7 @@ impl Shape {
             let d = self.distance(x, y, radii);
             (0.5 - d).clamp(0.0, 1.0) - (-0.5 - d).clamp(0.0, 1.0)
         };
-        let accent = |x| {
-            if self.style == MiniStyle::Tab {
-                (radii.0 + 0.5 - self.outer_x(x)).clamp(0.0, 1.0) * (1.0 - smooth(m / 0.30))
-            } else {
-                0.0
-            }
-        };
-        surf.shade(self.bounds, tokens.ln.rgb, |x, y| stroke(x, y) * (1.0 - accent(x)) * tokens.ln.alpha);
-        if self.style == MiniStyle::Tab {
-            surf.shade(self.bounds, tokens.ac, |x, y| stroke(x, y) * accent(x));
-        }
+        surf.shade(self.bounds, tokens.ln.rgb, |x, y| stroke(x, y) * tokens.ln.alpha);
     }
 
     pub(super) fn grooves(&self, surf: &mut Surface<'_>, alpha: f32) {
@@ -394,7 +390,14 @@ impl Shape {
                 self.hole(surf, tokens, 30.0, 32.0, alpha);
                 self.arm(surf, tokens.ac, frame.arm, alpha);
             }
-            MiniStyle::Tab => (),
+            MiniStyle::Tab => {
+                let radii = self.radii(0.0, 0.0);
+                surf.shade(self.bounds, tokens.ac, |x, y| {
+                    let d = self.distance(x, y, radii);
+                    let edge = (0.5 - d).clamp(0.0, 1.0) - (-0.5 - d).clamp(0.0, 1.0);
+                    alpha * edge * (radii.0 + 0.5 - self.outer_x(x)).clamp(0.0, 1.0)
+                });
+            }
         }
     }
 
@@ -486,6 +489,32 @@ mod tests {
                         assert_eq!(contains(&left, 0.0, scale, x, y),
                             contains(&right, 0.0, scale, canvas.cx - 1 - x, y));
                     }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn resumed_disc_accelerates_for_two_hundred_ms() {
+        let now = Instant::now();
+        let mut motion = Motion::new(now);
+        motion.stop(now);
+        motion.spin(true, now);
+        for (ms, travel) in [(100, 0.025), (200, 0.1), (300, 0.2)] {
+            motion.spin(true, now + Duration::from_millis(ms));
+            assert!((motion.angle - TAU * travel / 10.0).abs() < 1e-6);
+        }
+    }
+
+    #[test]
+    fn open_margin_is_mirrored_throughout_the_shape_track() {
+        for dock_mode in [DockMode::MiniLeft, DockMode::MiniRight] {
+            let c = Config { dock_mode, ..Default::default() };
+            for scale in [0.75, 1.0, 1.5] {
+                for progress in [0.0, 0.5, 1.0] {
+                    let r = card_rect(&c, progress, scale);
+                    let margin = if dock_mode == DockMode::MiniLeft { r.left } else { physical_size(&c, scale).cx - r.right };
+                    assert!((margin as f32 - 24.0 * scale * progress).abs() <= 1.0);
                 }
             }
         }

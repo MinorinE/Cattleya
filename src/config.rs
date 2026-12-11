@@ -64,7 +64,7 @@ edge_snap_distance=24
 island_offset_x=12
 island_offset_y=6
 peek_on_track_change=true
-peek_duration_sec=3.5
+peek_duration_sec=1.7
 
 # 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）
 preferred_app=
@@ -317,7 +317,7 @@ impl Default for Config {
             island_offset_x: 12,
             island_offset_y: 6,
             peek_on_track_change: true,
-            peek_duration_sec: 3.5,
+            peek_duration_sec: 1.7,
             preferred_app: None,
             fallback_any_player: true,
             click_through: false,
