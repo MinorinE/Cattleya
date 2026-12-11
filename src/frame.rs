@@ -57,7 +57,11 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             return Ok(());
         };
         if let Some(renderer) = state.as_mut() {
-            let frame = renderer.paint(hwnd, &config, dpi, media.as_deref(), expanded, HOVER.get(), PRESS.get());
+            let preview = settings::preview_page();
+            // On the docking page leave the island/Mini folded for its own live preview.
+            let show_main = expanded || (!crate::interaction::is_dragging() && preview.is_some_and(|page| page != 1));
+            let shown = settings::media_for_card(media.as_deref(), preview.is_some());
+            let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, HOVER.get(), PRESS.get());
             if config.dock_mode.is_mini() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
                 if end.is_some() { sync_dock_timer(hwnd, end)?; }

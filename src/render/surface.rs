@@ -85,6 +85,10 @@ impl Dib {
     }
 
     pub(crate) unsafe fn present_alpha(&self, hwnd: HWND, alpha: u8) -> Result<()> {
+        self.present_at(hwnd, alpha, None)
+    }
+
+    pub(super) unsafe fn present_at(&self, hwnd: HWND, alpha: u8, at: Option<&POINT>) -> Result<()> {
         let screen = GetDC(None);
         if screen.is_invalid() {
             return Err(Error::from_win32());
@@ -98,7 +102,7 @@ impl Dib {
         let result = UpdateLayeredWindow(
             hwnd,
             screen,
-            None,
+            at.map(std::ptr::from_ref),
             Some(&self.size),
             self.dc,
             Some(&POINT::default()),

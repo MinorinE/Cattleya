@@ -1,7 +1,7 @@
 use super::animation::Animation;
 use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic, horizontal_progress_bounds};
 use super::cover::CoverId;
-use super::layout::{buttons, expanded_size, geometry, mini_scale_ratio, scaled_size};
+use super::layout::{buttons, expanded_size, geometry, scaled_size};
 use super::surface;
 use super::text::Fonts;
 use super::{card_rect, portrait, rect, Cache, RectF, Surface, ThemePalette};
@@ -23,7 +23,9 @@ struct AppearanceKey {
     dock_mode: DockMode,
     card_style: CardStyle,
     mini_style: MiniStyle,
-    mini_scale_ratio_bits: u32,
+    card_scale_bits: u32,
+    island_scale_bits: u32,
+    mini_scale_bits: u32,
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
@@ -42,7 +44,9 @@ impl AppearanceKey {
             dock_mode: c.dock_mode,
             card_style: c.card_style,
             mini_style: c.mini_style,
-            mini_scale_ratio_bits: mini_scale_ratio(c).to_bits(),
+            card_scale_bits: c.card_scale.to_bits(),
+            island_scale_bits: c.island_scale.to_bits(),
+            mini_scale_bits: c.mini_scale.to_bits(),
             corner_radius_bits: c.corner_radius.to_bits(),
             palette,
             bg_alpha: c.bg_alpha,
@@ -176,7 +180,7 @@ fn dynamic_clears_corners(
                     transform,
                 );
             let controls_ok = !controls_dynamic
-                || (c.bg_alpha > 0 && buttons(size, s).all(|(_, (_, area))| {
+                || (c.bg_alpha > 0 && buttons(size, s, c.corner_radius).all(|(_, (_, area))| {
                     rect_clears_card_corners(area, bounds, radius, island_top, transform)
                 }));
             spectrum_ok && bar_ok && controls_ok
@@ -210,7 +214,7 @@ impl Cache {
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
 
-        let g = geometry(c, 1.0);
+        let g = geometry(c, 1.0, s);
         let island_top = c.dock_mode == DockMode::IslandTop;
         let radius = g.r_bottom * s;
         let card = card_rect(c, 1.0, s);
@@ -329,15 +333,16 @@ mod tests {
     use super::*;
 
     #[test]
-    fn appearance_tracks_all_fourteen_effective_inputs() {
+    fn appearance_tracks_geometry_scales_and_visual_inputs() {
         let c = Config::default();
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 13] = [
+        let edits: [fn(&mut Config); 15] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
+            |c| c.card_scale += 0.1, |c| c.island_scale += 0.1,
             |c| c.corner_radius += 1.0, |c| c.bg_alpha ^= 1, |c| c.title_size += 1.0,
             |c| c.artist_size += 1.0, |c| c.spectrum_enabled = !c.spectrum_enabled,
             |c| c.progress_enabled = !c.progress_enabled,

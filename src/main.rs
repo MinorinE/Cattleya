@@ -118,7 +118,7 @@ unsafe fn run() -> Result<()> {
     let module = GetModuleHandleW(None)?;
     let instance = HINSTANCE::from(module);
     let cursor = LoadCursorW(None, IDC_ARROW)?;
-    let config = config::Config::load();
+    let config = with_system_autostart(config::Config::load());
     CONFIG.with(|slot| *slot.borrow_mut() = config.clone());
     let class_name = w!("CattleyaWindowClass");
     let class = WNDCLASSW {
@@ -158,10 +158,10 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     let scale=dpi as f32/96.0;
     SetWindowPos(hwnd,None,(config.x as f32*scale).round() as i32,(config.y as f32*scale).round() as i32,
         0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;
-    position(hwnd,config,true)?;
     let initial=if config.dock_mode.is_free() {1.0} else {0.0};
     let renderer = render::Renderer::new(initial)?;
     MORPH.set(initial);
+    position(hwnd,config,true)?;
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
     let _hooks = desktop::install_event_hooks();
@@ -225,8 +225,16 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
     Ok(())
 }
 
+fn with_system_autostart(mut c: config::Config) -> config::Config {
+    match desktop::autostart_enabled() {
+        Ok(enabled) => c.autostart = enabled,
+        Err(err) => log(format_args!("WARN reading autostart: {err}")),
+    }
+    c
+}
+
 unsafe fn reload(hwnd: HWND) -> Result<()> {
-    let loaded = config::Config::load();
+    let loaded = with_system_autostart(config::Config::load());
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.
     settings::sync_external();
@@ -248,9 +256,10 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     let dock_changed = c.dock_mode != old.dock_mode;
     let moved = (c.x, c.y) != (old.x, old.y);
     let geometry = moved || dock_changed
-        || (c.width, c.height, c.ui_scale, c.card_style) != (old.width, old.height, old.ui_scale, old.card_style)
+        || (c.width, c.height, c.card_scale, c.card_style) != (old.width, old.height, old.card_scale, old.card_style)
         || (c.mini_style, c.mini_scale) != (old.mini_style, old.mini_scale)
-        || (c.island_width, c.island_offset_x, c.island_offset_y) != (old.island_width, old.island_offset_x, old.island_offset_y);
+        || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
+            != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
     if geometry || c.click_through != old.click_through {
         interaction::discard_pointer(hwnd);
     }

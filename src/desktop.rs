@@ -7,15 +7,18 @@ use crate::{
     log, reload, render::{self, Pace}, reposition_dock, set_click_through, settings, smtc,
     sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
 };
-use std::cell::Cell;
+use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path};
 use windows::{
-    core::{w, Error, Result, PWSTR},
+    core::{w, Error, Result, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
+        System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
+            REG_SZ, RRF_RT_REG_SZ},
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::GetDpiForWindow,
@@ -24,6 +27,59 @@ use windows::{
         },
     },
 };
+
+const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
+const RUN_NAME: PCWSTR = w!("Cattleya");
+
+fn autostart_command(exe: &Path) -> Vec<u16> {
+    std::iter::once(b'"' as u16).chain(exe.as_os_str().encode_wide())
+        .chain([b'"' as u16, 0]).collect()
+}
+
+pub(crate) fn autostart_enabled() -> io::Result<bool> {
+    let expected = autostart_command(&std::env::current_exe()?);
+    let mut data = vec![0u16; expected.len()];
+    let mut bytes = (data.len() * 2) as u32;
+    let status = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None,
+            Some(data.as_mut_ptr().cast()), Some(&mut bytes))
+    };
+    match status {
+        ERROR_SUCCESS => Ok(bytes as usize == expected.len() * 2 && data == expected),
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE => Ok(false),
+        err => Err(io::Error::from_raw_os_error(err.0 as i32)),
+    }
+}
+
+pub(crate) fn set_autostart(enabled: bool) -> io::Result<()> {
+    let status = if enabled {
+        let command = autostart_command(&std::env::current_exe()?);
+        unsafe {
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0,
+                Some(command.as_ptr().cast()), (command.len() * 2) as u32)
+        }
+    } else {
+        unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME) }
+    };
+    if status == ERROR_SUCCESS
+        || (!enabled && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
+        Ok(())
+    } else {
+        Err(io::Error::from_raw_os_error(status.0 as i32))
+    }
+}
+
+#[cfg(test)]
+mod autostart_tests {
+    use super::*;
+
+    #[test]
+    fn quotes_unicode_executable_and_terminates_reg_sz() {
+        let path = Path::new(r"C:\音乐 播放\cattleya.exe");
+        let expected: Vec<u16> = "\"C:\\音乐 播放\\cattleya.exe\"\0".encode_utf16().collect();
+        assert_eq!(autostart_command(path), expected);
+    }
+}
 
 pub(crate) const WM_APP_SYNC_FOREGROUND: u32 = WM_APP + 5;
 pub(crate) const WM_APP_TRAY: u32 = WM_APP + 3;

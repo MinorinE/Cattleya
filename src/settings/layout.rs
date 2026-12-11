@@ -391,16 +391,16 @@ mod tests {
                 }
             };
 
-            u.page = Key::UiScale.row().page;
+            u.page = Key::CardScale.row().page;
             u.scroll = 11.4;
-            let (_, r) = u.boxes(Key::UiScale);
+            let (_, r) = u.boxes(Key::CardScale);
             let s = slider_rects(r);
             let track = s.track.physical(scale);
             for (x, expected) in [(track.left, 0.), (track.right, 1.)] {
                 assert_eq!(s.fraction_at_pixel(x as i32, scale), expected);
-                check(&u, Hit::Field(Key::UiScale), s.knob(expected, 5.5));
+                check(&u, Hit::Field(Key::CardScale), s.knob(expected, 5.5));
             }
-            check(&u, Hit::Readout(Key::UiScale), s.readout);
+            check(&u, Hit::Readout(Key::CardScale), s.readout);
             let seg = segments(Key::ThemeKey, u.boxes(Key::ThemeKey).1);
             check(&u, Hit::Segment(Key::ThemeKey, 1), seg[1]);
 

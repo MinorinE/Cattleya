@@ -1,6 +1,6 @@
 use super::animation::Animation;
 use super::card::{draw_controls, CONTROL_ORDER};
-use super::layout::{lerp, ControlButton, ControlHit};
+use super::layout::{cover_radius, lerp, ControlButton, ControlHit, COVER_INSET};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_text, Fonts};
 use super::theme::ThemePalette;
@@ -12,9 +12,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 pub(super) const WIDTH: f32 = 192.0;
 pub(super) const HEIGHT: f32 = 296.0;
-pub(super) const RADIUS: f32 = 18.0;
-pub(super) const COVER_SIZE: f32 = 168.0;
-pub(super) const COVER_RADIUS: f32 = 6.0;
+pub(super) const COVER_SIZE: f32 = WIDTH - COVER_INSET * 2.0;
 pub(super) const TITLE_SIZE: f32 = 16.0;
 pub(super) const ARTIST_SIZE: f32 = 12.0;
 
@@ -101,8 +99,8 @@ impl Cache {
         include_dynamic: bool,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-        let tile = area(12.0, 12.0, 12.0 + COVER_SIZE, 12.0 + COVER_SIZE);
-        let radius = COVER_RADIUS * s;
+        let tile = area(COVER_INSET, COVER_INSET, COVER_INSET + COVER_SIZE, COVER_INSET + COVER_SIZE);
+        let radius = cover_radius(c, COVER_SIZE) * s;
         let shade_top = tile.bottom - 40.0 * s;
         // Start the clip above the transparent stop so only its bottom corners affect the gradient.
         surf.fill_linear_gradient(
