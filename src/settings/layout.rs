@@ -413,7 +413,7 @@ mod tests {
             check(&u, Hit::Field(Key::Bg), u.edit_rect(Key::Bg));
             check(&u, Hit::ResetColor(Key::Bg), color.reset);
             u.open_color(Key::Bg);
-            check(&u, Hit::Preset(5), preset_rect(r, 5));
+            check(&u, Hit::Preset(5), preset_rect(u.boxes(Key::Bg).1, 5));
             u.popup_open = false;
             for i in 0..4 {
                 let id = Hit::Button(i);
