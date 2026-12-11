@@ -3,7 +3,6 @@
 pub(super) struct Grid {
     pub(super) columns: usize,
     pub(super) gap: f32,
-    pub(super) cell_width: f32,
 }
 
 pub(super) fn grid(content_width: f32) -> Grid {
@@ -15,11 +14,7 @@ pub(super) fn grid(content_width: f32) -> Grid {
         3
     };
     let gap = if columns == 1 { 0. } else { 32. };
-    Grid {
-        columns,
-        gap,
-        cell_width: (content_width - gap * (columns - 1) as f32) / columns as f32,
-    }
+    Grid { columns, gap }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -125,6 +120,14 @@ pub(super) fn segments(key: Key, field: Box2) -> Vec<Box2> {
     }
     boxes
 }
+pub(super) fn edit_box(k: Key, r: Box2) -> Box2 {
+    match k.row().kind {
+        Color => area(r.x + 32., r.y, 96., 30.),
+        Slider(..) => area(r.x + r.w - 84., r.y, 84., 30.),
+        _ => r,
+    }
+}
+
 impl Ui {
     pub(super) fn well(&self) -> Box2 {
         area(
@@ -234,12 +237,7 @@ impl Ui {
             .unwrap_or_default()
     }
     pub(super) fn edit_rect(&self, k: Key) -> Box2 {
-        let (_, r) = self.boxes(k);
-        match k.row().kind {
-            Color => area(r.x + 32., r.y, 96., 30.),
-            Slider(..) => area(r.x + r.w - 84., r.y, 84., 30.),
-            _ => r,
-        }
+        edit_box(k, self.boxes(k).1)
     }
     pub(super) fn scroll_limit(&self) -> f32 {
         let v = self.viewport();

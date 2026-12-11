@@ -147,8 +147,8 @@ pub(super) unsafe fn button(
     g.zoom(
         surf,
         1. - 0.03 * p,
-        r.x + r.w / 2. + g.dx,
-        r.y + r.h / 2. + g.dy,
+        r.x + r.w / 2.,
+        r.y + r.h / 2.,
     );
     let secondary = id == Hit::Button(1);
     let close = id == Hit::Close;
@@ -256,7 +256,7 @@ pub(super) unsafe fn row_draw(
             let (h, _, f) = effects(u, Hit::Swatch(k));
             g.fill(surf, sw, 6., color(&v).unwrap_or(0), 1.);
             g.stroke(surf, sw, 6., WHITE, 0.14 + 0.2 * h + 0.2 * f);
-            let edit = u.edit_rect(k);
+            let edit = layout::edit_box(k, r);
             field_box(g, surf, u, k, Hit::Field(k), edit);
             g.text(
                 surf,
@@ -314,7 +314,7 @@ pub(super) unsafe fn row_draw(
             if u.editing != Some(k) {
                 g.text(
                     surf,
-                    u.edit_rect(k),
+                    layout::edit_box(k, r),
                     &read,
                     6,
                     DWRITE_TEXT_ALIGNMENT_TRAILING,
@@ -452,80 +452,4 @@ pub(super) unsafe fn row_draw(
         g.stroke(surf, r.inset(-2.), 8., WHITE, 0.30 * pulse);
     }
     g.alpha = parent;
-}
-
-impl Ui {
-    pub(super) fn targets(&self) -> Vec<(Hit, Box2)> {
-        let mut out = Vec::new();
-        for id in (0..self.page_count()).map(Hit::Nav).chain([
-            Hit::Advanced,
-            Hit::Close,
-            Hit::PreviewCollapse,
-        ]) {
-            out.push((id, self.chrome(id)));
-        }
-        if !self.preview_collapsed {
-            for i in 0..3 {
-                out.push((Hit::Stage(i), self.chrome(Hit::Stage(i))));
-            }
-        }
-        for (row, _, r) in self.rows(self.page) {
-            let k = row.key;
-            // Dock-page dimming shows relevance, not a disabled editing target.
-            if row.page != Dock.row().page && k.dim(&self.draft) {
-                continue;
-            }
-            match row.kind {
-                Color => {
-                    out.push((Hit::Swatch(k), area(r.x, r.y, 22., 30.)));
-                    out.push((Hit::Field(k), self.edit_rect(k)));
-                    out.push((Hit::ResetColor(k), area(r.x + 136., r.y, 30., 30.)));
-                }
-                Segments => out.extend(
-                    layout::segments(k, r)
-                        .into_iter()
-                        .enumerate()
-                        .map(|(i, b)| (Hit::Segment(k, i), b)),
-                ),
-                Slider(..) => {
-                    out.push((Hit::Field(k), area(r.x, r.y, r.w - 90., 30.)));
-                    out.push((Hit::Readout(k), self.edit_rect(k)));
-                }
-                _ => out.push((Hit::Field(k), r)),
-            }
-        }
-        for id in [
-            Hit::Button(0),
-            Hit::Status,
-            Hit::Button(3),
-            Hit::Button(1),
-            Hit::Button(2),
-        ] {
-            out.push((id, self.chrome(id)));
-        }
-        if self.popup_open {
-            for i in 0..6 {
-                out.push((Hit::Preset(i), self.token_rect(i)));
-            }
-        }
-        out
-    }
-    pub(super) fn hit(&self, x: f32, y: f32) -> Option<Hit> {
-        self.targets()
-            .into_iter()
-            .rev()
-            .find(|(id, r)| {
-                r.at(x, y)
-                    && (!matches!(
-                        id,
-                        Hit::Segment(..)
-                            | Hit::Readout(_)
-                            | Hit::Field(_)
-                            | Hit::Swatch(_)
-                            | Hit::ResetColor(_)
-                            | Hit::Preset(_)
-                    ) || self.viewport().at(x, y))
-            })
-            .map(|(id, _)| id)
-    }
 }

@@ -274,15 +274,20 @@ static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
 // Guarded by the snapshot mutex, including updates that clear the snapshot.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
-pub(crate) fn latest_snapshot() -> (u64, Option<MediaSnapshot>) {
-    let (generation, snapshot) = shared_snapshot();
-    (generation, snapshot.as_deref().cloned())
-}
-
 pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
+    current_snapshot(shared, &GENERATION)
+}
+
+fn current_snapshot(shared: &Shared, generation: &AtomicU64) -> (u64, Option<Arc<MediaSnapshot>>) {
     let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    (GENERATION.load(Ordering::Relaxed), slot.clone())
+    (generation.load(Ordering::Relaxed), slot.clone())
+}
+
+fn publish_snapshot(shared: &Shared, generation: &AtomicU64, snapshot: Option<MediaSnapshot>) -> u64 {
+    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
+    *slot = snapshot.map(Arc::new);
+    generation.fetch_add(1, Ordering::Relaxed) + 1
 }
 
 pub(crate) fn log_update(generation: u64) {
@@ -543,11 +548,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     s.cover_bytes.len(), s.cover_hash, s.timeline, s.order,
                 ));
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
-                let generation = {
-                    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-                    *slot = snapshot.map(Arc::new);
-                    GENERATION.fetch_add(1, Ordering::Relaxed) + 1
-                };
+                let generation = publish_snapshot(&shared, &GENERATION, snapshot);
                 if !cancel.post_update(generation)? {
                     return Ok(());
                 }
@@ -693,4 +694,32 @@ fn format_of(bytes: &[u8]) -> &'static str {
     else if bytes.starts_with(b"II\x2a\0") || bytes.starts_with(b"MM\0\x2a") { "TIFF" }
     else if bytes.starts_with(b"\0\0\x01\0") { "ICO" }
     else { "unknown" }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn readers_share_a_publication_and_keep_it_after_clear() {
+        let slot = Arc::new(Mutex::new(None));
+        let generation = AtomicU64::new(0);
+        assert!(matches!(current_snapshot(&slot, &generation), (0, None)));
+
+        let snapshot = MediaSnapshot {
+            order: PlaybackOrder::default(), timeline: None, app: "player".into(), status: "Playing",
+            title: "song".into(), artist: String::new(), album: String::new(),
+            cover_bytes: Arc::from([1u8, 2, 3]), cover_hash: 1,
+        };
+        assert_eq!(publish_snapshot(&slot, &generation, Some(snapshot)), 1);
+        let first = current_snapshot(&slot, &generation);
+        let second = current_snapshot(&slot, &generation);
+        let ((1, Some(a)), (1, Some(b))) = (first, second) else { panic!("expected publication 1") };
+        assert!(Arc::ptr_eq(&a, &b));
+
+        assert_eq!(publish_snapshot(&slot, &generation, None), 2);
+        assert!(matches!(current_snapshot(&slot, &generation), (2, None)));
+        assert_eq!(a.title, "song");
+        assert_eq!(&*b.cover_bytes, &[1, 2, 3]);
+    }
 }

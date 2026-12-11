@@ -124,12 +124,12 @@ pub(super) unsafe fn draw(
         let h = (visible.bottom - visible.top) as f32;
         let x = preview_area.x * g.s + (preview_area.w * g.s - w) / 2.;
         let y = preview_area.y * g.s + (preview_area.h * g.s - h) / 2.;
-        let (_, current) = crate::smtc::latest_snapshot();
+        let (_, current) = crate::smtc::shared_snapshot();
         let mut preview_media = sample.clone();
         if u.alternate_cover {
             preview_media.cover_bytes = alternate.clone();
             preview_media.cover_hash = 2;
-        } else if let Some(current) = current.as_ref().filter(|m| !m.cover_bytes.is_empty()) {
+        } else if let Some(current) = current.as_deref().filter(|m| !m.cover_bytes.is_empty()) {
             preview_media.cover_bytes = current.cover_bytes.clone();
             preview_media.cover_hash = current.cover_hash;
         }
@@ -173,7 +173,7 @@ pub(super) unsafe fn draw(
                 m,
                 preview_dst,
                 &preview_media,
-                current.as_ref(),
+                current.as_deref(),
             )
         });
         surf.set_opacity(1.);
