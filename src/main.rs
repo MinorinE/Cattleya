@@ -705,6 +705,10 @@ pub(crate) unsafe fn resume_from_settings(hwnd: HWND) {
 }
 
 unsafe fn refresh_hz(hwnd: HWND) -> u32 {
+    monitor_refresh_hz(hwnd).clamp(60, 360)
+}
+
+unsafe fn monitor_refresh_hz(hwnd: HWND) -> u32 {
     let mut mi = MONITORINFOEXW::default();
     mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
     let mut dm = DEVMODEW::default();
@@ -715,7 +719,7 @@ unsafe fn refresh_hz(hwnd: HWND) -> u32 {
     if !found && !EnumDisplaySettingsW(PCWSTR::null(), ENUM_CURRENT_SETTINGS, &mut dm).as_bool() {
         return 60;
     }
-    if dm.dmDisplayFrequency > 1 { dm.dmDisplayFrequency.clamp(60, 360) } else { 60 }
+    if dm.dmDisplayFrequency > 1 { dm.dmDisplayFrequency } else { 60 }
 }
 
 struct FrameTimer { handle: HANDLE, high_res: bool }
@@ -737,7 +741,6 @@ impl Drop for FrameTimer {
 }
 
 fn frame_interval(pace: Pace) -> Option<Duration> {
-    use config::FpsMode::*;
     match pace {
         Pace::Idle => return None,
         Pace::Mini => return Some(render::MINI_PERIOD),
@@ -745,11 +748,17 @@ fn frame_interval(pace: Pace) -> Option<Duration> {
         _ => (),
     }
     let mode = CONFIG.with(|slot| slot.borrow().fps_mode);
-    Some(Duration::from_nanos(match (mode, pace) {
-        (Native, _) | (Adaptive, Pace::High) => 1_000_000_000 / u64::from(REFRESH_HZ.get()),
-        (Fps30, _) => 33_333_333,
+    Some(animation_interval(mode, REFRESH_HZ.get(), pace == Pace::High))
+}
+
+fn animation_interval(mode: config::FpsMode, hz: u32, adaptive_high: bool) -> Duration {
+    use config::FpsMode::*;
+    Duration::from_nanos(match mode {
+        Native => 1_000_000_000 / u64::from(hz),
+        Adaptive if adaptive_high => 1_000_000_000 / u64::from(hz),
+        Fps30 => 33_333_333,
         _ => 16_666_667,
-    }))
+    })
 }
 
 unsafe fn sync_dock_timer(hwnd: HWND, deadline: Option<Instant>) -> Result<()> {
@@ -798,9 +807,9 @@ unsafe fn modal<T>(hwnd: HWND, run: impl FnOnce() -> T) -> T {
 
 unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result<()> {
     let mut msg = MSG::default();
-    let mut period = None;
-    let mut next_deadline = Instant::now();
-    let mut armed = false;
+    let mut main_period = None;
+    let mut main_deadline = Instant::now();
+    let mut armed_for = None;
     FALLBACK_TIMER.set(timer.is_none());
     loop {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
@@ -811,42 +820,45 @@ unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result
         }
         sync_window_timer(hwnd)?;
         let interval = frame_interval(PACE.get());
-        if let (Some(clock), Some(step)) = (timer.as_ref(), interval) {
-            let now = Instant::now();
-            if period != interval {
-                next_deadline = now + step;
-                period = interval;
-                armed = false;
-            }
-            if !armed {
-                let due = -((next_deadline.saturating_duration_since(now).as_nanos() / 100) as i64).max(1);
-                if let Err(err) = SetWaitableTimer(clock.handle, &due, 0, None, None, false) {
-                    log(format_args!("WARN frame timer unavailable: {err}"));
-                    timer = None;
-                    FALLBACK_TIMER.set(true);
-                    continue;
-                }
-                armed = true;
-            }
-            let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
-            if wake == WAIT_OBJECT_0 {
-                armed = false;
-                warn("animation frame", redraw_frame(hwnd));
-                next_deadline += step;
-                let now = Instant::now();
-                if matches!(PACE.get(), Pace::Mini | Pace::Progress) || next_deadline <= now {
-                    next_deadline = now + step;
-                }
-            } else if wake.0 != WAIT_OBJECT_0.0 + 1 {
-                return Err(Error::from_win32());
-            }
-            continue;
+        if let Some(step) = interval.filter(|_| main_period != interval) {
+            main_deadline = Instant::now() + step;
         }
-        if period.is_some() {
-            if let Some(clock) = &timer { CancelWaitableTimer(clock.handle)?; }
-            armed = false;
+        main_period = interval;
+        if let Some(clock) = timer.as_ref() {
+            let deadline = interval.map(|_| main_deadline).into_iter()
+                .chain(settings::frame_deadline()).min();
+            if let Some(deadline) = deadline {
+                if armed_for != Some(deadline) {
+                    let due = -(deadline.saturating_duration_since(Instant::now())
+                        .as_nanos().div_ceil(100) as i64).max(1);
+                    if let Err(err) = SetWaitableTimer(clock.handle, &due, 0, None, None, false) {
+                        log(format_args!("WARN frame timer unavailable: {err}"));
+                        timer = None;
+                        FALLBACK_TIMER.set(true);
+                        settings::enable_fallback_timer();
+                        continue;
+                    }
+                    armed_for = Some(deadline);
+                }
+                let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
+                if wake == WAIT_OBJECT_0 {
+                    armed_for = None;
+                    if let Some(step) = interval.filter(|_| main_deadline <= Instant::now()) {
+                        warn("animation frame", redraw_frame(hwnd));
+                        main_deadline += step;
+                        let now = Instant::now();
+                        if matches!(PACE.get(), Pace::Mini | Pace::Progress) || main_deadline <= now {
+                            main_deadline = now + step;
+                        }
+                    }
+                    settings::draw_due();
+                } else if wake.0 != WAIT_OBJECT_0.0 + 1 {
+                    return Err(Error::from_win32());
+                }
+                continue;
+            }
+            if armed_for.take().is_some() { CancelWaitableTimer(clock.handle)?; }
         }
-        period = None;
         match GetMessageW(&mut msg, None, 0, 0).0 {
             -1 => return Err(Error::from_win32()),
             0 => return Ok(()),

@@ -735,10 +735,9 @@ impl Graphics {
             if let Some(img) = desktop.filter(|_| handoff < 1.) {
                 surf.blit_image_rect(img, image_bounds(img), clip, 1.);
             }
-            if let Some(snapshot) = &self.transition {
-                let opacity = if desktop.is_some() { handoff } else { 1. };
-                surf.blit_image_rect(snapshot, image_bounds(snapshot), clip, opacity);
-            }
+            let snapshot = self.transition.as_ref().ok_or(E_FAIL)?;
+            let opacity = if desktop.is_some() { handoff } else { 1. };
+            surf.blit_image_rect(snapshot, image_bounds(snapshot), clip, opacity);
             if desktop.is_none() {
                 alpha = (255. * smooth(t)).round() as u8;
             }
@@ -1056,6 +1055,10 @@ struct Page {
     font: RefCell<Option<EditFont>>,
     edits: Vec<(Key, HWND)>,
     timer: Cell<u32>,
+    resize_modal: Cell<bool>,
+    refresh_hz: Cell<u32>,
+    animation_at: Cell<Option<Instant>>,
+    effect_at: Cell<Option<Instant>>,
     queued: Cell<bool>,
     programmatic: Cell<bool>,
     painting: Cell<bool>,
@@ -1085,6 +1088,13 @@ impl Page {
         self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
     }
     unsafe fn request(&self) {
+        // Input updates state immediately; an already scheduled animation frame can paint it.
+        if !self.painting.get()
+            && (self.animation_at.get().is_some_and(|at| at > Instant::now())
+                || self.resize_modal.get() && self.timer.get() != 0)
+        {
+            return;
+        }
         if !self.queued.replace(true) {
             if let Err(e) = PostMessageW(self.hwnd, DRAW, WPARAM(0), LPARAM(0)) {
                 self.queued.set(false);
@@ -1105,6 +1115,47 @@ impl Page {
         }
         Ok(())
     }
+    fn deadline(&self) -> Option<Instant> {
+        self.animation_at.get().into_iter().chain(self.effect_at.get()).min()
+    }
+
+    unsafe fn sync_timer(&self) -> Result<()> {
+        let delay = if self.resize_modal.get() || crate::FALLBACK_TIMER.get() {
+            self.deadline().map_or(0, |at| {
+                at.saturating_duration_since(Instant::now())
+                    .as_nanos().div_ceil(1_000_000).max(1) as u32
+            })
+        } else {
+            0
+        };
+        self.clock(delay)
+    }
+
+    unsafe fn paint(&self) {
+        if let Err(e) = self.frame(false) {
+            crate::log(format_args!("WARN settings frame: {e}"));
+            // A lost software target can be rebuilt without invalidating edits.
+            let recovery = (|| -> Result<()> {
+                self.rebuild_graphics(self.scale.get(), self.client_size()?)?;
+                self.anchor()?;
+                self.frame(false)
+            })();
+            if let Err(e) = recovery {
+                crate::log(format_args!("WARN settings recovery: {e}"));
+                self.restore();
+                crate::warn("close failed canvas", DestroyWindow(self.hwnd));
+            }
+        }
+    }
+
+    unsafe fn rebuild_graphics(&self, scale: f32, size: SIZE) -> Result<()> {
+        let mut next = Graphics::new(scale, size)?;
+        let mut current = self.graphics.borrow_mut();
+        next.transition = current.transition.take();
+        *current = next;
+        Ok(())
+    }
+
     unsafe fn capture_stage(&self) {
         let mut u = self.ui.borrow_mut();
         let g = self.graphics.borrow();
@@ -1202,9 +1253,12 @@ impl Page {
     // ULW presents the DIB, not a redirected child-window surface. Let the real EDIT
     // paint its own glyphs and selection into the same DIB before presentation.
     unsafe fn composite_edit(&self, dib: &Dib) {
-        let Some(key) = self.ui.borrow().editing else {
-            return;
+        let key = {
+            let u = self.ui.borrow();
+            if u.u.value < 1. || u.closing { return; }
+            u.editing
         };
+        let Some(key) = key else { return; };
         let Some(edit) = self.edit(key) else {
             return;
         };
@@ -1245,12 +1299,11 @@ impl Page {
             return Ok(());
         }
         self.queued.set(false);
-        let result = (|| -> Result<(u32, bool)> {
+        let result = (|| -> Result<(Option<Instant>, Option<Instant>, bool)> {
             let mut gfx = self.graphics.borrow_mut();
             let size = self.client_size()?;
             if size.cx != gfx.dib.size.cx || size.cy != gfx.dib.size.cy {
                 gfx.dib = Dib::new(size)?;
-                gfx.transition = None;
             }
             self.ui.borrow_mut().bounds = area(
                 0.,
@@ -1258,7 +1311,7 @@ impl Page {
                 size.cx as f32 / self.scale.get(),
                 size.cy as f32 / self.scale.get(),
             );
-            let (alpha, delay, done) = {
+            let (alpha, animation, pending, done) = {
                 let mut u = self.ui.borrow_mut();
                 let alpha = gfx.draw(&mut u, first)?;
                 let pending = u
@@ -1275,20 +1328,21 @@ impl Page {
                     .chain(u.cancel_armed)
                     .filter(|end| *end > u.now)
                     .min();
-                let delay = if u.moving || u.resize_preview.is_some() {
-                    16
-                } else {
-                    pending.map_or(0, |end| (end - u.now).as_millis() as u32 + 1)
-                };
-                (alpha, delay, u.closing && u.u.value == 0.)
+                let animation = u.moving.then(|| {
+                    let mode = crate::CONFIG.with(|c| c.borrow().fps_mode);
+                    u.now + crate::animation_interval(mode, self.refresh_hz.get(), true)
+                });
+                (alpha, animation, pending, u.closing && u.u.value == 0.)
             };
             self.composite_edit(&gfx.dib);
             gfx.dib.present_alpha(self.hwnd, alpha)?;
-            Ok((delay, done))
+            Ok((animation, pending, done))
         })();
         self.painting.set(false);
-        let (delay, done) = result?;
-        self.clock(delay)?;
+        let (animation, pending, done) = result?;
+        self.animation_at.set(animation);
+        self.effect_at.set(pending);
+        self.sync_timer()?;
         if done {
             self.restore();
             DestroyWindow(self.hwnd)?;
@@ -1335,12 +1389,6 @@ impl Page {
         HIDDEN.set(true);
         crate::warn("settings return anchor", self.anchor());
         crate::warn("pause hidden card", crate::redraw(self.main));
-        crate::warn(
-            "capture settings for close",
-            self.graphics
-                .borrow_mut()
-                .capture_transition(&mut self.ui.borrow_mut()),
-        );
         self.request();
     }
     unsafe fn show_edit(&self, k: Key) -> Result<()> {
@@ -1979,6 +2027,10 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
                 },
             )?),
             timer: Cell::new(0),
+            resize_modal: Cell::new(false),
+            refresh_hz: Cell::new(crate::monitor_refresh_hz(hwnd)),
+            animation_at: Cell::new(None),
+            effect_at: Cell::new(None),
             queued: Cell::new(false),
             programmatic: Cell::new(false),
             painting: Cell::new(false),
@@ -2003,6 +2055,22 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
     }
     result
 }
+pub(super) fn frame_deadline() -> Option<Instant> {
+    page().and_then(|p| p.deadline())
+}
+
+pub(super) unsafe fn draw_due() {
+    if let Some(p) = page().filter(|p| p.deadline().is_some_and(|at| at <= Instant::now())) {
+        p.paint();
+    }
+}
+
+pub(super) unsafe fn enable_fallback_timer() {
+    if let Some(p) = page() {
+        crate::warn("fallback settings timer", p.sync_timer());
+    }
+}
+
 pub(super) unsafe fn is_dialog_message(msg: &MSG) -> bool {
     let Some(p) = page() else { return false };
     let child = IsChild(p.hwnd, msg.hwnd).as_bool();
@@ -2041,21 +2109,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
             SetTextColor(dc, COLORREF(WHITE));
             return LRESULT(GetStockObject(NULL_BRUSH).0 as isize);
         }
-        WM_TIMER if w.0 == TIMER => p.request(),
-        DRAW => {
-            if let Err(e) = p.frame(false) {
-                crate::log(format_args!("WARN settings frame: {e}"));
-                // A lost software target can be rebuilt without invalidating edits.
-                let recovery = (|| -> Result<()> {
-                    *p.graphics.borrow_mut() = Graphics::new(p.scale.get(), p.client_size()?)?;
-                    p.anchor()?;
-                    p.frame(false)
-                })();
-                if let Err(e) = recovery {
-                    crate::log(format_args!("WARN settings recovery: {e}"));
-                    p.restore();
-                    crate::warn("close failed canvas", DestroyWindow(hwnd));
+        WM_TIMER if w.0 == TIMER => {
+            if p.timer.get() != 0 {
+                crate::warn("consume settings timer", p.clock(0));
+                if p.resize_modal.get() || p.deadline().is_some_and(|at| at <= Instant::now()) {
+                    p.paint();
+                } else {
+                    crate::warn("rearm fallback settings timer", p.sync_timer());
                 }
+            }
+        }
+        DRAW => {
+            if p.queued.get() {
+                p.paint();
             }
         }
         WM_PAINT => {
@@ -2137,10 +2203,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                 }
             }
-            crate::warn("resize timer", p.clock(16));
+            // The system modal loop does not wait on the shared frame timer.
+            // Queue one repaint for this resize burst; stop ticking when input stops.
+            p.resize_modal.set(true);
+            let mode = crate::CONFIG.with(|c| c.borrow().fps_mode);
+            let delay = if mode == FpsMode::Fps30 { 33 } else { 15 };
+            if p.timer.get() == 0 || p.timer.get() > delay {
+                crate::warn("resize timer", p.clock(delay));
+            }
             return LRESULT(1);
         }
         WM_EXITSIZEMOVE => {
+            p.resize_modal.set(false);
+            p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
+            crate::warn("stop resize timer", p.clock(0).and_then(|_| p.sync_timer()));
             p.moved.set(true);
             p.ui.borrow_mut().resize_preview = None;
             let mut rect = RECT::default();
@@ -2204,14 +2280,13 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let s = (w.0 & 0xffff) as f32 / 96.;
                 p.blur();
                 let result = (|| -> Result<()> {
-                    let gfx = Graphics::new(
+                    p.rebuild_graphics(
                         s,
                         SIZE {
                             cx: rect.right - rect.left,
                             cy: rect.bottom - rect.top,
                         },
                     )?;
-                    *p.graphics.borrow_mut() = gfx;
                     p.scale.set(s);
                     SetWindowPos(
                         hwnd,
@@ -2222,6 +2297,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                         rect.bottom - rect.top,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )?;
+                    p.refresh_hz.set(crate::monitor_refresh_hz(hwnd));
                     p.new_font()?;
                     p.anchor()?;
                     p.request();
@@ -2230,6 +2306,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 crate::warn("settings DPI", result);
             }
         }
+        WM_DISPLAYCHANGE => p.refresh_hz.set(crate::monitor_refresh_hz(hwnd)),
         WM_CLOSE => p.cancel(),
         WM_DESTROY => {
             crate::warn("stop settings timer", p.clock(0));
@@ -2252,4 +2329,20 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         _ => return DefWindowProcW(hwnd, msg, w, l),
     }
     LRESULT(0)
+}
+
+#[cfg(test)]
+mod frame_tests {
+    use super::*;
+
+    #[test]
+    fn settings_animation_respects_refresh_rate_and_caps() {
+        let period = |mode, hz| crate::animation_interval(mode, hz, true);
+        assert_eq!(period(FpsMode::Adaptive, 165), Duration::from_nanos(6_060_606));
+        assert!(period(FpsMode::Native, 144) < Duration::from_millis(10));
+        assert_eq!(period(FpsMode::Native, 240), Duration::from_nanos(4_166_666));
+        assert_eq!(period(FpsMode::Native, 480), Duration::from_nanos(2_083_333));
+        assert_eq!(period(FpsMode::Fps60, 165), Duration::from_nanos(16_666_667));
+        assert_eq!(period(FpsMode::Fps30, 165), Duration::from_nanos(33_333_333));
+    }
 }
