@@ -269,12 +269,17 @@ pub(crate) struct MediaSnapshot {
     pub(crate) cover_hash: u64,
 }
 
-type Shared = Arc<Mutex<Option<MediaSnapshot>>>;
+type Shared = Arc<Mutex<Option<Arc<MediaSnapshot>>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
 // Guarded by the snapshot mutex, including updates that clear the snapshot.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn latest_snapshot() -> (u64, Option<MediaSnapshot>) {
+    let (generation, snapshot) = shared_snapshot();
+    (generation, snapshot.as_deref().cloned())
+}
+
+pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
     let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
     (GENERATION.load(Ordering::Relaxed), slot.clone())
@@ -540,7 +545,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                 if last.as_ref() == Some(&fingerprint) { return Ok(()); }
                 let generation = {
                     let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-                    *slot = snapshot;
+                    *slot = snapshot.map(Arc::new);
                     GENERATION.fetch_add(1, Ordering::Relaxed) + 1
                 };
                 if !cancel.post_update(generation)? {

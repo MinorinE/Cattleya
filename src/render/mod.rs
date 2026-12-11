@@ -211,14 +211,6 @@ fn horizontal_controls_dynamic(c: &Config, size: SIZE, s: f32) -> bool {
     buttons(size, s).any(|(_, (_, area))| area.left < spectrum_right + 1.0)
 }
 
-fn rrect_sdf_at(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
-    let qx = (x - cx).abs() - bx;
-    let qy = (y - cy).abs() - by;
-    let ox = qx.max(0.0);
-    let oy = qy.max(0.0);
-    (ox * ox + oy * oy).sqrt() + qx.max(qy).min(0.0) - rad
-}
-
 fn rect_clears_card_corners(
     r: RectF,
     bounds: RectF,
@@ -257,7 +249,7 @@ fn rect_clears_card_corners(
     let ys = [check_y0 as f32 + 0.5, (y1 - 1) as f32 + 0.5];
     ys.into_iter().all(|fy| {
         xs.into_iter()
-            .all(|fx| rrect_sdf_at(fx, fy, cx, cy, bx, by, rad) <= -0.501)
+            .all(|fx| surface::rrect_sdf(fx, fy, cx, cy, bx, by, rad) <= -0.501)
     })
 }
 

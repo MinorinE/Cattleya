@@ -241,25 +241,24 @@ fn relative_luminance_u32(rgb: u32) -> f32 {
     0.2126 * r + 0.7152 * g + 0.0722 * b
 }
 
-fn contrast_ratio(a: Hsl, b: Hsl) -> f32 {
-    let la = relative_luminance_u32(hsl_to_rgb(a));
-    let lb = relative_luminance_u32(hsl_to_rgb(b));
-    let (hi, lo) = if la >= lb { (la, lb) } else { (lb, la) };
-    (hi + 0.05) / (lo + 0.05)
-}
-
 fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
-    if contrast_ratio(color, bg) >= min_ratio {
+    let background = relative_luminance_u32(hsl_to_rgb(bg));
+    let contrast = |candidate: Hsl| {
+        let luminance = relative_luminance_u32(hsl_to_rgb(candidate));
+        let (hi, lo) = if luminance >= background { (luminance, background) } else { (background, luminance) };
+        (hi + 0.05) / (lo + 0.05)
+    };
+    if contrast(color) >= min_ratio {
         return color;
     }
     let lighten = Hsl { l: 1.0, ..color };
     let darken = Hsl { l: 0.0, ..color };
-    let go_up = contrast_ratio(lighten, bg) >= contrast_ratio(darken, bg);
+    let go_up = contrast(lighten) >= contrast(darken);
     let (mut lo, mut hi) = if go_up { (color.l, 1.0) } else { (0.0, color.l) };
     for _ in 0..20 {
         let mid = (lo + hi) * 0.5;
         let candidate = Hsl { l: mid, ..color };
-        if contrast_ratio(candidate, bg) >= min_ratio {
+        if contrast(candidate) >= min_ratio {
             if go_up {
                 hi = mid;
             } else {
@@ -273,6 +272,25 @@ fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
     }
     color.l = if go_up { hi } else { lo };
     color
+}
+
+#[cfg(test)]
+mod contrast_tests {
+    use super::*;
+
+    #[test]
+    fn contrast_search_preserves_passing_colors_and_crosses_the_quantized_threshold() {
+        let black = rgb_u32_to_hsl(0);
+        let white = rgb_u32_to_hsl(0xffffff);
+        assert_eq!(ensure_contrast(white, black, 4.5), white);
+        for (color, bg) in [(black, black), (white, white)] {
+            let adjusted = ensure_contrast(color, bg, 4.5);
+            let l = relative_luminance_u32(hsl_to_rgb(adjusted));
+            let b = relative_luminance_u32(hsl_to_rgb(bg));
+            assert!((l.max(b) + 0.05) / (l.min(b) + 0.05) >= 4.5);
+            assert_eq!(ensure_contrast(adjusted, bg, 4.5), adjusted);
+        }
+    }
 }
 
 fn sample_bilinear_premul_f32(img: &Image, fx: f32, fy: f32) -> (f32, f32, f32, f32) {

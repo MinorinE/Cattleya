@@ -523,7 +523,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let config = CONFIG.with(|slot| slot.borrow().clone());
-    let (generation, media) = smtc::latest_snapshot();
+    let (generation, media) = smtc::shared_snapshot();
     let mut cursor=POINT::default();
     let resizing = RESIZING.get().is_some_and(|drag| drag.edge != ResizeEdge::Corner);
     let inside=!resizing && !config.dock_mode.is_free() && !config.click_through &&
@@ -576,7 +576,7 @@ unsafe fn redraw(hwnd: HWND) -> Result<()> {
             return Ok(());
         };
         if let Some(renderer) = state.as_mut() {
-            let frame = renderer.paint(hwnd, &config, dpi, media.as_ref(), expanded,HOVER.get(), PRESS.get());
+            let frame = renderer.paint(hwnd, &config, dpi, media.as_deref(), expanded,HOVER.get(), PRESS.get());
             if config.dock_mode.is_mini() && frame.is_ok() {
                 let end = DOCK.with(|slot| {
                     let mut dock = slot.borrow_mut();
@@ -681,7 +681,7 @@ pub(crate) fn sync_audio() {
             let c = slot.borrow();
             c.spectrum_enabled && (!c.dock_mode.is_mini() || MORPH.get() > 0.0 || c.mini_style == MiniStyle::Capsule)
         })
-        && smtc::latest_snapshot().1.is_some_and(|media| media.status == "Playing");
+        && smtc::shared_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
         if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
     });
@@ -907,7 +907,7 @@ unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool
         hWnd: hwnd, uID: 1, uCallbackMessage: WM_APP_TRAY, hIcon: tray.icon,
         uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP, ..Default::default() };
     if operation != NIM_DELETE {
-        let (_, snapshot) = smtc::latest_snapshot();
+        let (_, snapshot) = smtc::shared_snapshot();
         let title = snapshot.as_ref().map(|s| s.title.as_str()).filter(|s| !s.is_empty()).unwrap_or("Cattleya");
         let mut tip = [0u16; 128];
         let mut used = 0;
@@ -1246,7 +1246,7 @@ unsafe fn control_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlHit> {
 
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
     match control_at(hwnd, lparam) {
-        Some(ControlHit::Playback(button)) if smtc::latest_snapshot().1.is_some() => Some(button),
+        Some(ControlHit::Playback(button)) if smtc::shared_snapshot().1.is_some() => Some(button),
         _ => None,
     }
 }
@@ -1486,7 +1486,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             if matches!(hit, Some(ControlHit::Favorite)) {
                 return LRESULT(0);
             }
-            if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::latest_snapshot().1) {
+            if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::shared_snapshot().1) {
                 if button == ControlButton::Order && media.order.next().is_none() {
                     return LRESULT(0);
                 }

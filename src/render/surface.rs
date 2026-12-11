@@ -190,7 +190,7 @@ fn blend_over(dst: &mut u32, sr: u32, sg: u32, sb: u32, a8: u32) {
 }
 
 #[inline(always)]
-fn rrect_sdf(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
+pub(super) fn rrect_sdf(x: f32, y: f32, cx: f32, cy: f32, bx: f32, by: f32, rad: f32) -> f32 {
     let qx = (x - cx).abs() - bx;
     let qy = (y - cy).abs() - by;
     let ox = qx.max(0.0);

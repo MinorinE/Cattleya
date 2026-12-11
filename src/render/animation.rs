@@ -339,17 +339,22 @@ impl Animation {
         if sample {
             self.last_sample = now;
         }
-        let levels = (sample && playing && c.spectrum_enabled).then(crate::audio::levels);
-        for (i, band) in self.bands.iter_mut().enumerate() {
-            if playing && c.spectrum_enabled {
-                if let Some(levels) = &levels {
-                    let delta = 2.0 + 20.0 * levels[i].clamp(0.0, 1.0) - band.value;
-                    let rate = 1.0 - (1.0_f32 - if delta > 0.0 { 0.30 } else { 0.10 }).powf(frames);
+        if playing && c.spectrum_enabled {
+            if sample {
+                let rise = 1.0 - (1.0_f32 - 0.30).powf(frames);
+                let fall = 1.0 - (1.0_f32 - 0.10).powf(frames);
+                for (band, level) in self.bands.iter_mut().zip(crate::audio::levels()) {
+                    let delta = 2.0 + 20.0 * level.clamp(0.0, 1.0) - band.value;
+                    let rate = if delta > 0.0 { rise } else { fall };
                     *band = Spring::fixed(band.value + delta * rate, now);
                 }
-            } else if c.spectrum_enabled {
+            }
+        } else if c.spectrum_enabled {
+            for band in &mut self.bands {
                 tween |= band.update(2.0, 26.0, now);
-            } else {
+            }
+        } else {
+            for band in &mut self.bands {
                 *band = Spring::fixed(2.0, now);
             }
         }
