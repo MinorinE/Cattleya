@@ -165,13 +165,17 @@ impl Cache {
         let portrait = c.card_style == CardStyle::Portrait;
         let island_s = s * island_scale_ratio(c, s);
         if island && ac > 0.001 {
-            let title = media.map_or("Cattleya", |m| m.title.as_str());
-            let artist = media.map(|m| m.artist.as_str()).filter(|name| !name.trim().is_empty());
+            let lyric = self.caption.as_ref().filter(|_| c.enable_lyrics && c.lyrics_in_island);
+            let title = lyric.map_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()),
+                |line| line.line.text.as_ref());
+            let artist = media.filter(|_| lyric.is_none()).map(|m| m.artist.as_str())
+                .filter(|name| !name.trim().is_empty());
             let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;
             let room = island_width(c) - left - island_text_inset(media.is_some());
             let width = (room * island_s).max(1.0);
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
-            let em = title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 });
+            let em = if lyric.is_some() { title_size.clamp(12.0, 14.0) }
+                else { title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 }) };
             island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
             if let Some(name) = artist {
                 island_line(&mut self.island_artist, write, &fonts.artist, name, width, 10.0 * island_s)?;
@@ -371,7 +375,7 @@ impl Cache {
                 ty,
                 rect(tx, ty, right, ty + *title_h),
                 tokens.fg,
-                ac * a.text_alpha,
+                ac * a.text_alpha * if self.caption.is_some() { self.caption_alpha } else { 1.0 },
                 c.bg_alpha == 0,
             );
             if let Some((_, h, _, mask)) = &self.island_artist {

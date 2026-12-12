@@ -12,6 +12,7 @@ mod theme;
 
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
+use crate::lyrics::Caption;
 use std::time::Instant;
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, RPC_E_CHANGED_MODE};
@@ -80,6 +81,10 @@ struct ArtistMask {
 #[derive(Default)]
 struct Cache {
     module_labels: [Option<GlyphMask>; 3],
+    caption: Option<Caption>,
+    caption_start: Option<Instant>,
+    caption_alpha: f32,
+    lyric_masks: [Option<(f32, f32, GlyphMask)>; 3],
     island_title: Option<(String, f32, f32, GlyphMask)>,
     island_artist: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
@@ -95,7 +100,26 @@ struct Cache {
 }
 
 impl Cache {
+    fn update_caption(&mut self, caption: Option<Caption>, now: Instant) -> bool {
+        if self.caption != caption {
+            self.caption = caption;
+            self.caption_start = self.caption.as_ref().map(|_| now);
+            self.lyric_masks = Default::default();
+            self.island_title = None;
+            self.clear_static_base();
+        }
+        let Some(start) = self.caption_start else {
+            self.caption_alpha = 1.0;
+            return false;
+        };
+        let phase = now.saturating_duration_since(start).as_secs_f32() / 0.140;
+        self.caption_alpha = layout::smooth(phase);
+        if phase >= 1.0 { self.caption_start = None; }
+        self.caption_start.is_some()
+    }
+
     fn clear_text(&mut self) {
+        self.lyric_masks = Default::default();
         self.module_labels = Default::default();
         self.title = None;
         self.island_title = None;
@@ -256,6 +280,24 @@ impl Renderer {
         self.cache.clear_static_base();
     }
 
+    // Drop the old DIB before allocating its compact replacement, even when
+    // fullscreen suppression will defer the next paint.
+    pub(crate) fn release_modules(&mut self) {
+        self.dib = None;
+        self.mini_stamp = None;
+        self.cache.update_caption(None, Instant::now());
+        self.cache.clear_text();
+        self.clear_static_cache();
+    }
+
+    unsafe fn ensure_canvas(&mut self, size: windows::Win32::Foundation::SIZE) -> Result<bool> {
+        if self.dib.as_ref().map(|d| d.size) == Some(size) { return Ok(false); }
+        let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
+        self.clear_static_cache();
+        self.dib = Some(next);
+        Ok(true)
+    }
+
     fn advance_levels(&mut self, dock: DockMode, expanded: bool, deep: bool, now: Instant) -> bool {
         // Sample the outgoing axis first. A reversed handoff can still have
         // shape == 1 on the previous frame, even while it is closing.
@@ -297,6 +339,7 @@ impl Renderer {
         c: &Config,
         dpi: u32,
         media: Option<&MediaSnapshot>,
+        caption: Option<Caption>,
         expanded: bool,
         deep: bool,
         module: ActiveModule,
@@ -308,6 +351,7 @@ impl Renderer {
         let old_morph = self.morph.value;
         let old_depth = self.depth.deep_t;
         let moving = self.advance_levels(c.dock_mode, expanded, deep, now);
+        let caption_fading = self.cache.update_caption(caption, now);
         self.animation.module = module.resolve(c);
         let music = self.animation.module == ActiveModule::Music;
         self.cache.update_cover(media, c.cover_transition, !self.suspended && (music || old_morph < 1.0), now);
@@ -339,7 +383,7 @@ impl Renderer {
             if let Some(progress) = crate::interaction::seek_preview(media) {
                 self.animation.progress = progress;
             }
-            if moving || tween || theme_moving || cover_moving {
+            if moving || tween || theme_moving || cover_moving || caption_fading {
                 Pace::High
             } else if steady {
                 Pace::Steady
@@ -380,12 +424,7 @@ impl Renderer {
         });
         let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
             .and_then(|(old, next)| next.damage(&old, c));
-        if self.dib.as_ref().map(|d| d.size) != Some(size) {
-            let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
-            self.clear_static_cache();
-            self.dib = Some(next);
-            damage = None;
-        }
+        if self.ensure_canvas(size)? { damage = None; }
         if damage.is_some_and(|areas| areas.iter().all(Option::is_none)) {
             self.mini_stamp = stamp;
             return Ok(pace);
@@ -462,6 +501,70 @@ impl Renderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn island_caption_fades_then_restores_the_title_and_releases_the_large_canvas() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(0.0)? };
+        let mut c = Config { dock_mode: DockMode::Island, enable_lyrics: true, ..Config::default() };
+        let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
+        let s = effective_scale(&c, 120);
+        let large = physical_size(&c, s);
+        unsafe {
+            assert!(r.ensure_canvas(large)?);
+            ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+        }
+        let draw = |r: &mut Renderer, c: &Config, level: f32| -> Result<Vec<u32>> {
+            let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
+            let mut surface = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
+            r.animation.deep_t = level;
+            unsafe {
+                r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
+                    s, &r.animation, level, &r.write, ModuleView::default())?;
+            }
+            Ok(surface.pixels().to_vec())
+        };
+        let line = Some(Caption {
+            line: crate::lyrics::LyricLine {
+                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()),
+            },
+            next: Some("Next verse".into()),
+        });
+        let at = Instant::now();
+        for mode in [DockMode::Island, DockMode::IslandTop] {
+            c.dock_mode = mode;
+            let title = draw(&mut r, &c, 0.0)?;
+            assert!(r.cache.island_title.as_ref().is_some_and(|x| x.0 == media.title));
+            assert!(r.cache.update_caption(line.clone(), at));
+            assert_eq!(r.cache.caption_alpha, 0.0);
+            assert!(r.cache.update_caption(line.clone(), at + Duration::from_millis(70)));
+            assert!((r.cache.caption_alpha - 0.5).abs() < 0.001);
+            let half = draw(&mut r, &c, 0.0)?;
+            assert!(!r.cache.update_caption(line.clone(), at + Duration::from_millis(140)));
+            let full = draw(&mut r, &c, 0.0)?;
+            assert!(full != half && full != title && r.cache.island_artist.is_none());
+            assert!(!r.cache.update_caption(None, at));
+            assert!(draw(&mut r, &c, 0.0)? == title);
+        }
+        r.cache.update_caption(line.clone(), at);
+        r.cache.update_caption(line, at + Duration::from_millis(140));
+        let bilingual = draw(&mut r, &c, 1.0)?;
+        assert!(r.cache.lyric_masks.iter().all(Option::is_some));
+        c.lyrics_translation = false;
+        assert!(draw(&mut r, &c, 1.0)? != bilingual);
+        c.enable_lyrics = false;
+        r.release_modules();
+        assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());
+        assert!(r.cache.caption.is_none() && r.cache.lyric_masks.iter().all(Option::is_none));
+        let small = physical_size(&c, s);
+        assert!(small.cx * small.cy < large.cx * large.cy);
+        unsafe {
+            assert!(r.ensure_canvas(small)?);
+            let pixels = r.dib.as_mut().ok_or(E_FAIL)?.as_slice_mut();
+            assert_eq!(pixels.len(), (small.cx * small.cy) as usize);
+        }
+        Ok(())
+    }
 
     #[test]
     fn reversing_an_outgoing_handoff_never_runs_both_geometry_axes() -> Result<()> {

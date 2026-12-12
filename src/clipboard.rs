@@ -53,7 +53,7 @@ pub(crate) struct Clipboard {
 impl Clipboard {
     pub(crate) fn configure(&mut self, hwnd: HWND, enabled: bool, limit: u32) -> Result<()> {
         if !enabled || self.listener.is_some_and(|old| old != hwnd) {
-            self.entries = Rc::default();
+            crate::clear_rows(&mut self.entries);
             self.limit = 0;
             self.last_seen = 0;
             if let Some(old) = self.listener {
@@ -169,7 +169,7 @@ impl Clipboard {
 impl Drop for Clipboard {
     fn drop(&mut self) {
         if let Some(hwnd) = self.listener {
-            unsafe { RemoveClipboardFormatListener(hwnd); }
+            unsafe { let _ = RemoveClipboardFormatListener(hwnd); }
         }
     }
 }
@@ -184,7 +184,7 @@ impl Open {
 
 impl Drop for Open {
     fn drop(&mut self) {
-        unsafe { CloseClipboard(); }
+        unsafe { let _ = CloseClipboard(); }
     }
 }
 
@@ -203,7 +203,7 @@ impl Locked {
 
 impl Drop for Locked {
     fn drop(&mut self) {
-        unsafe { GlobalUnlock(self.handle); }
+        unsafe { let _ = GlobalUnlock(self.handle); }
     }
 }
 
@@ -412,6 +412,7 @@ mod tests {
         h.last_seen = 9;
         assert!(h.configure(HWND::default(), false, 30).is_ok());
         assert!(h.items().is_empty());
+        assert_eq!(h.entries.capacity(), 0);
         assert_eq!(h.last_seen, 0);
         let state = RefCell::new(h);
         assert!(!Clipboard::on_update(&state));

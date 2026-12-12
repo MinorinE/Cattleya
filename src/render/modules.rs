@@ -348,6 +348,7 @@ pub(super) struct MusicLayout {
     cover: RectF,
     title: RectF,
     artist: RectF,
+    lyrics: RectF,
     time: RectF,
     track: RectF,
     buttons: [RectF; 4],
@@ -361,25 +362,31 @@ impl MusicLayout {
         let (cx, cy) = center(body);
         // Compress only while entering L3, and keep all controls together on
         // especially tall portraits or wide custom cards.
-        let height = (body.bottom - body.top).min(490.0 * s);
+        let available = (body.bottom - body.top).min(490.0 * s);
+        let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
+        let height = available - extra;
         let u = s.min(height / 300.0).min((body.right - body.left) / 212.0);
-        let top = cy - height * 0.5 + 12.0 * u;
         let half = ((body.right - body.left) * 0.5 - 22.0 * u).min(230.0 * u);
         let side = (height - 162.0 * u).min(2.0 * half);
+        let top = cy - (side + 162.0 * u + extra) * 0.5 + 12.0 * u;
         let y = top + side;
         let cover = rect(cx - side * 0.5, top, cx + side * 0.5, y);
         let band = |a: f32, b: f32| rect(cx - half, y + a * u, cx + half, y + b * u);
         let title = band(8.0, 35.0);
         let artist = band(35.0, 56.0);
-        let time = band(58.0, 78.0);
-        let track = band(84.0, 87.0);
+        // The clock, seek bar and buttons never jump when a line arrives.
+        let lyrics = rect(cx - half, artist.bottom, cx + half, artist.bottom + extra);
+        let lower = |a: f32, b: f32| rect(cx - half, y + extra + a * u, cx + half, y + extra + b * u);
+        let time = lower(58.0, 78.0);
+        let track = lower(84.0, 87.0);
         let pitch = (40.0 * s).min((body.right - body.left) / 5.0);
         let slot = |i: usize| {
             let x = cx + (i as f32 - 2.0) * pitch;
-            rect(x - 16.0 * s, y + 99.0 * u, x + 16.0 * s, y + 99.0 * u + 32.0 * s)
+            let top = y + extra + 99.0 * u;
+            rect(x - 16.0 * s, top, x + 16.0 * s, top + 32.0 * s)
         };
         let buttons = std::array::from_fn(slot);
-        Self { body, cover, title, artist, time, track, buttons, favorite: slot(4), s }
+        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), s }
     }
 
     pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
@@ -433,7 +440,7 @@ fn clock_text((elapsed, total): (i64, i64)) -> String {
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_deep_music(
-        &self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, media: Option<&MediaSnapshot>,
+        &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, media: Option<&MediaSnapshot>,
         fonts: &Fonts, s: f32, a: &Animation, morph: f32, write: &IDWriteFactory2, include_dynamic: bool,
     ) -> Result<()> {
         let g = MusicLayout::new(c, morph, a.deep_t, s);
@@ -461,13 +468,46 @@ impl Cache {
         let title = media.map_or("Cattleya", |m| m.title.as_str());
         let artist = media.map_or("等待媒体播放", |m| if m.artist.is_empty() { m.app.as_str() } else { m.artist.as_str() });
         let time = clock_seconds(media, a.progress).map_or_else(|| "--:-- / --:--".to_owned(), clock_text);
+        let space = g.lyrics.bottom - g.lyrics.top;
+        let lines = self.caption.as_ref().filter(|_| space >= 24.0 * s);
+        let shift = if lines.is_some() { 0.0 } else { space * 0.5 };
+        let move_text = |r: RectF| RectF { top: r.top + shift, bottom: r.bottom + shift, ..r };
         for (r, text, fmt, size, color) in [
-            (g.title, title, &fonts.title, 18.0, t.fg),
-            (g.artist, artist, &fonts.artist, 13.0, t.mut_fg),
+            (move_text(g.title), title, &fonts.title, 18.0, t.fg),
+            (move_text(g.artist), artist, &fonts.artist, 13.0, t.mut_fg),
             (g.time, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
         ] {
             let glyph = mask(write, fmt, &preview(text), r, size * s, true)?;
             surf.draw_card_mask(&glyph, r.left, r.top, r, color, a.text_alpha, c.bg_alpha == 0);
+        }
+        if let Some(caption) = lines {
+            let translation = caption.line.translation.as_deref()
+                .filter(|_| c.lyrics_translation && space >= 44.0 * s);
+            let height = if translation.is_some() { 44.0 * s } else { 24.0 * s };
+            let next = caption.next.as_deref().filter(|_| space >= height + 18.0 * s);
+            let height = height + if next.is_some() { 18.0 * s } else { 0.0 };
+            let mut top = g.lyrics.top + (space - height) * 0.5;
+            let width = g.lyrics.right - g.lyrics.left;
+            let rows = [
+                (Some(caption.line.text.as_ref()), &fonts.title, 24.0, 14.5, t.fg, 1.0),
+                (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
+                (next, &fonts.artist, 18.0, 11.5, t.mut_fg, 0.58),
+            ];
+            for (slot, (line, fmt, pitch, em, rgb, alpha)) in self.lyric_masks.iter_mut().zip(rows) {
+                let Some(text) = line else { continue };
+                let band = RectF { top, bottom: top + pitch * s, ..g.lyrics };
+                // The cache is cleared on every line/font change. Only a
+                // geometry change can require re-shaping during the fade.
+                if !slot.as_ref().is_some_and(|(w, scale, _)| *w == width && *scale == s) {
+                    let glyph = mask(write, fmt, &preview(text), band, em * s, true)?;
+                    *slot = Some((width, s, glyph));
+                }
+                if let Some((_, _, glyph)) = slot {
+                    surf.draw_card_mask(glyph, band.left, band.top, band, rgb,
+                        self.caption_alpha * alpha, c.bg_alpha == 0);
+                }
+                top = band.bottom;
+            }
         }
         draw_favorite(surf, c, t, media, fonts, a, (1.0, 0.0, 0.0), g.favorite);
         if include_dynamic { g.draw_dynamic(surf, c, t, a); }
@@ -584,6 +624,27 @@ mod tests {
         }
         assert_eq!(preview("\r\n甲\t乙\u{2028}丙"), "甲 乙 丙");
         assert_eq!(preview(&"琴".repeat(999)).chars().count(), 257);
+    }
+
+    #[test]
+    fn lyrics_reserve_space_between_metadata_and_seek_controls() {
+        for dock_mode in DockMode::ALL {
+            for card_style in CardStyle::ALL {
+                for s in [0.75, 1.0, 1.25, 2.0] {
+                    let mut c = Config { dock_mode, card_style, width: MIN_WIDTH, ..Default::default() };
+                    for enabled in [true, false] {
+                        c.enable_lyrics = enabled;
+                        let g = MusicLayout::new(&c, 1.0, 1.0, s);
+                        let space = g.lyrics.bottom - g.lyrics.top;
+                        assert!(if enabled { space >= 62.0 * s } else { space == 0.0 });
+                        assert!(g.artist.bottom <= g.lyrics.top && g.lyrics.bottom <= g.time.top);
+                        assert!(g.cover.bottom < g.title.top && g.time.bottom < g.track.top);
+                        assert!(g.favorite.top > g.track.bottom && g.favorite.bottom <= g.body.bottom);
+                        assert!(g.cover.top >= g.body.top);
+                    }
+                }
+            }
+        }
     }
 
     #[test]

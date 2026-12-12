@@ -99,6 +99,11 @@ enable_todo=false
 enable_clipboard=false
 clipboard_limit=30
 
+# 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）
+enable_lyrics=false
+lyrics_in_island=true
+lyrics_translation=true
+
 # 设置窗界面状态（坐标留空表示居中）
 settings_w=760
 settings_h=500
@@ -367,6 +372,9 @@ pub(crate) struct Config {
     pub enable_todo: bool,
     pub enable_clipboard: bool,
     pub clipboard_limit: u32,
+    pub enable_lyrics: bool,
+    pub lyrics_in_island: bool,
+    pub lyrics_translation: bool,
     pub settings_w: i32,
     pub settings_h: i32,
     pub settings_x: Option<i32>,
@@ -422,6 +430,9 @@ impl Default for Config {
             enable_todo: false,
             enable_clipboard: false,
             clipboard_limit: 30,
+            enable_lyrics: false,
+            lyrics_in_island: true,
+            lyrics_translation: true,
             settings_w: 760,
             settings_h: 500,
             settings_x: None,
@@ -510,10 +521,13 @@ impl Config {
         self.enable_todo || self.enable_clipboard
     }
 
-    pub(crate) fn copy_toolbox_from(&mut self, other: &Self) {
+    pub(crate) fn copy_modules_from(&mut self, other: &Self) {
         self.enable_todo = other.enable_todo;
         self.enable_clipboard = other.enable_clipboard;
         self.clipboard_limit = other.clipboard_limit;
+        self.enable_lyrics = other.enable_lyrics;
+        self.lyrics_in_island = other.lyrics_in_island;
+        self.lyrics_translation = other.lyrics_translation;
     }
 
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
@@ -610,6 +624,9 @@ impl Config {
             ("enable_todo", self.enable_todo.to_string()),
             ("enable_clipboard", self.enable_clipboard.to_string()),
             ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
+            ("enable_lyrics", self.enable_lyrics.to_string()),
+            ("lyrics_in_island", self.lyrics_in_island.to_string()),
+            ("lyrics_translation", self.lyrics_translation.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
             ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
             ("settings_h", self.settings_h.clamp(MIN_SETTINGS_HEIGHT, 2160).to_string()),
@@ -756,6 +773,9 @@ impl Config {
                 "enable_clipboard" => field!(enable_clipboard, value.parse::<bool>().ok()),
                 "clipboard_limit" => field!(clipboard_limit, value.parse::<u32>().ok()
                     .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
+                "enable_lyrics" => field!(enable_lyrics, value.parse::<bool>().ok()),
+                "lyrics_in_island" => field!(lyrics_in_island, value.parse::<bool>().ok()),
+                "lyrics_translation" => field!(lyrics_translation, value.parse::<bool>().ok()),
                 "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_WIDTH, 3840))),
                 "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_HEIGHT, 2160))),
                 "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
@@ -845,6 +865,37 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_are_opt_in_and_display_preferences_round_trip_independently() {
+        for original in ["", TEMPLATE, "# legacy\r\nprogress_enabled=true"] {
+            let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
+            for (enabled, island, translation) in [(true, false, true), (true, true, false), (false, false, false)] {
+                c.enable_lyrics = enabled;
+                c.lyrics_in_island = island;
+                c.lyrics_translation = translation;
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!((saved.enable_lyrics, saved.lyrics_in_island, saved.lyrics_translation),
+                    (enabled, island, translation));
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_lyrics_flags_warn_and_never_opt_in() {
+        let mut warnings = Vec::new();
+        let ini = "enable_lyrics=true\nenable_lyrics=1\nlyrics_in_island=no\nlyrics_translation=";
+        let (c, _) = Config::parse(ini, |w| warnings.push(w.to_string()));
+        assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
+        assert_eq!(warnings, [
+            "WARN config.ini line 2: invalid enable_lyrics; using default",
+            "WARN config.ini line 3: invalid lyrics_in_island; using default",
+            "WARN config.ini line 4: invalid lyrics_translation; using default",
+        ]);
+    }
 
     #[test]
     fn netease_settings_default_and_round_trip_with_legacy_ini() {

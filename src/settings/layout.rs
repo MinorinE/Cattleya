@@ -167,7 +167,7 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = row.key == Key::NeteaseCdpPort || !matches!(row.kind, Switch | Number);
+            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics) || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;
                 column = 0;

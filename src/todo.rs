@@ -27,6 +27,11 @@ impl TodoList {
         Ok(Self { path, items: Rc::new(items) })
     }
 
+    // Disabling the view is not a persistent edit.
+    pub(crate) fn clear_and_shrink(&mut self) {
+        crate::clear_rows(&mut self.items);
+    }
+
     pub(crate) fn snapshot(&self) -> Rc<Vec<TodoItem>> {
         Rc::clone(&self.items)
     }
@@ -219,6 +224,12 @@ mod tests {
         assert!(list.toggle(0)?);
         assert_eq!(fs::read_to_string(&path)?, "0\tfirst\n1\tsecond\n");
         assert_eq!(TodoList::open(path.clone())?.items(), list.items());
+        let snapshot = list.snapshot();
+        list.clear_and_shrink();
+        assert_eq!(list.items.capacity(), 0);
+        assert_eq!(snapshot.len(), 2);
+        list = TodoList::open(path.clone())?;
+        assert_eq!(list.items(), snapshot.as_slice());
         assert!(list.toggle(1)?);
         assert!(!list.items()[1].done);
         assert!(list.add("first")?);

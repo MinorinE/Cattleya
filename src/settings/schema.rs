@@ -56,6 +56,9 @@ settings![
     (EnableTodo, "待办清单", 2, Switch),
     (EnableClipboard, "剪贴板历史", 2, Switch),
     (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.)),
+    (EnableLyrics, "同步歌词", 2, Switch),
+    (LyricsInIsland, "灵动岛歌词", 2, Switch),
+    (LyricsTranslation, "歌词译文", 2, Switch),
     (Width, "画布宽度", 3, Number),
     (Height, "画布高度", 3, Number),
     (Bg, "背景色", 3, Color),
@@ -127,6 +130,9 @@ impl Key {
             HideOnFullscreen => c.hide_on_fullscreen.to_string(),
             EnableTodo => c.enable_todo.to_string(),
             EnableClipboard => c.enable_clipboard.to_string(),
+            EnableLyrics => c.enable_lyrics.to_string(),
+            LyricsInIsland => c.lyrics_in_island.to_string(),
+            LyricsTranslation => c.lyrics_translation.to_string(),
             ClipboardLimit => c.clipboard_limit.to_string(),
         }
     }
@@ -321,6 +327,9 @@ impl Key {
             HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
             EnableTodo => c.enable_todo = v.parse().map_err(|_| bad())?,
             EnableClipboard => c.enable_clipboard = v.parse().map_err(|_| bad())?,
+            EnableLyrics => c.enable_lyrics = v.parse().map_err(|_| bad())?,
+            LyricsInIsland => c.lyrics_in_island = v.parse().map_err(|_| bad())?,
+            LyricsTranslation => c.lyrics_translation = v.parse().map_err(|_| bad())?,
             ClipboardLimit => {
                 c.clipboard_limit = v.parse::<u32>().ok()
                     .filter(|n| (MIN_CLIPBOARD_LIMIT..=MAX_CLIPBOARD_LIMIT).contains(n))
@@ -337,6 +346,7 @@ impl Key {
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
+            LyricsInIsland | LyricsTranslation => !c.enable_lyrics,
             ClipboardLimit => !c.enable_clipboard,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
@@ -355,12 +365,33 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 45);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 25);
+        assert_eq!(ROWS.len(), 48);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 28);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn lyric_switches_preserve_preferences_when_disabled() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        assert!(LyricsInIsland.dim(&draft) && LyricsTranslation.dim(&draft));
+        assert!(EnableLyrics.assign(&mut draft, "true").is_ok());
+        for key in [LyricsInIsland, LyricsTranslation] {
+            assert!(!key.dim(&draft));
+            assert!(key.assign(&mut draft, "false").is_ok());
+            assert!(key.assign(&mut draft, "invalid").is_err());
+            copy_field(&mut saved, &draft, key);
+            assert_eq!(key.value(&saved), "false");
+        }
+        copy_field(&mut saved, &draft, EnableLyrics);
+        assert_eq!(EnableLyrics.value(&saved), "true");
+        assert!(!saved.toolbox_enabled());
+        assert!(EnableLyrics.assign(&mut saved, "false").is_ok());
+        assert!(LyricsInIsland.dim(&saved) && LyricsTranslation.dim(&saved));
+        assert!(!saved.lyrics_in_island && !saved.lyrics_translation);
+    }
+
     #[test]
     fn netease_controls_validate_and_copy_independently() {
         let mut draft = Config::default();
@@ -505,6 +536,9 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
         EnableTodo => dst.enable_todo = src.enable_todo,
         EnableClipboard => dst.enable_clipboard = src.enable_clipboard,
+        EnableLyrics => dst.enable_lyrics = src.enable_lyrics,
+        LyricsInIsland => dst.lyrics_in_island = src.lyrics_in_island,
+        LyricsTranslation => dst.lyrics_translation = src.lyrics_translation,
         ClipboardLimit => dst.clipboard_limit = src.clipboard_limit,
     }
 }

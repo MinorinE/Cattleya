@@ -227,7 +227,7 @@ impl Ui {
     pub(super) fn preview_candidate(&self, displayed: &Config, dpi: u32) -> Option<Config> {
         let mut candidate = self.draft.clone();
         candidate.autostart = displayed.autostart; // System settings take effect only on Apply/Save.
-        candidate.copy_toolbox_from(displayed);
+        candidate.copy_modules_from(displayed);
         (candidate != *displayed && Self::fits(&candidate, dpi)).then_some(candidate)
     }
     pub(super) fn mark_saved(&mut self, draft: Config) {
@@ -410,6 +410,20 @@ mod tests {
         u.set(Autostart, "true".into());
         assert!(u.preview_candidate(&saved, 96).is_none());
         assert!(u.draft.autostart && !u.base.autostart);
+    }
+
+    #[test]
+    fn preview_cannot_start_or_stop_lyrics_even_with_other_visual_edits() {
+        for enabled in [false, true] {
+            let saved = Config { enable_lyrics: enabled, ..Default::default() };
+            let mut ui = Ui::new(saved.clone());
+            ui.set(EnableLyrics, (!enabled).to_string());
+            assert!(ui.preview_candidate(&saved, 96).is_none());
+            ui.set(Alpha, "0".into());
+            let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
+            assert_eq!(preview.enable_lyrics, enabled);
+            assert_eq!(preview.bg_alpha, 0);
+        }
     }
 
     #[test]

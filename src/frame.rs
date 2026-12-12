@@ -34,6 +34,13 @@ thread_local! {
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
 }
 
+fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> Option<bool> {
+    if !c.enable_lyrics { return None; }
+    if depth >= 0.5 && module == render::ActiveModule::Music { return Some(true); }
+    (c.lyrics_in_island && morph < 0.30
+        && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
+}
+
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() {
         PACE.set(Pace::Idle);
@@ -50,8 +57,14 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
-    // Reuse the single dock deadline for transient copy feedback. No polling.
-    let deadline = deadline.into_iter().chain(interaction::list_deadline(&config, dpi)).min();
+    let (caption, change) = lyric_target(&config, MORPH.get(), DEEP_T.get(), MODULE.get())
+        .zip(media.as_deref()).and_then(|(deep, m)| {
+            let preview = interaction::seek_preview(Some(m));
+            crate::LYRICS.with(|slot| slot.borrow().as_ref()
+                .map(|engine| engine.sample(m, Instant::now(), deep, preview)))
+        }).unwrap_or_default();
+    // Merge discrete events. There is no periodic lyric tick between lines.
+    let deadline = deadline.into_iter().chain(interaction::list_deadline(&config, dpi)).chain(change).min();
     sync_dock_timer(hwnd, deadline)?;
     RENDERER.with(|slot| -> Result<()> {
         // WIC/COM and Win32 can dispatch another window message during a frame.
@@ -65,10 +78,10 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
             let frame = interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi,
-                shown, show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()));
+                shown, caption, show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()));
             if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
-                if end.is_some() { sync_dock_timer(hwnd, end)?; }
+                if end.is_some() { sync_dock_timer(hwnd, deadline.into_iter().chain(end).min())?; }
             }
             let previous_morph = MORPH.replace(renderer.morph());
             DEEP_T.set(renderer.deep_t());
@@ -230,7 +243,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
         main_period = interval;
         if let Some(clock) = timer.as_ref() {
             let deadline = interval.map(|_| main_deadline).into_iter()
-                .chain(settings::frame_deadline()).min();
+                .chain(DOCK_DEADLINE.get()).chain(settings::frame_deadline()).min();
             if let Some(deadline) = deadline {
                 if armed_for != Some(deadline) {
                     let due = -(deadline.saturating_duration_since(Instant::now())
@@ -247,8 +260,15 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
                 let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
                 if wake == WAIT_OBJECT_0 {
                     armed_for = None;
-                    if let Some(step) = interval.filter(|_| main_deadline <= Instant::now()) {
-                        warn("animation frame", redraw_timer(hwnd));
+                    // SetTimer also covers native modal loops and the low-res fallback.
+                    // Consume the same deadline just once, bypassing the progress gate.
+                    let now = Instant::now();
+                    let timed = DOCK_DEADLINE.get().is_some_and(|due| due <= now);
+                    if timed {
+                        warn("card deadline", sync_dock_timer(hwnd, None).and_then(|_| redraw(hwnd)));
+                    }
+                    if let Some(step) = interval.filter(|_| main_deadline <= now) {
+                        if !timed { warn("animation frame", redraw_timer(hwnd)); }
                         main_deadline += step;
                         let now = Instant::now();
                         if matches!(PACE.get(), Pace::Mini | Pace::Progress) || main_deadline <= now {
@@ -318,6 +338,31 @@ pub(crate) unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_lyrics_never_fetch_or_arm_a_frame_and_only_visible_views_request_lines() {
+        use config::DockMode::*;
+        use render::ActiveModule::*;
+        let mut c = config::Config { dock_mode: Island, ..Default::default() };
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::sync_lyrics(HWND::default());
+        assert!(crate::LYRICS.with(|slot| slot.borrow().is_none()));
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Music), None);
+        c.enable_lyrics = true;
+        for mode in [Island, IslandTop] {
+            c.dock_mode = mode;
+            assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
+            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), None);
+            assert_eq!(lyric_target(&c, 1.0, 1.0, Clipboard), None);
+        }
+        c.lyrics_in_island = false;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Music), Some(true));
+        c.dock_mode = MiniRight;
+        c.lyrics_in_island = true;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+    }
 
     #[test]
     fn idle_never_arms_a_window_timer_and_native_frames_need_one_only_as_fallback() {

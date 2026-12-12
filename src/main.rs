@@ -7,6 +7,7 @@ mod desktop;
 mod frame;
 mod inline_edit;
 mod interaction;
+mod lyrics;
 mod netease_cdp;
 mod netease_log;
 mod render;
@@ -64,6 +65,7 @@ const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 
 thread_local! {
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
+    static LYRICS: RefCell<Option<lyrics::Lyrics>> = const { RefCell::new(None) };
     static TODOS: RefCell<Option<TodoStore>> = const { RefCell::new(None) };
     static CLIPBOARD: RefCell<ClipboardStore> = RefCell::new(ClipboardStore::default());
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
@@ -78,6 +80,17 @@ pub(crate) fn log(message: std::fmt::Arguments<'_>) {
         let mut file = lock.lock().unwrap_or_else(|err| err.into_inner());
         let _ = writeln!(file, "[{}.{:03}] {}", now.as_secs(), now.subsec_millis(), message);
         let _ = file.flush();
+    }
+}
+
+// A frame may hold the old vector across a reentrant Win32 callback. Detach
+// instead of cloning its strings just to free them.
+fn clear_rows<T>(rows: &mut std::rc::Rc<Vec<T>>) {
+    if let Some(items) = std::rc::Rc::get_mut(rows) {
+        items.clear();
+        items.shrink_to_fit();
+    } else {
+        *rows = Default::default();
     }
 }
 
@@ -173,7 +186,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     position(hwnd,config,true)?;
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
-    warn("configure modules", apply_toolbox(hwnd, config));
+    warn("configure modules", apply_modules(hwnd, config));
     let _hooks = desktop::install_event_hooks();
     apply_topmost(hwnd, config.always_on_top)?;
     sync_fullscreen(hwnd)?;
@@ -203,6 +216,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     trim_memory();
     let result = install_tray(hwnd).and_then(|_| dispatch_messages(hwnd, timer));
     MAIN_HWND.set(None);
+    stop_lyrics();
     if let Some(handle) = AUDIO.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
     result
@@ -268,33 +282,59 @@ pub(crate) fn select_module(requested: ActiveModule) {
     }
 }
 
+fn sync_lyrics(hwnd: HWND) {
+    if !CONFIG.with(|slot| slot.borrow().enable_lyrics) { return; }
+    let (_, media) = smtc::shared_snapshot();
+    LYRICS.with(|slot| slot.borrow_mut().get_or_insert_default().sync(hwnd, media.as_deref()));
+}
+
+fn stop_lyrics() {
+    if let Some(mut engine) = LYRICS.take() { engine.clear_and_shrink(); }
+}
+
 // Only invoked for persisted settings. A preview cannot opt in to the listener,
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
-unsafe fn apply_toolbox(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let changed = CONFIG.with(|slot| {
+unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
+    let (changed, closing, start_lyrics) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
-        let changed = (shown.enable_todo, shown.enable_clipboard, shown.clipboard_limit)
-            != (c.enable_todo, c.enable_clipboard, c.clipboard_limit);
-        shown.copy_toolbox_from(c);
-        changed
+        let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
+            v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
+        let changed = flags(&shown) != flags(c);
+        let closing = (shown.enable_todo && !c.enable_todo)
+            || (shown.enable_clipboard && !c.enable_clipboard)
+            || (shown.enable_lyrics && !c.enable_lyrics);
+        let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
+        shown.copy_modules_from(c);
+        (changed, closing, start_lyrics)
     });
+    if !c.enable_lyrics { stop_lyrics(); }
+    if start_lyrics { sync_lyrics(hwnd); }
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
-    if !c.enable_todo { TODOS.take(); }
+    if !c.enable_todo {
+        if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
+    }
+    if closing {
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() { renderer.release_modules(); }
+            }
+        });
+    }
     if changed {
         interaction::list_changed(true);
         interaction::discard_pointer(hwnd);
         select_module(MODULE.get());
         let shown = CONFIG.with(|slot| slot.borrow().clone());
-        warn("place module bar", position(hwnd, &shown, false));
-        warn("update module bar", redraw(hwnd));
+        warn("place modules", position(hwnd, &shown, true));
+        warn("update modules", redraw(hwnd));
     }
     listening
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
     let loaded = with_system_autostart(config::Config::load());
-    warn("reload modules", apply_toolbox(hwnd, &loaded));
+    warn("reload modules", apply_modules(hwnd, &loaded));
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.
     settings::sync_external();
@@ -342,7 +382,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let mut projected = c.clone();
-        projected.copy_toolbox_from(&shown);
+        projected.copy_modules_from(&shown);
         *shown = projected;
     });
     if c.click_through != old.click_through {
@@ -464,7 +504,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
+        lyrics::WM_LYRICS_READY => {
+            let ready = LYRICS.with(|slot| slot.borrow_mut().as_mut().is_some_and(lyrics::Lyrics::take_ready));
+            if ready { warn("lyrics ready", redraw(hwnd)); }
+            return LRESULT(0);
+        }
         WM_APP_MEDIA_UPDATE => {
+            sync_lyrics(hwnd);
             sync_audio();
             smtc::log_update(wparam.0 as u64);
             desktop::update_tray(hwnd);
@@ -492,6 +538,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
             inline_edit::shutdown();
+            stop_lyrics();
             CLIPBOARD.take();
             TODOS.take();
             finish_resize(hwnd);

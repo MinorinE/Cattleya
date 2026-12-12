@@ -230,9 +230,9 @@ impl Page {
             self.request();
             return;
         }
-        let toolbox = crate::apply_toolbox(self.main, &draft);
+        let modules = crate::apply_modules(self.main, &draft);
         self.ui.borrow_mut().mark_saved(draft);
-        if let Err(err) = toolbox {
+        if let Err(err) = modules {
             self.ui.borrow_mut().error = Some((EnableClipboard, format!("已保存，切换剪贴板监听失败：{err}")));
             self.request();
             return;

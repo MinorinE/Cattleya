@@ -112,7 +112,16 @@ fn levels(c: &Config, s: f32) -> Levels {
         DockMode::Floating => open,
     };
     let gap = if c.dock_mode.is_mini() { (MINI_GAP * s).round() as i32 } else { 0 };
-    let mut deep = scaled_size(((w * MUSIC_ZOOM).max(320.0), (h + 180.0).max(340.0)), s);
+    // Reserve list rows and subtitle space only for the features that need
+    // them. The compact music-only canvas still fits cover, clock and controls.
+    let deep_bounds = if c.enable_lyrics {
+        ((w * MUSIC_ZOOM).max(320.0), (h + 180.0).max(408.0))
+    } else if c.toolbox_enabled() {
+        ((w * MUSIC_ZOOM).max(320.0), (h + 180.0).max(340.0))
+    } else {
+        (w.max(280.0), (h + 64.0).max(280.0))
+    };
+    let mut deep = scaled_size(deep_bounds, s);
     deep.cy = deep.cy.saturating_add(bar);
 
     // Large user sizes at high DPI can already approach the DIB limit. Spend
