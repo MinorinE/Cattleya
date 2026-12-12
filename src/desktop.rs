@@ -2,10 +2,11 @@ use crate::{
     config::{self, CardStyle, DockMode},
     frame::{modal, redraw, sync_dock_timer, sync_window_timer, PACE},
     interaction::{
-        card_screen_rect, clear_dock_hover, clear_pointer, dock_pinned, monitor_bounds, position, save_position, toggle_dock_pin,
+        clear_dock_hover, clear_pointer, dismiss_deep, dock_pinned, monitor_bounds, open_module,
+        position, save_position, toggle_dock_pin,
     },
-    log, reload, render::{self, Pace}, reposition_dock, set_click_through, settings, smtc,
-    sync_audio, toolbox::{Tab, CONTROLLER}, warn, CONFIG, MAIN_HWND, RENDERER,
+    log, reload, render::{self, ActiveModule, Pace}, reposition_dock, set_click_through, settings, smtc,
+    sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
 };
 use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path};
 use windows::{
@@ -283,7 +284,8 @@ pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
     sync_audio();
     if hidden {
-        CONTROLLER.with(|t| t.hide());
+        dismiss_deep();
+        crate::interaction::discard_pointer(hwnd);
         PACE.set(Pace::Idle);
         sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
@@ -412,7 +414,7 @@ pub(crate) unsafe fn remove_tray(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
-    CONTROLLER.with(|t| t.hide());
+    if dismiss_deep() { redraw(hwnd)?; }
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
@@ -469,9 +471,8 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
         }
         4 => settings::open(hwnd)?,
         id @ (8 | 9) => {
-            let card = card_screen_rect(hwnd)?;
-            let tab = if id == 8 { Tab::Todo } else { Tab::Clipboard };
-            CONTROLLER.with(|t| t.open(hwnd, card, tab))?;
+            let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };
+            open_module(hwnd, module)?;
         }
         id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
@@ -484,12 +485,12 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let dpi = GetDpiForWindow(hwnd);
                 if dpi == 0 { return Err(Error::from_win32()); }
                 let scale = dpi as f32 / 96.0;
-                let size = render::physical_size(&c, render::effective_scale(&c, dpi));
+                let plate = render::card_rect(&c, 1.0, render::effective_scale(&c, dpi));
                 let work = monitor_bounds(hwnd)?.rcWork;
                 let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
                 let margin = threshold.saturating_add(8);
                 let min_x = work.left.saturating_add(margin);
-                let max_x = work.right.saturating_sub(size.cx).saturating_sub(margin).max(min_x);
+                let max_x = work.right.saturating_sub(plate.right - plate.left).saturating_sub(margin).max(min_x);
                 let x = ((c.x as f32 * scale).round() as i32).clamp(min_x, max_x);
                 let scale = f64::from(scale);
                 let first = (f64::from(min_x) / scale).ceil();

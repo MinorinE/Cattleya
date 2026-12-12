@@ -24,10 +24,11 @@ use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
 use self::theme::ThemeAnimator;
 
-pub(crate) use self::animation::{shape_ease, Pace, Spring};
+pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
-    card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip, island_effective_scale,
+    anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
+    hit_test, in_resize_grip, island_effective_scale,
     mini_base_width, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
@@ -72,6 +73,7 @@ struct ArtistMask {
 
 #[derive(Default)]
 struct Cache {
+    module_labels: [Option<GlyphMask>; 3],
     island_title: Option<(String, f32, f32, GlyphMask)>,
     island_artist: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
@@ -87,6 +89,7 @@ struct Cache {
 
 impl Cache {
     fn clear_text(&mut self) {
+        self.module_labels = Default::default();
         self.title = None;
         self.island_title = None;
         self.island_artist = None;
@@ -105,6 +108,7 @@ pub(crate) struct Renderer {
     mini_stamp: Option<mini::Stamp>,
     handoff: animation::Handoff,
     morph: Spring,
+    depth: animation::Depth,
     theme: ThemeAnimator,
     cache: Cache,
     dib: Option<Dib>,
@@ -139,6 +143,7 @@ impl Renderer {
             mini_stamp: None,
             handoff: animation::Handoff::fixed(initial == 1.0, Instant::now()),
             morph: Spring::fixed(initial, Instant::now()),
+            depth: animation::Depth::new(Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::default(),
             dib: None,
@@ -156,9 +161,16 @@ impl Renderer {
         self.morph.value
     }
 
+    pub(crate) fn deep_t(&self) -> f32 {
+        self.depth.deep_t
+    }
+
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
-        self.handoff = animation::Handoff::fixed(expanded, Instant::now());
-        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+        let now = Instant::now();
+        self.handoff = animation::Handoff::fixed(expanded, now);
+        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, now);
+        self.depth = animation::Depth::new(now);
+        self.animation.deep_t = 0.0;
         self.cache.clear_static_base();
     }
 
@@ -193,6 +205,40 @@ impl Renderer {
         self.cache.clear_static_base();
     }
 
+    fn advance_levels(&mut self, dock: DockMode, expanded: bool, deep: bool, now: Instant) -> bool {
+        // Sample the outgoing axis first. A reversed handoff can still have
+        // shape == 1 on the previous frame, even while it is closing.
+        let wants_deep = expanded && deep;
+        let closing = !wants_deep && self.depth.update(false, now);
+        let open = expanded || closing;
+        // Switching dock families on release must begin at the level that
+        // was actually painted, not a stale spring from a previous dock.
+        let was_mini = self.animation.layers.take().is_some();
+        if dock.is_mini() && !was_mini {
+            self.handoff = animation::Handoff::fixed(self.morph.value == 1.0, now);
+        } else if !dock.is_mini() && was_mini {
+            self.morph = Spring::fixed(self.morph.value, now);
+        }
+        let shape_moving = if dock.is_mini() {
+            let (layers, active) = self.handoff.update(open, now);
+            self.animation.layers = Some(layers);
+            self.morph.value = layers.shape;
+            active
+        } else if dock.is_free() {
+            self.morph = Spring::fixed(1.0, now);
+            false
+        } else {
+            self.morph.update(
+                if open { 1.0 } else { 0.0 },
+                if open { 24.0 } else { 18.0 },
+                now,
+            )
+        };
+        let opening = wants_deep && self.depth.update(self.morph.value == 1.0, now);
+        self.animation.deep_t = self.depth.deep_t;
+        shape_moving || opening || closing
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn paint(
         &mut self,
@@ -201,33 +247,23 @@ impl Renderer {
         dpi: u32,
         media: Option<&MediaSnapshot>,
         expanded: bool,
+        deep: bool,
+        module: ActiveModule,
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
         let now = Instant::now();
         let old_morph = self.morph.value;
-        self.cache.update_cover(media, c.cover_transition, !self.suspended, now);
+        let old_depth = self.depth.deep_t;
+        let moving = self.advance_levels(c.dock_mode, expanded, deep, now);
+        self.animation.module = module.resolve(c);
+        let music = self.animation.module == ActiveModule::Music;
+        self.cache.update_cover(media, c.cover_transition, !self.suspended && (music || old_morph < 1.0), now);
         self.suspended = false;
         let cover_moving = self.cache.advance_cover(now);
         let target = self.cache.target_theme(c);
         let theme_moving = self.theme.update(target, now);
         let tokens = self.theme.tokens();
-        self.animation.layers = None;
-        let moving = if c.dock_mode.is_mini() {
-            let (layers, active) = self.handoff.update(expanded, now);
-            self.animation.layers = Some(layers);
-            self.morph.value = layers.shape;
-            active
-        } else if c.dock_mode.is_free() {
-            self.morph = Spring::fixed(1.0, now);
-            false
-        } else {
-            self.morph.update(
-                if expanded { 1.0 } else { 0.0 },
-                if expanded { 24.0 } else { 18.0 },
-                now,
-            )
-        };
         let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
         let pace = if c.dock_mode == DockMode::Strip && self.morph.value == 0.0 && !moving {
             self.animation.reset_text();
@@ -239,6 +275,12 @@ impl Renderer {
             self.animation.reset_text();
             let pace = self.mini.update(c, media, now);
             if theme_moving || cover_moving { Pace::Mini } else { pace }
+        } else if !music && self.morph.value == 1.0 {
+            // A hidden spectrum, progress track or cover must not run the frame clock.
+            self.mini.stop(now);
+            self.animation.reset_text();
+            self.cache.fade = None;
+            if moving || theme_moving { Pace::High } else { Pace::Idle }
         } else {
             self.mini.stop(now);
             let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
@@ -247,7 +289,8 @@ impl Renderer {
             }
             if moving || tween || theme_moving || cover_moving {
                 Pace::High
-            } else if steady {
+            } else if steady && (self.morph.value > 0.0 || c.spectrum_enabled) {
+                // A folded island draws the meter but not the playback timeline.
                 Pace::Steady
             } else {
                 Pace::Idle
@@ -255,7 +298,7 @@ impl Renderer {
         };
         self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
         let steady_media = media.filter(|_| {
-            pace == Pace::Steady
+            music && pace == Pace::Steady
                 && self.animation.playing
                 && hovered.is_none()
                 && pressed.is_none()
@@ -275,7 +318,8 @@ impl Renderer {
 
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
-        let stamp = (folded && !cover_moving && !theme_moving).then(|| {
+        let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.deep_t, now);
+        let stamp = (folded && landing.is_none() && !cover_moving && !theme_moving).then(|| {
             mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame())
         });
         let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
@@ -307,7 +351,7 @@ impl Renderer {
                 let mut surf = Surface::new(dib);
                 surf.restrict_to(area);
                 self.cache.draw(&mut surf, c, &tokens, media, fonts, scale, &self.animation,
-                    self.morph.value, &self.write, None)?;
+                    self.morph.value, &self.write)?;
             }
         } else {
             let mut surf = Surface::new(dib);
@@ -334,17 +378,88 @@ impl Renderer {
                     &self.animation,
                     self.morph.value,
                     &self.write,
-                    None,
                 )?;
             }
         }
-        let origin = if c.dock_mode.can_drag_folded() && self.morph.value != old_morph
+        let origin = if landing.is_some() {
+            landing
+        } else if (self.morph.value != old_morph || self.depth.deep_t != old_depth)
             && !crate::interaction::is_dragging() {
-            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value)?)
+            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.deep_t)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
         self.mini_stamp = stamp;
         Ok(pace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reversing_an_outgoing_handoff_never_runs_both_geometry_axes() -> Result<()> {
+        use std::time::Duration;
+        let mut renderer = unsafe { Renderer::new(1.0)? };
+        for dock in [DockMode::MiniLeft, DockMode::Island, DockMode::Strip] {
+            renderer.reset_morph(true);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            assert!(renderer.advance_levels(dock, false, false, at(0)));
+            // Reverse after a gap between frames, with the previous shape still at L2.
+            assert!(renderer.advance_levels(dock, true, true, at(150)));
+            assert!(renderer.advance_levels(dock, true, true, at(156)));
+            assert!(renderer.morph() < 1.0);
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(renderer.advance_levels(dock, true, true, at(600)));
+            assert_eq!(renderer.morph(), 1.0);
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(renderer.advance_levels(dock, false, false, at(730)));
+            assert_eq!(renderer.morph(), 1.0);
+            assert!(renderer.deep_t() > 0.0 && renderer.deep_t() < 1.0);
+            assert!(renderer.advance_levels(dock, false, false, at(860)));
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(!renderer.advance_levels(dock, false, false, at(1460)));
+            assert_eq!(renderer.morph(), 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switching_modules_clears_cover_and_shrinking_clears_canvas() -> Result<()> {
+        use ActiveModule::*;
+        const PIXEL: u32 = 0xffc81374;
+        let mut renderer = unsafe { Renderer::new(1.0)? };
+        renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] });
+        for card_style in CardStyle::ALL {
+            let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
+                enable_todo: true, enable_clipboard: true, ..Default::default() };
+            let tokens = ThemePalette::preset(c.theme);
+            let s = effective_scale(&c, 120);
+            let size = physical_size(&c, s);
+            let mut dib = unsafe { Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)? };
+            let mut surf = unsafe { Surface::new(&mut dib) };
+            unsafe {
+                ensure_fonts_for(&renderer.write, &renderer.catalog, renderer.icon_family,
+                    &mut renderer.fonts, &mut renderer.cache, &c, s)?;
+            }
+            let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
+            for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5), (Music, 0.0)] {
+                renderer.animation.module = module;
+                renderer.animation.deep_t = deep_t;
+                unsafe {
+                    renderer.cache.draw(&mut surf, &c, &tokens, None, fonts, s,
+                        &renderer.animation, 1.0, &renderer.write)?;
+                }
+                assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
+                let card = card_rect_at(&c, 1.0, deep_t, s);
+                for (y, row) in surf.pixels().chunks_exact(size.cx as usize).enumerate() {
+                    let end = if y < card.bottom as usize { card.right as usize } else { 0 };
+                    assert!(row[end..].iter().all(|&pixel| pixel == 0));
+                }
+            }
+        }
+        Ok(())
     }
 }

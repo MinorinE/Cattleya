@@ -2,7 +2,59 @@ use super::card::CONTROL_ORDER;
 use super::layout::ControlButton;
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveModule {
+    #[default]
+    Music,
+    Todo,
+    Clipboard,
+}
+
+impl ActiveModule {
+    pub(crate) fn enabled(self, c: &Config) -> bool {
+        match self {
+            Self::Music => true,
+            Self::Todo => c.enable_todo,
+            Self::Clipboard => c.enable_clipboard,
+        }
+    }
+
+    pub(crate) fn resolve(self, c: &Config) -> Self {
+        if self.enabled(c) { self } else { Self::Music }
+    }
+}
+
+// L2 <-> L3 has its own clock. Reversing retraces the very same easing curve;
+// the remaining time is proportional to the part of the curve left to travel.
+pub(super) struct Depth {
+    pub(super) deep_t: f32,
+    phase: Duration,
+    last: Instant,
+    opening: bool,
+}
+
+impl Depth {
+    const DURATION: Duration = Duration::from_millis(260);
+
+    pub(super) fn new(now: Instant) -> Self {
+        Self { deep_t: 0.0, phase: Duration::ZERO, last: now, opening: false }
+    }
+
+    pub(super) fn update(&mut self, target: bool, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.last);
+        self.last = now;
+        self.phase = if self.opening {
+            (self.phase + elapsed).min(Self::DURATION)
+        } else {
+            self.phase.saturating_sub(elapsed)
+        };
+        self.deep_t = super::layout::smooth(self.phase.as_secs_f32() / Self::DURATION.as_secs_f32());
+        self.opening = target;
+        self.phase != if target { Self::DURATION } else { Duration::ZERO }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Spring {
@@ -145,7 +197,45 @@ impl Handoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn depth_has_exact_deadlines_and_no_idle_wakeups() {
+        let start = Instant::now();
+        let mut d = Depth::new(start);
+        assert!(!d.update(false, start));
+        for target in [true, false] {
+            let now = start + Duration::from_secs(if target { 10 } else { 20 });
+            assert!(d.update(target, now));
+            for ms in 1..=260 {
+                let before = d.deep_t;
+                assert_eq!(d.update(target, now + Duration::from_millis(ms)), ms < 260);
+                assert!((0.0..=1.0).contains(&d.deep_t));
+                assert!(if target { d.deep_t > before } else { d.deep_t < before });
+            }
+            assert_eq!(d.deep_t, if target { 1.0 } else { 0.0 });
+            assert!(!d.update(target, now + Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn depth_retraces_the_current_frame_on_repeated_interrupts() {
+        let start = Instant::now();
+        let mut d = Depth::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(d.update(true, start));
+        assert!(d.update(true, at(74)));
+        let earlier = d.deep_t;
+        assert!(d.update(true, at(130)));
+        let middle = d.deep_t;
+        assert!(d.update(false, at(130)));
+        assert_eq!(d.deep_t, middle);
+        assert!(d.update(true, at(186)));
+        assert_eq!(d.deep_t, earlier);
+        assert!(d.update(false, at(242)));
+        assert_eq!(d.deep_t, middle);
+        assert!(!d.update(false, at(372)));
+        assert_eq!(d.deep_t, 0.0);
+    }
 
     #[test]
     fn opening_layers_use_independent_deadlines() {
@@ -213,6 +303,8 @@ mod tests {
 
 pub(super) struct Animation {
     pub(super) layers: Option<Layers>,
+    pub(super) deep_t: f32,
+    pub(super) module: ActiveModule,
     last_sample: Instant,
     text: Option<(String, String)>,
     text_start: Option<Instant>,
@@ -244,6 +336,8 @@ impl Animation {
         let fixed = |v| Spring::fixed(v, now);
         Self {
             layers: None,
+            deep_t: 0.0,
+            module: ActiveModule::Music,
             last_sample: now,
             text: None,
             text_start: None,

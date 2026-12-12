@@ -13,15 +13,15 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, DockMode, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_CARD_SCALE,
     MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_CARD_SCALE};
-use crate::frame::{modal, redraw, redraw_frame, refresh_hz, REFRESH_HZ};
-use crate::render::{self, ControlButton, ControlHit};
-use crate::toolbox::CONTROLLER;
+use crate::frame::{redraw, redraw_frame, refresh_hz, REFRESH_HZ};
+use crate::render::{self, ActiveModule, ControlButton, ControlHit};
 use crate::win32::{mouse_xy, track_mouse_leave, WM_MOUSELEAVE_MSG};
 use crate::{log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WORKER};
 
 #[derive(Default)]
 struct DockInteraction {
     inside:bool, hover_expanded:bool, transition:Option<Instant>,
+    wait_for_leave: bool,
     pinned: bool, peek_end: Option<Instant>,
     peek:f32, last_tick:Option<Instant>, counting:bool,
     track:Option<(String,String,String)>, initialized:bool,
@@ -38,6 +38,9 @@ impl DockInteraction {
             self.peek = 0.0;
             return (true, None);
         }
+        // A drop under a stationary mouse is not a new hover.
+        self.wait_for_leave &= inside;
+        let inside = inside && !self.wait_for_leave;
         if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
         if c.dock_mode.is_mini() {
             self.inside = inside;
@@ -93,10 +96,9 @@ struct ResizeDrag {
 
 #[derive(Clone, Copy)]
 enum DragTarget {
-    Window,
-    // Relative grab point survives both a partially expanded dock and a DPI change.
-    Dock { grip: (f32, f32) },
-    IslandGrip { window: RECT, offset: i32 },
+    // A relative grab point survives a DPI change. No mode is selected until release.
+    Card { grip: (f32, f32) },
+    Island { window: RECT, offset: i32 },
 }
 
 #[derive(Clone, Copy)]
@@ -104,6 +106,63 @@ struct CardPress {
     origin: POINT,
     target: DragTarget,
     expanded: bool,
+}
+
+impl CardPress {
+    fn new(c: &config::Config, dpi: u32, window: RECT, point: POINT, morph: f32, depth: f32) -> Self {
+        let expanded = c.dock_mode.is_free() || morph == 1.0;
+        let target = if !expanded && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
+            DragTarget::Island { window, offset: c.island_offset_x }
+        } else {
+            let r = render::card_rect_at(c, morph, depth, render::effective_scale(c, dpi));
+            DragTarget::Card { grip: (
+                (point.x - r.left) as f32 / (r.right - r.left) as f32,
+                (point.y - r.top) as f32 / (r.bottom - r.top) as f32,
+            ) }
+        };
+        let origin = POINT { x: window.left + point.x, y: window.top + point.y };
+        Self { origin, target, expanded }
+    }
+
+    fn dragged(self, cursor: POINT, threshold: SIZE, was_dragging: bool) -> bool {
+        was_dragging || cursor.x.abs_diff(self.origin.x) > threshold.cx.max(1) as u32
+            || cursor.y.abs_diff(self.origin.y) > threshold.cy.max(1) as u32
+    }
+
+    fn release(self, dragged: bool) -> Release {
+        if dragged { Release::Drop }
+        else if self.expanded { Release::ToggleDepth }
+        else { Release::Expand }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Release { Drop, Expand, ToggleDepth }
+
+// Positions are visible top-lefts, never transparent canvas origins. During a
+// Mini tear-off the outgoing shape stays in use until the handoff is complete.
+#[derive(Clone, Copy)]
+struct Landing {
+    from: POINT, to: POINT, start: Instant,
+    source: DockMode, target: DockMode, was_open: bool,
+}
+
+impl Landing {
+    fn opening(self) -> bool { !self.was_open && self.source.is_mini() && self.target.is_free() }
+
+    fn point(self, now: Instant, morph: f32) -> (POINT, bool) {
+        let elapsed = now.duration_since(self.start);
+        let (t, done) = if self.opening() {
+            (morph, elapsed >= Duration::from_millis(380) && morph == 1.0)
+        } else if self.target.is_mini() && self.was_open {
+            (1.0 - morph, morph == 0.0)
+        } else {
+            let phase = (elapsed.as_secs_f32() / 0.18).min(1.0);
+            (render::shape_ease(phase), phase == 1.0)
+        };
+        let lerp = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+        (POINT { x: lerp(self.from.x, self.to.x), y: lerp(self.from.y, self.to.y) }, done)
+    }
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -118,6 +177,10 @@ thread_local! {
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static CARD_PRESS: Cell<Option<CardPress>> = const { Cell::new(None) };
     static DRAGGING: Cell<bool> = const {Cell::new(false)};
+    static LANDING: Cell<Option<Landing>> = const { Cell::new(None) };
+    pub(crate) static DEEP: Cell<bool> = const { Cell::new(false) };
+    pub(crate) static DEEP_T: Cell<f32> = const { Cell::new(0.0) };
+    pub(crate) static MODULE: Cell<ActiveModule> = const { Cell::new(ActiveModule::Music) };
     pub(crate) static MORPH: Cell<f32> = const {Cell::new(1.0)};
     pub(crate) static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
     pub(crate) static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -131,6 +194,7 @@ pub(crate) fn clear_dock_hover() {
     DOCK.with(|slot| {
         let mut dock = slot.borrow_mut();
         dock.pinned = false;
+        dock.wait_for_leave = false;
         dock.peek_end = None;
         dock.peek = 0.0;
         dock.hover_expanded = false;
@@ -138,31 +202,68 @@ pub(crate) fn clear_dock_hover() {
         dock.inside = false;
     });
 }
-pub(crate) fn reset_dock() { DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default()); }
+pub(crate) fn reset_dock() {
+    DEEP.set(false);
+    LANDING.set(None);
+    DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
+}
+
+pub(crate) fn holding_card() -> bool { CARD_PRESS.get().is_some() || settling() }
+pub(crate) fn settling() -> bool { LANDING.get().is_some() }
+
+pub(crate) fn frame_config() -> config::Config {
+    let mut c = CONFIG.with(|slot| slot.borrow().clone());
+    if let Some(drop) = LANDING.get() {
+        if drop.opening() && !drop.point(Instant::now(), MORPH.get()).1 {
+            c.dock_mode = drop.source;
+        }
+    }
+    c
+}
+
+pub(crate) fn landing_origin(
+    c: &config::Config, s: f32, morph: f32, depth: f32, now: Instant,
+) -> Option<POINT> {
+    let drop = LANDING.get()?;
+    let (p, done) = drop.point(now, morph);
+    if done && c.dock_mode == drop.target { LANDING.set(None); }
+    let r = render::card_rect_at(c, morph, depth, s);
+    Some(POINT { x: p.x - r.left, y: p.y - r.top })
+}
+
+fn toggle_depth() {
+    if !dismiss_deep() { DEEP.set(true); }
+}
+
+pub(crate) fn dismiss_deep() -> bool {
+    if !DEEP.replace(false) { return false; }
+    expand_on_click();
+    true
+}
+
+pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()> {
+    if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
+    discard_pointer(hwnd);
+    crate::select_module(module);
+    let _ = SetForegroundWindow(hwnd);
+    DEEP.set(true);
+    redraw(hwnd)
+}
+
 pub(crate) fn is_dragging() -> bool { DRAGGING.get() }
+
+fn held_level() -> Option<bool> {
+    if let Some(press) = CARD_PRESS.get() { return Some(press.expanded); }
+    if let Some(drop) = LANDING.get() { return Some(drop.target.is_free()); }
+    (DEEP.get() || DEEP_T.get() > 0.0).then_some(true)
+}
 
 pub(crate) unsafe fn advance_dock(
     hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
 ) -> (bool, Option<Instant>) {
-    // Moving from a dock into its popup must not collapse it underneath the
-    // pointer. A visibility message resumes normal hover on dismissal.
-    if config.toolbox_enabled() {
-        if let Some(expanded) = CONTROLLER.with(|t| t.dock_target()) {
-            HOVER.set(None);
-            return (expanded, None);
-        }
-    }
-    if let Some(press) = CARD_PRESS.get() {
-        if is_dragging() || matches!(press.target, DragTarget::IslandGrip { .. })
-            || (!press.expanded && config.dock_mode == DockMode::Strip) {
-            return (false, None);
-        }
-        // A held Level 2 card cannot fold while a click is pending.
-        if press.expanded { return (true, None); }
-    } else if is_dragging() {
-        // The native caption loop owns an expanded card.
-        return (true, None);
-    }
+    // Keep the level at button-down through every move, even if a hover or
+    // track-change timer fires while capture is held.
+    if let Some(expanded) = held_level() { return (expanded, None); }
     if SEEK.get().is_some() {
         if seek_preview(media).is_some() { return (true, None); }
         clear_pointer(hwnd);
@@ -176,19 +277,17 @@ pub(crate) unsafe fn advance_dock(
         {
             let scale = render::effective_scale(config, dpi);
             (contains(config, scale, cursor.x, cursor.y)
-                && !(MORPH.get() == 0.0 && matches!(render::hit_test(config, dpi, 0.0, cursor.x, cursor.y),
-                    Some(ControlHit::IslandGrip)))
-                && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none()) || (config.dock_mode.can_drag_folded()
-                && DOCK.with(|slot| slot.borrow().inside)
-                && dock_frame_origin(hwnd, config, dpi, 0.0).is_ok_and(|base|
-                    render::contains(config, 0.0, scale, screen.x - base.x, screen.y - base.y)))
+                && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none())
+                || (MORPH.get() > 0.0 && DOCK.with(|slot| slot.borrow().inside)
+                    && dock_frame_origin(hwnd, config, dpi, 0.0, 0.0).is_ok_and(|base|
+                        render::contains(config, 0.0, 0.0, scale, screen.x - base.x, screen.y - base.y)))
         };
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
         track_mouse_leave(hwnd);
     }
     if !config.dock_mode.is_free() {
         HOVER.set(if inside && media.is_some() {
-            match render::hit_test(config, dpi, MORPH.get(), cursor.x, cursor.y) {
+            match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
                 Some(ControlHit::Playback(button)) => Some(button),
                 _ => None,
             }
@@ -292,7 +391,7 @@ fn fit_visible(origin: POINT, r: RECT, work: RECT) -> POINT {
     }
 }
 
-fn dock_origin(c: &config::Config, s: f32, work: RECT, saved: POINT, morph: f32) -> POINT {
+fn dock_origin(c: &config::Config, s: f32, work: RECT, saved: POINT, morph: f32, depth: f32) -> POINT {
     let folded = render::card_rect(c, 0.0, s);
     let x = match c.dock_mode {
         DockMode::MiniLeft => work.left - folded.left,
@@ -302,7 +401,7 @@ fn dock_origin(c: &config::Config, s: f32, work: RECT, saved: POINT, morph: f32)
     let anchor = fit_visible(POINT { x, y: saved.y }, folded, work);
     if morph == 0.0 { return anchor; }
     // Recompute from the folded anchor. Edge pushes during expansion are never saved.
-    fit_visible(anchor, render::card_rect(c, morph, s), work)
+    fit_visible(anchor, render::card_rect_at(c, morph, depth, s), work)
 }
 
 fn physical(logical: i32, dpi: u32) -> i32 {
@@ -310,7 +409,8 @@ fn physical(logical: i32, dpi: u32) -> i32 {
 }
 
 fn saved_origin(c: &config::Config, dpi: u32) -> POINT {
-    POINT { x: physical(c.x, dpi), y: physical(c.y, dpi) }
+    let delta = render::anchor_delta(c, render::effective_scale(c, dpi));
+    POINT { x: physical(c.x, dpi).saturating_add(delta.x), y: physical(c.y, dpi).saturating_add(delta.y) }
 }
 
 // Round outward at the endpoints; on restore fit_visible puts back the last
@@ -324,53 +424,65 @@ fn save_strip_anchor(c: &mut config::Config, origin: POINT, work: RECT, monitor:
     let s = render::effective_scale(c, dpi);
     let r = render::card_rect(c, 0.0, s);
     let tolerance = if c.edge_snap_enabled { physical(c.edge_snap_distance, dpi) } else { 0 };
-    let snap = |p: i32, lo: i32, hi: i32| {
+    let delta = render::anchor_delta(c, s);
+    let snap = |p: i32, lo: i32, hi: i32, shift: i32| {
         let hi = hi.max(lo);
         let p = p.clamp(lo, hi);
         let nearest = if p - lo <= hi - p { lo } else { hi };
         let aligned = if (p - nearest).abs() <= tolerance { nearest } else { p };
-        saved_axis(aligned, lo, hi, dpi)
+        saved_axis(aligned - shift, lo - shift, hi - shift, dpi)
     };
-    c.x = snap(origin.x, work.left - r.left, work.right - r.right);
-    c.y = snap(origin.y, work.top - r.top, work.bottom - r.bottom);
+    c.x = snap(origin.x, work.left - r.left, work.right - r.right, delta.x);
+    c.y = snap(origin.y, work.top - r.top, work.bottom - r.bottom, delta.y);
 
     // The taskbar owns the island's vertical baseline. Carry the horizontal
-    // center across modes, reserving enough space for its expanded canvas.
+    // center across modes; the open card can shift without moving this anchor.
     let anchor = fit_visible(saved_origin(c, dpi), r, work);
     let pill = (c.island_width as f32 * render::island_effective_scale(c, dpi)).round() as i32;
-    let room = (monitor.right - monitor.left - render::physical_size(c, s).cx.max(pill)).max(0);
+    let room = (monitor.right - monitor.left - pill).max(0);
     let offset = anchor.x + (r.left + r.right - pill) / 2 - monitor.left;
     let dip = 96.0 / f64::from(dpi);
     c.island_offset_x = (f64::from(offset) * dip).round().clamp(0.0, (f64::from(room) * dip).floor()) as i32;
 }
 
-pub(crate) unsafe fn dock_frame_origin(hwnd: HWND, c: &config::Config, dpi: u32, morph: f32) -> Result<POINT> {
-    let work = monitor_bounds(hwnd)?.rcWork;
-    Ok(dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), morph))
+pub(crate) unsafe fn dock_frame_origin(
+    hwnd: HWND, c: &config::Config, dpi: u32, morph: f32, deep_t: f32,
+) -> Result<POINT> {
+    let monitor = monitor_bounds(hwnd)?;
+    let s = render::effective_scale(c, dpi);
+    if matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
+        let mut bounds = RECT::default();
+        GetWindowRect(hwnd, &mut bounds)?;
+        let (base, lo, hi) = island_axis(c, &monitor, s, morph, deep_t);
+        return Ok(POINT { x: base.saturating_add(physical(c.island_offset_x, dpi)).clamp(lo, hi), y: bounds.top });
+    }
+    Ok(dock_origin(c, s, monitor.rcWork, saved_origin(c, dpi), morph, deep_t))
 }
 
-// A strip can have a negative canvas origin at a corner. When converting to
-// free-floating mode, keep the visible expanded card, not that clear margin.
+// Both settings and tray callers have already selected Floating. Compute the
+// old Strip's visible L2 before storing the new free card's top-left.
 pub(crate) unsafe fn float_from_strip(hwnd: HWND, c: &mut config::Config) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let p = dock_frame_origin(hwnd, c, dpi, 1.0)?;
-    c.x = (f64::from(p.x) * 96.0 / f64::from(dpi)).round() as i32;
-    c.y = (f64::from(p.y) * 96.0 / f64::from(dpi)).round() as i32;
+    let strip = config::Config { dock_mode: DockMode::Strip, ..c.clone() };
+    let p = dock_frame_origin(hwnd, &strip, dpi, 1.0, 0.0)?;
+    let r = render::card_rect(&strip, 1.0, render::effective_scale(c, dpi));
+    c.x = (f64::from(p.x + r.left) * 96.0 / f64::from(dpi)).round() as i32;
+    c.y = (f64::from(p.y + r.top) * 96.0 / f64::from(dpi)).round() as i32;
     Ok(())
 }
 
-// Keep both endpoints on screen: the canvas is as wide as the larger of
-// the pill and the expanded card. Offsets are in display DIP, not card DIP.
-fn island_axis(mode: DockMode, monitor: &MONITORINFO, width: i32) -> (i32, i32, i32) {
+// Clamp the visible pill, not the clear L3 canvas. Expansion can temporarily
+// move either island away from an edge without changing the saved DIP offset.
+fn island_axis(c: &config::Config, monitor: &MONITORINFO, s: f32, m: f32, d: f32) -> (i32, i32, i32) {
     let screen = monitor.rcMonitor;
     let work = monitor.rcWork;
-    let base = if mode == DockMode::IslandTop {
-        screen.left + (screen.right - screen.left - width) / 2
-    } else {
-        screen.left
-    };
-    (base, work.left, (work.right - width).max(work.left))
+    let base = if c.dock_mode == DockMode::IslandTop {
+        screen.left + (screen.right - screen.left - render::physical_size(c, s).cx) / 2
+    } else { screen.left };
+    let r = render::card_rect_at(c, m, d, s);
+    let lo = work.left - r.left;
+    (base, lo, (work.right - r.right).max(lo))
 }
 
 pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
@@ -409,12 +521,11 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
                 let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
                 tb.top + margin + pill_h - size().cy
             };
-            let (base, lo, hi) = island_axis(c.dock_mode, &monitor, size().cx);
+            let (base, lo, hi) = island_axis(c, &monitor, render::effective_scale(c, dpi), MORPH.get(), DEEP_T.get());
             (base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y)
         }
-        DockMode::Floating=>(px(c.x),px(c.y)),
-        DockMode::MiniLeft | DockMode::MiniRight | DockMode::Strip => {
-            let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), MORPH.get());
+        DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight | DockMode::Strip => {
+            let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), MORPH.get(), DEEP_T.get());
             (p.x, p.y)
         }
     };
@@ -423,68 +534,73 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
     Ok(())
 }
 
-pub(crate) unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
-    let mut bounds = RECT::default();
-    GetWindowRect(hwnd, &mut bounds)?;
-    let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 { return Err(Error::from_win32()); }
-    let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
-    let mut c=CONFIG.with(|slot|slot.borrow().clone());
-    let old_mode = c.dock_mode;
-    let s = render::effective_scale(&c, dpi);
-    let mut visible = bounds;
-    let monitor = if snap && old_mode.can_drag_folded() {
-        let local = render::card_rect(&c, 0.0, s);
-        visible = RECT { left: bounds.left + local.left, right: bounds.left + local.right,
-            top: bounds.top + local.top, bottom: bounds.top + local.bottom };
-        let mut cursor = POINT::default();
-        GetCursorPos(&mut cursor)?;
-        monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?
-    } else {
-        monitor_bounds(hwnd)?
-    };
+fn place_drop(
+    c: &mut config::Config, visible: RECT, monitor: &MONITORINFO, dpi: u32,
+    expanded: bool, depth: f32, now: Instant,
+) -> Option<Landing> {
+    let source = c.dock_mode;
     let work = monitor.rcWork;
-    if snap && old_mode != DockMode::Strip {
+    let from = POINT { x: visible.left, y: visible.top };
+    let s = render::effective_scale(c, dpi);
+    let to = if !expanded && source == DockMode::Strip {
+        let strip = render::card_rect(c, 0.0, s);
+        let origin = POINT { x: from.x - strip.left, y: from.y - strip.top };
+        save_strip_anchor(c, origin, work, monitor.rcMonitor, dpi);
+        let saved = dock_origin(c, s, work, saved_origin(c, dpi), 0.0, 0.0);
+        POINT { x: saved.x + strip.left, y: saved.y + strip.top }
+    } else {
+        // The sole snap decision. This is called on button-up, never on move.
         c.dock_mode = if c.edge_snap_enabled {
             snap_mode(visible, work, physical(c.edge_snap_distance, dpi))
         } else { DockMode::Floating };
-    }
-    if c.dock_mode != old_mode {
-        reset_dock();
-        let expanded = c.dock_mode.is_free() || old_mode.is_free();
-        RENDERER.with(|slot| {
-            if let Ok(mut state) = slot.try_borrow_mut() {
-                if let Some(renderer) = state.as_mut() { renderer.reset_morph(expanded); }
-            }
-        });
-        MORPH.set(if expanded { 1.0 } else { 0.0 });
-    }
-    if c.dock_mode == DockMode::Strip && snap {
-        let origin = POINT { x: bounds.left, y: bounds.top };
-        save_strip_anchor(&mut c, origin, work, monitor.rcMonitor, dpi);
-        let p = dock_origin(&c, s, work, saved_origin(&c, dpi), 0.0);
-        SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
-    } else if c.dock_mode.is_mini() {
-        let folded = render::card_rect(&c, 0.0, s);
-        let y = if !snap { physical(c.y, dpi) }
-            else if visible.top <= work.top { work.top - folded.top }
-            else if visible.bottom >= work.bottom { work.bottom - folded.bottom }
-            else if old_mode.is_mini() { visible.top - folded.top }
-            else { bounds.top };
-        let anchor = dock_origin(&c, s, work, POINT { x: 0, y }, 0.0);
-        c.y = saved_axis(anchor.y, work.top - folded.top, work.bottom - folded.bottom, dpi);
-        let p = dock_origin(&c, s, work, saved_origin(&c, dpi), MORPH.get());
-        SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
-    } else if c.dock_mode.is_free() {
-        let mut p = POINT { x: bounds.left, y: bounds.top };
-        if old_mode.is_mini() {
-            let r = render::card_rect(&c, 1.0, s);
-            p.x = if old_mode == DockMode::MiniRight { visible.right - r.right } else { visible.left };
-            p = fit_visible(p, r, work);
-            SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
+        if c.dock_mode.is_mini() {
+            let folded = render::card_rect(c, 0.0, s);
+            let delta = render::anchor_delta(c, s);
+            let top = work.top - folded.top;
+            let bottom = (work.bottom - folded.bottom).max(top);
+            let y = (visible.top + (visible.bottom - visible.top - (folded.bottom - folded.top)) / 2
+                - folded.top).clamp(top, bottom);
+            c.y = saved_axis(y - delta.y, top - delta.y, bottom - delta.y, dpi);
+            let anchor = dock_origin(c, s, work, saved_origin(c, dpi), 0.0, 0.0);
+            POINT { x: anchor.x + folded.left, y: anchor.y + folded.top }
+        } else {
+            let plate = render::card_rect_at(c, 1.0, depth, s);
+            let point = if expanded { from } else {
+                POINT {
+                    x: if source == DockMode::MiniRight { visible.right - plate.right } else { visible.left },
+                    y: visible.top + (visible.bottom - visible.top - plate.bottom) / 2,
+                }
+            };
+            let p = fit_visible(point, plate, work);
+            c.x = saved_axis(p.x, work.left, work.right - plate.right, dpi);
+            c.y = saved_axis(p.y, work.top, work.bottom - plate.bottom, dpi);
+            p
         }
-        c.x = logical(p.x);
-        c.y = logical(p.y);
+    };
+    (source != c.dock_mode || from != to || (expanded && c.dock_mode.is_mini()))
+        .then_some(Landing { from, to, source, target: c.dock_mode, was_open: expanded, start: now })
+}
+
+pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
+    let mut c = CONFIG.with(|slot| slot.borrow().clone());
+    if snap {
+        let mut bounds = RECT::default();
+        GetWindowRect(hwnd, &mut bounds)?;
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return Err(Error::from_win32()); }
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor)?;
+        let monitor = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?;
+        let depth = DEEP_T.get();
+        let m = MORPH.get();
+        let r = render::card_rect_at(&c, m, depth, render::effective_scale(&c, dpi));
+        let visible = RECT { left: bounds.left + r.left, right: bounds.left + r.right,
+            top: bounds.top + r.top, bottom: bounds.top + r.bottom };
+        let expanded = m == 1.0 || c.dock_mode.is_free();
+        LANDING.set(place_drop(&mut c, visible, &monitor, dpi, expanded, depth, Instant::now()));
+        if !c.dock_mode.is_free() { DEEP.set(false); }
+        clear_dock_hover();
+        DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
     }
     let (mode, x, y, offset) = (c.dock_mode, c.x, c.y, c.island_offset_x);
     CONFIG.with(|slot| *slot.borrow_mut() = c);
@@ -507,6 +623,7 @@ pub(crate) unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
 // Reconfiguring a card is not a mouse-up. In particular, ReleaseCapture can
 // synchronously send WM_CAPTURECHANGED, which normally *saves* an active resize.
 pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
+    LANDING.set(None);
     RESIZING.set(None);
     clear_pointer(hwnd);
     DRAGGING.set(false);
@@ -518,12 +635,12 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
         if DRAGGING.replace(false) {
             let c = CONFIG.with(|slot| {
                 let mut c = slot.borrow_mut();
-                if let DragTarget::IslandGrip { offset, .. } = press.target {
+                if let DragTarget::Island { offset, .. } = press.target {
                     c.island_offset_x = offset;
                 }
                 c.clone()
             });
-            warn("restore cancelled drag", position(hwnd, &c, false));
+            warn("restore cancelled drag", position(hwnd, &c, true));
         }
     }
     HOVER.set(None);
@@ -532,7 +649,7 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
 }
 
 fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
-    render::contains(c, MORPH.get(), s, x, y)
+    render::contains(c, MORPH.get(), DEEP_T.get(), s, x, y)
 }
 
 pub(crate) unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
@@ -540,29 +657,13 @@ pub(crate) unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     GetWindowRect(main, &mut bounds)?;
     let dpi = GetDpiForWindow(main);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let morph = MORPH.get();
-    let target = morph.round(); // Same endpoint as Controller::dock_target for tray opens.
-    let mut origin = POINT { x: bounds.left, y: bounds.top };
-    let local = CONFIG.with(|slot| -> Result<RECT> {
-        let c = slot.borrow();
-        let scale = render::effective_scale(&c, dpi);
-        let mut card = render::card_rect(&c, target, scale);
-        if morph != target {
-            if c.dock_mode.can_drag_folded() {
-                origin = dock_frame_origin(main, &c, dpi, target)?;
-            }
-            // A tray command may arrive mid-morph. Keep the current frame clear too.
-            let now = render::card_rect(&c, morph, scale);
-            card.top = card.top.min(bounds.top - origin.y + now.top);
-            card.bottom = card.bottom.max(bounds.top - origin.y + now.bottom);
-        }
-        Ok(card)
-    })?;
+    let c = frame_config();
+    let local = render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi));
     Ok(RECT {
-        left: origin.x.saturating_add(local.left),
-        right: origin.x.saturating_add(local.right),
-        top: origin.y.saturating_add(local.top),
-        bottom: origin.y.saturating_add(local.bottom),
+        left: bounds.left.saturating_add(local.left),
+        right: bounds.left.saturating_add(local.right),
+        top: bounds.top.saturating_add(local.top),
+        bottom: bounds.top.saturating_add(local.bottom),
     })
 }
 
@@ -580,7 +681,7 @@ unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit> {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
-        render::hit_test(&c, dpi, MORPH.get(), x, y)
+        render::hit_test(&c, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), x, y)
     })
 }
 
@@ -614,7 +715,7 @@ fn seek_target(r: RECT, (x, y): (i32, i32), track_id: u64, held: Option<SeekDrag
 unsafe fn progress_area(hwnd: HWND) -> Option<RECT> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return None; }
-    CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get()))
+    CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get(), DEEP_T.get(), MODULE.get()))
 }
 
 unsafe fn on_progress(hwnd: HWND, x: i32, y: i32) -> bool {
@@ -630,7 +731,7 @@ unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<
 fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<ResizeEdge> {
     if morph != 0.0 || c.click_through || matches!(c.dock_mode, DockMode::Floating | DockMode::Strip) { return None; }
     let scale = render::effective_scale(c, dpi);
-    if !render::contains(c, morph, scale, x, y) { return None; }
+    if !render::contains(c, morph, 0.0, scale, x, y) { return None; }
     let bounds = render::card_rect(c, morph, scale);
     let zone = (7.0 * dpi as f32 / 96.0).round() as i32;
     if c.dock_mode != DockMode::MiniLeft && x - bounds.left < zone {
@@ -647,7 +748,7 @@ unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> Option<ResizeEdge> {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         let morph = MORPH.get();
-        if render::in_resize_grip(&c, dpi, morph, x, y) {
+        if render::in_resize_grip(&c, dpi, morph, DEEP_T.get(), MODULE.get(), x, y) {
             Some(ResizeEdge::Corner)
         } else {
             dock_resize_edge(&c, dpi, morph, x, y)
@@ -667,8 +768,9 @@ unsafe fn resize_origin(hwnd: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
         let target = match c.dock_mode {
             DockMode::Strip => return None,
             DockMode::Floating => {
-                let size = render::physical_size(&c, scale);
-                ResizeTarget::Main { scale: c.card_scale, width: size.cx as f32 / c.card_scale, height: size.cy as f32 / c.card_scale }
+                let r = render::card_rect(&c, 1.0, scale);
+                ResizeTarget::Main { scale: c.card_scale, width: (r.right - r.left) as f32 / c.card_scale,
+                    height: (r.bottom - r.top) as f32 / c.card_scale }
             }
             DockMode::Island | DockMode::IslandTop => ResizeTarget::Island {
                 width: c.island_width, offset: c.island_offset_x, scale: render::island_effective_scale(&c, dpi), dpi_scale,
@@ -762,35 +864,35 @@ pub(crate) unsafe fn finish_resize(hwnd: HWND) {
 fn expand_on_click() {
     DOCK.with(|slot| {
         let mut dock = slot.borrow_mut();
+        dock.wait_for_leave = false;
         dock.hover_expanded = true;
         dock.transition = None;
     });
 }
 
-unsafe fn press_card(hwnd: HWND, x: i32, y: i32, island_grip: bool) -> Result<()> {
+unsafe fn press_card(hwnd: HWND, x: i32, y: i32) -> Result<()> {
     let mut window = RECT::default();
     GetWindowRect(hwnd, &mut window)?;
-    let origin = POINT { x: window.left + x, y: window.top + y };
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let morph = MORPH.get();
-    let target = CONFIG.with(|slot| {
-        let c = slot.borrow();
-        if island_grip {
-            DragTarget::IslandGrip { window, offset: c.island_offset_x }
-        } else if c.dock_mode.can_drag_folded() {
-            let r = render::card_rect(&c, morph, render::effective_scale(&c, dpi));
-            let grip = ((x - r.left) as f32 / (r.right - r.left) as f32,
-                (y - r.top) as f32 / (r.bottom - r.top) as f32);
-            DragTarget::Dock { grip }
-        } else {
-            DragTarget::Window
-        }
-    });
+    let press = CONFIG.with(|slot| CardPress::new(&slot.borrow(), dpi, window, POINT { x, y },
+        MORPH.get(), DEEP_T.get()));
     SetCapture(hwnd);
     if GetCapture() != hwnd { return Err(Error::from_win32()); }
-    CARD_PRESS.set(Some(CardPress { origin, target, expanded: morph == 1.0 }));
-    Ok(())
+    CARD_PRESS.set(Some(press));
+    if !press.expanded {
+        // Cancel a just-armed hover before its first visible frame. During an
+        // in-flight reversal let the existing animation converge normally.
+        clear_dock_hover();
+        if MORPH.get() == 0.0 {
+            RENDERER.with(|slot| {
+                if let Ok(mut renderer) = slot.try_borrow_mut() {
+                    if let Some(renderer) = renderer.as_mut() { renderer.reset_morph(false); }
+                }
+            });
+        }
+    }
+    redraw(hwnd)
 }
 
 fn drag_dock_origin(r: RECT, work: RECT, cursor: POINT, grip: (f32, f32)) -> POINT {
@@ -800,81 +902,47 @@ fn drag_dock_origin(r: RECT, work: RECT, cursor: POINT, grip: (f32, f32)) -> POI
     }, r, work)
 }
 
-unsafe fn move_island(hwnd: HWND, window: RECT, dx: i32) -> Result<()> {
-    let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 { return Err(Error::from_win32()); }
-    let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
-    let (base, lo, hi) = island_axis(mode, &monitor_bounds(hwnd)?, window.right - window.left);
+fn island_drag(
+    c: &config::Config, monitor: &MONITORINFO, dpi: u32, window: RECT, dx: i32,
+) -> (POINT, i32) {
+    let (base, lo, hi) = island_axis(c, monitor, render::effective_scale(c, dpi), 0.0, 0.0);
     let x = window.left.saturating_add(dx).clamp(lo, hi);
-    let offset = saved_axis(x - base, lo - base, hi - base, dpi);
-    let changed = CONFIG.with(|slot| {
-        std::mem::replace(&mut slot.borrow_mut().island_offset_x, offset) != offset
-    });
-    if changed {
-        // No repaint, refresh-rate query or file I/O on the pointer's hot path.
-        let x = base.saturating_add(physical(offset, dpi)).clamp(lo, hi);
-        SetWindowPos(hwnd, None, x, window.top, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
-    }
-    Ok(())
+    (POINT { x, y: window.top }, saved_axis(x - base, lo - base, hi - base, dpi))
 }
 
-unsafe fn move_press(hwnd: HWND, press: CardPress, releasing: bool) -> Result<()> {
+unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
     let mut cursor = POINT::default();
     GetCursorPos(&mut cursor)?;
-    let first = !is_dragging();
-    if first {
-        if cursor.x.abs_diff(press.origin.x) <= GetSystemMetrics(SM_CXDRAG).max(1) as u32
-            && cursor.y.abs_diff(press.origin.y) <= GetSystemMetrics(SM_CYDRAG).max(1) as u32 {
-            return Ok(());
-        }
-        CONTROLLER.with(|t| t.hide());
-        if CARD_PRESS.get().is_none() { return Ok(()); }
-        DRAGGING.set(true);
-    }
-    let grip = match press.target {
-        DragTarget::Window => {
-            // Never enter the native modal move loop after button-up.
-            if !releasing { drag_card(hwnd); }
-            return Ok(());
-        }
-        DragTarget::IslandGrip { window, .. } => {
-            return move_island(hwnd, window, cursor.x.saturating_sub(press.origin.x));
-        }
-        DragTarget::Dock { grip } => grip,
+    let dragging = is_dragging();
+    let limit = if dragging { SIZE::default() } else {
+        SIZE { cx: GetSystemMetrics(SM_CXDRAG), cy: GetSystemMetrics(SM_CYDRAG) }
     };
-    if first {
-        RENDERER.with(|slot| {
-            if let Ok(mut state) = slot.try_borrow_mut() {
-                if let Some(renderer) = state.as_mut() { renderer.reset_morph(false); }
-            }
-        });
-        if CONFIG.with(|slot| slot.borrow().dock_mode == DockMode::Strip) {
-            clear_dock_hover();
-        }
-        if MORPH.replace(0.0) != 0.0 { sync_audio(); }
-    }
-    let work = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?.rcWork;
+    if !press.dragged(cursor, limit, dragging) { return Ok(()); }
+    DRAGGING.set(true);
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let r = CONFIG.with(|slot| {
-        let c = slot.borrow();
-        render::card_rect(&c, 0.0, render::effective_scale(&c, dpi))
-    });
-    let p = drag_dock_origin(r, work, cursor, grip);
-    SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
-    if first { redraw(hwnd)?; }
-    Ok(())
-}
-
-unsafe fn drag_card(hwnd: HWND) {
-    CARD_PRESS.set(None);
-    if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-    modal(hwnd, || SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0)));
-    REFRESH_HZ.set(refresh_hz(hwnd));
-    if DRAGGING.replace(false) && IsWindow(hwnd).as_bool() {
-        warn("save position", save_position(hwnd, true));
-        warn("snap redraw", redraw(hwnd));
-    }
+    // The hot path only moves the existing layered window. In particular, no
+    // snap, dock-mode mutation, file I/O or forced transition to a Mini here.
+    let p = match press.target {
+        DragTarget::Island { window, .. } => {
+            let monitor = monitor_bounds(hwnd)?;
+            CONFIG.with(|slot| {
+                let mut c = slot.borrow_mut();
+                let (p, offset) = island_drag(&c, &monitor, dpi, window, cursor.x.saturating_sub(press.origin.x));
+                c.island_offset_x = offset;
+                p
+            })
+        }
+        DragTarget::Card { grip } => {
+            let work = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?.rcWork;
+            let r = CONFIG.with(|slot| {
+                let c = slot.borrow();
+                render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi))
+            });
+            drag_dock_origin(r, work, cursor, grip)
+        }
+    };
+    SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)
 }
 
 unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<()> {
@@ -882,33 +950,32 @@ unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<(
         clear_pointer(hwnd);
         return Ok(());
     }
-    // A coalesced mouse move can leave the last motion visible only at button-up.
-    move_press(hwnd, press, true)?;
+    // Coalescing can leave the entire drag visible only on the final mouse-up.
+    move_press(hwnd, press)?;
     if CARD_PRESS.take().is_none() { return Ok(()); }
-    let moved = DRAGGING.replace(false);
+    let action = press.release(DRAGGING.replace(false));
     ReleaseCapture()?;
-    if moved {
-        match press.target {
-            DragTarget::IslandGrip { .. } => {
+    match action {
+        Release::Drop => match press.target {
+            DragTarget::Island { .. } => {
                 let offset = CONFIG.with(|slot| slot.borrow().island_offset_x);
                 config::update_keys(&[("island_offset_x", &offset.to_string())]);
+                DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
                 settings::sync_external();
             }
-            DragTarget::Dock { .. } => {
+            DragTarget::Card { .. } => {
                 REFRESH_HZ.set(refresh_hz(hwnd));
                 save_position(hwnd, true)?;
             }
-            DragTarget::Window => {}
+        },
+        Release::ToggleDepth => {
+            let (x, y) = mouse_xy(lparam);
+            if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none()
+                && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
+                toggle_depth();
+            }
         }
-    } else if press.expanded && MORPH.get() == 1.0 && CONFIG.with(|slot| slot.borrow().toolbox_enabled()) {
-        let (x, y) = mouse_xy(lparam);
-        if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none()
-            && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
-            let card = card_screen_rect(hwnd)?;
-            CONTROLLER.with(|t| t.toggle(hwnd, card))?;
-        }
-    } else if !press.expanded && CONFIG.with(|slot| slot.borrow().dock_mode == DockMode::Strip) {
-        expand_on_click();
+        Release::Expand => expand_on_click(),
     }
     Ok(())
 }
@@ -918,10 +985,11 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         let lost = matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
             | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
             || (message == WM_ACTIVATEAPP && wparam.0 == 0);
-        let stale_grip = matches!(press.target, DragTarget::IslandGrip { .. })
+        let stale_axis = matches!(press.target, DragTarget::Island { .. })
             && matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE);
         let escape = message == WM_KEYDOWN && wparam.0 == crate::VK_ESCAPE_KEY;
-        if lost || stale_grip || escape {
+        if lost || stale_axis || escape {
+            if escape { dismiss_deep(); }
             clear_pointer(hwnd);
             warn("cancel card press", redraw(hwnd));
             if escape { return Some(LRESULT(0)); }
@@ -955,23 +1023,15 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             || (message == WM_KEYDOWN && wparam.0 == crate::VK_ESCAPE_KEY)
         {
             clear_pointer(hwnd);
+            if message == WM_KEYDOWN { dismiss_deep(); }
             warn("cancel seek", redraw(hwnd));
             return Some(LRESULT(0));
         }
     }
     match message {
-        // Keep the owned popup active until we know whether this is a
-        // toggle. Otherwise WA_INACTIVE could close it before button-down.
-        WM_MOUSEACTIVATE if CONTROLLER.with(|t| t.dock_target().is_some()) => {
-            Some(LRESULT(MA_NOACTIVATE as isize))
-        }
-        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
-            CONTROLLER.with(|t| t.hide());
-            None
-        }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
-            let held = CARD_PRESS.get().is_some_and(|p| matches!(p.target, DragTarget::IslandGrip { .. }));
+            let held = is_dragging();
             let icon = if held {
                 Some(IDC_SIZEALL)
             } else {
@@ -985,8 +1045,6 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 match edge {
                     Some(ResizeEdge::Corner) => Some(IDC_SIZENWSE),
                     Some(_) => Some(IDC_SIZEWE),
-                    None if MORPH.get() == 0.0 && matches!(control_at(hwnd, point.x, point.y),
-                        Some(ControlHit::IslandGrip)) => Some(IDC_SIZEALL),
                     None => None,
                 }
             };
@@ -1009,7 +1067,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 return Some(LRESULT(0));
             }
             if let Some(press) = CARD_PRESS.get() {
-                if let Err(err) = move_press(hwnd, press, false) {
+                if let Err(err) = move_press(hwnd, press) {
                     clear_pointer(hwnd);
                     log(format_args!("WARN card drag: {err}"));
                     warn("cancel card drag", redraw(hwnd));
@@ -1026,20 +1084,17 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
-            if !on_card(hwnd,lparam) {return Some(LRESULT(0));}
+            if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
             let (x, y) = mouse_xy(lparam);
             let hit = control_at(hwnd, x, y);
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
-            if matches!(hit, Some(ControlHit::IslandGrip)) {
-                CONTROLLER.with(|t| t.hide());
-                clear_dock_hover();
-                warn("press island grip", press_card(hwnd, x, y, true));
-                warn("hold folded island", redraw(hwnd));
+            if let Some(ControlHit::Module(module)) = hit {
+                crate::select_module(module);
+                warn("switch module", redraw(hwnd));
                 return Some(LRESULT(0));
             }
             // The lane stays a control even if the current track cannot seek.
             if on_progress(hwnd, x, y) {
-                CONTROLLER.with(|t| t.hide());
                 if let Some(drag) = seek_at(hwnd, lparam, None) {
                     SetCapture(hwnd);
                     if GetCapture() == hwnd {
@@ -1051,7 +1106,6 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 return Some(LRESULT(0));
             }
             if let Some(edge) = resize_grip(hwnd, x, y) {
-                CONTROLLER.with(|t| t.hide());
                 let Some(drag) = resize_origin(hwnd, edge) else { return Some(LRESULT(0)); };
                 SetCapture(hwnd);
                 if GetCapture() != hwnd { return Some(LRESULT(0)); }
@@ -1066,18 +1120,10 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 }
                 return Some(LRESULT(0));
             }
-            if !mode.is_free() && MORPH.get() < 1.0 && hit.is_none() {
-                CONTROLLER.with(|t| t.hide());
-                if mode.can_drag_folded() { warn("press dock", press_card(hwnd, x, y, false)); }
-                if mode != DockMode::Strip { expand_on_click(); }
-                warn("press folded dock", redraw(hwnd));
-                return Some(LRESULT(0));
-            }
             if hit.is_none() {
-                warn("press card", press_card(hwnd, x, y, false));
+                warn("press card", press_card(hwnd, x, y));
                 return Some(LRESULT(0));
             }
-            CONTROLLER.with(|t| t.hide());
             if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::shared_snapshot().1) {
                 if button == ControlButton::Order && media.order.next().is_none() {
                     return Some(LRESULT(0));
@@ -1143,6 +1189,157 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod peek_tests {
     use super::*;
+
+    #[test]
+    fn folded_body_capture_keeps_every_dock_until_release() {
+        use DockMode::*;
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1000 };
+        let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+        let limit = SIZE { cx: 4, cy: 6 };
+        let window = RECT { left: 500, top: 160, ..Default::default() };
+        for dock_mode in [Island, IslandTop, Strip, MiniLeft, MiniRight] {
+            let c = config::Config { dock_mode, ..Default::default() };
+            CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+            let r = render::card_rect(&c, 0.0, 1.0);
+            let center = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+            let press = CardPress::new(&c, 96, window, center, 0.0, 0.0);
+            CARD_PRESS.set(Some(press));
+            assert_eq!(press.release(false), Release::Expand);
+            let mut dragging = false;
+            for (dx, dy) in [(4, 6), (5, 6), (90, 11), (-20, -30), (0, 0)] {
+                let cursor = POINT { x: press.origin.x + dx, y: press.origin.y + dy };
+                dragging = press.dragged(cursor, limit, dragging);
+                assert_eq!(dragging, (dx, dy) != (4, 6));
+                assert_eq!(held_level(), Some(false));
+                assert_eq!(frame_config().dock_mode, dock_mode);
+                if !dragging { continue; }
+                match press.target {
+                    DragTarget::Island { window, .. } => {
+                        assert!(matches!(dock_mode, Island | IslandTop));
+                        let (p, offset) = island_drag(&c, &monitor, 96, window, dx);
+                        let (base, _, _) = island_axis(&c, &monitor, 1.0, 0.0, 0.0);
+                        assert_eq!((p.x, p.y), (window.left + dx, window.top));
+                        assert_eq!(base + offset, p.x);
+                    }
+                    DragTarget::Card { grip } => {
+                        assert!(matches!(dock_mode, Strip | MiniLeft | MiniRight));
+                        let p = drag_dock_origin(r, work, cursor, grip);
+                        assert_eq!((p.x, p.y), (window.left + dx, window.top + dy));
+                    }
+                }
+            }
+            assert_eq!(press.release(dragging), Release::Drop);
+            CARD_PRESS.set(None);
+            let mut state = DockInteraction { wait_for_leave: true, ..Default::default() };
+            assert_eq!(state.advance(&c, true, 0.0, Instant::now()), (false, None));
+            state.advance(&c, false, 0.0, Instant::now());
+            assert!(!state.wait_for_leave);
+        }
+    }
+
+    #[test]
+    fn open_body_toggles_depth_only_for_a_click_even_after_returning_to_origin() {
+        let threshold = SIZE { cx: 5, cy: 3 };
+        for dock_mode in DockMode::ALL {
+            let c = config::Config { dock_mode, ..Default::default() };
+            for deep in [false, true] {
+                DEEP.set(deep);
+                let d = if deep { 1.0 } else { 0.0 };
+                let r = render::card_rect_at(&c, 1.0, d, 1.0);
+                let point = POINT { x: r.left + 50, y: r.top + 50 };
+                assert!(render::hit_test(&c, 96, 1.0, d, ActiveModule::Music, point.x, point.y).is_none());
+                let press = CardPress::new(&c, 96, RECT::default(), point, 1.0, d);
+                assert!(matches!(press.target, DragTarget::Card { .. }));
+                CARD_PRESS.set(Some(press));
+                assert_eq!(held_level(), Some(true));
+                for (dx, dy) in [(6, 0), (0, -4)] {
+                    let p = POINT { x: point.x + dx, y: point.y + dy };
+                    let moved = press.dragged(p, threshold, false);
+                    assert_eq!(press.release(moved), Release::Drop);
+                    assert_eq!(press.release(press.dragged(point, threshold, moved)), Release::Drop);
+                    assert_eq!(DEEP.get(), deep);
+                }
+                let near = POINT { x: point.x - 5, y: point.y + 3 };
+                assert_eq!(press.release(press.dragged(near, threshold, false)), Release::ToggleDepth);
+                CARD_PRESS.set(None);
+                toggle_depth();
+                assert_eq!(DEEP.get(), !deep);
+            }
+        }
+        DEEP.set(true);
+        assert!(dismiss_deep());
+        assert!(!dismiss_deep());
+        DEEP_T.set(0.4);
+        assert_eq!(held_level(), Some(true));
+        DEEP_T.set(0.0);
+        assert_eq!(held_level(), None);
+    }
+
+    #[test]
+    fn switching_enabled_modules_keeps_depth_and_disabling_restores_music() {
+        use ActiveModule::*;
+        CONFIG.with(|slot| slot.borrow_mut().enable_clipboard = true);
+        for deep in [false, true] {
+            DEEP.set(deep);
+            for requested in [Clipboard, Music, Clipboard] {
+                crate::select_module(requested);
+                assert_eq!(MODULE.get(), requested);
+                assert_eq!(DEEP.get(), deep);
+            }
+        }
+        CONFIG.with(|slot| slot.borrow_mut().enable_clipboard = false);
+        crate::select_module(MODULE.get());
+        assert_eq!(MODULE.get(), Music);
+        let c = frame_config();
+        let plate = render::card_rect(&c, 1.0, 1.0);
+        assert_eq!(plate.bottom - plate.top, c.height);
+        for x in plate.left..plate.right {
+            assert!(!matches!(render::hit_test(&c, 96, 1.0, 0.0, Music, x, plate.top + 10),
+                Some(ControlHit::Module(_))));
+        }
+        DEEP.set(false);
+    }
+
+    #[test]
+    fn release_alone_snaps_or_tears_off_and_landing_uses_visible_pixels() {
+        let work = RECT { left: -1920, top: -40, right: 0, bottom: 1040 };
+        let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+        let now = Instant::now();
+        for dock_mode in [DockMode::MiniLeft, DockMode::MiniRight] {
+            let mut c = config::Config { dock_mode, ..Default::default() };
+            let mini = RECT { left: -1050, top: 240, right: -1018, bottom: 340 };
+            let Some(drop) = place_drop(&mut c, mini, &monitor, 96, false, 0.0, now) else {
+                panic!("missing tear-off")
+            };
+            assert!(drop.opening());
+            assert_eq!(c.dock_mode, DockMode::Floating);
+            assert_eq!(drop.point(now, 0.0), (drop.from, false));
+            assert_eq!(drop.point(now + Duration::from_millis(380), 1.0), (drop.to, true));
+            let card = RECT { left: -340, top: 120, right: -4, bottom: 216 };
+            let Some(drop) = place_drop(&mut c, card, &monitor, 96, true, 0.0, now) else {
+                panic!("missing right edge snap")
+            };
+            assert_eq!(c.dock_mode, DockMode::MiniRight);
+            assert_eq!(drop.point(now, 1.0), (drop.from, false));
+            let folded = render::card_rect(&c, 0.0, 1.0);
+            let (to, done) = drop.point(now + Duration::from_millis(370), 0.0);
+            assert!(done);
+            assert_eq!(to.x + folded.right - folded.left, work.right);
+        }
+    }
+
+    #[test]
+    fn temporary_deep_fit_returns_to_saved_l2_anchor() {
+        let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+        let c = config::Config { dock_mode: DockMode::Floating, x: 1584, y: 984, ..Default::default() };
+        let saved = saved_origin(&c, 96);
+        for d in [0.0, 0.4, 1.0, 0.4, 0.0] {
+            let p = dock_origin(&c, 1.0, work, saved, 1.0, d);
+            let r = render::card_rect_at(&c, 1.0, d, 1.0);
+            assert_eq!((p.x + r.right, p.y + r.bottom), (work.right, work.bottom));
+            if d == 0.0 { assert_eq!(p, saved); }
+        }
+    }
 
     #[test]
     fn settings_obeys_signed_work_bounds_and_scales_only_the_gap() {
@@ -1228,7 +1425,7 @@ mod peek_tests {
                             let drag = drag_dock_origin(r, work, cursor, (0.5, 0.5));
                             let y = saved_axis(drag.y, work.top - r.top, work.bottom - r.bottom, dpi);
                             let saved = POINT { x: 0, y: physical(y, dpi) };
-                            let anchor = dock_origin(&c, s, work, saved, 0.0);
+                            let anchor = dock_origin(&c, s, work, saved, 0.0, 0.0);
                             assert_eq!((drag.x, drag.y), (anchor.x, anchor.y));
                             assert_eq!(if left { anchor.x + r.left } else { anchor.x + r.right },
                                 if left { work.left } else { work.right });
@@ -1239,14 +1436,14 @@ mod peek_tests {
                             let mut previous = anchor;
                             for frame in 1..=20 {
                                 let m = frame as f32 / 20.0;
-                                let p = dock_origin(&c, s, work, saved, m);
+                                let p = dock_origin(&c, s, work, saved, m, 0.0);
                                 let visible = render::card_rect(&c, m, s);
                                 assert!(p.x + visible.left >= work.left && p.x + visible.right <= work.right);
                                 assert!(p.y + visible.top >= work.top && p.y + visible.bottom <= work.bottom);
                                 assert!(p.y.abs_diff(previous.y) <= (canvas.cy / 20 + 2) as u32);
                                 previous = p;
                             }
-                            let closed = dock_origin(&c, s, work, saved, 0.0);
+                            let closed = dock_origin(&c, s, work, saved, 0.0, 0.0);
                             assert_eq!((closed.x, closed.y), (anchor.x, anchor.y));
                         }
                     }
@@ -1290,7 +1487,7 @@ mod peek_tests {
                         let drag = drag_dock_origin(strip, work, POINT { x, y }, (0.3, 0.5));
                         save_strip_anchor(&mut c, drag, work, work, dpi);
                         let saved = saved_origin(&c, dpi);
-                        let folded = dock_origin(&c, s, work, saved, 0.0);
+                        let folded = dock_origin(&c, s, work, saved, 0.0, 0.0);
                         assert_eq!(c.dock_mode, DockMode::Strip);
                         assert!(folded.x.abs_diff(drag.x) <= 1 && folded.y.abs_diff(drag.y) <= 1);
                         if x == work.left { assert_eq!(folded.x + strip.left, work.left); }
@@ -1298,7 +1495,7 @@ mod peek_tests {
                         if y == work.top { assert_eq!(folded.y + strip.top, work.top); }
                         if y == work.bottom - 1 { assert_eq!(folded.y + strip.bottom, work.bottom); }
                         for m in [0.05, 0.25, 0.5, 0.95, 1.0, 0.5, 0.0] {
-                            let p = dock_origin(&c, s, work, saved, m);
+                            let p = dock_origin(&c, s, work, saved, m, 0.0);
                             let r = render::card_rect(&c, m, s);
                             assert!(p.x + r.left >= work.left && p.x + r.right <= work.right);
                             assert!(p.y + r.top >= work.top && p.y + r.bottom <= work.bottom);
@@ -1310,7 +1507,7 @@ mod peek_tests {
     }
 
     #[test]
-    fn strip_grip_moves_card_and_island_and_snap_is_optional() {
+    fn strip_body_moves_card_and_island_and_snap_is_optional() {
         let work = RECT { left: -1920, top: 0, right: 0, bottom: 1040 };
         let mut c = config::Config { dock_mode: DockMode::Strip, ..Default::default() };
         let r = render::card_rect(&c, 0.0, 1.0);
@@ -1320,10 +1517,11 @@ mod peek_tests {
         for cursor in [initial, moved] {
             let p = drag_dock_origin(r, work, cursor, (0.25, 0.5));
             save_strip_anchor(&mut c, p, work, work, 96);
-            let card = dock_origin(&c, 1.0, work, saved_origin(&c, 96), 1.0);
+            let card = dock_origin(&c, 1.0, work, saved_origin(&c, 96), 1.0, 0.0);
             assert_eq!(card.x + r.left + 36, cursor.x);
             assert_eq!(card.y + r.top + 4, cursor.y);
-            assert_eq!(work.left + c.island_offset_x + c.island_width / 2, card.x + c.width / 2);
+            let main = render::card_rect(&c, 1.0, 1.0);
+            assert_eq!(work.left + c.island_offset_x + c.island_width / 2, card.x + (main.left + main.right) / 2);
             if let Some((x, y, offset)) = last {
                 assert_eq!((c.x - x, c.y - y, c.island_offset_x - offset), (90, -68, 90));
             }
@@ -1334,7 +1532,8 @@ mod peek_tests {
             c.edge_snap_enabled = enabled;
             save_strip_anchor(&mut c, near, work, work, 96);
             let gap = if enabled { 0 } else { 8 };
-            assert_eq!((c.x + r.left, c.y + r.bottom), (work.left + gap, work.bottom - gap));
+            let p = saved_origin(&c, 96);
+            assert_eq!((p.x + r.left, p.y + r.bottom), (work.left + gap, work.bottom - gap));
         }
     }
 

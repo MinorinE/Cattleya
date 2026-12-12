@@ -1,6 +1,8 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+// Batch B reconnects the history commands to the in-card list. The listener stays live now.
+#[cfg_attr(not(test), allow(dead_code))]
 mod clipboard;
 mod config;
 mod desktop;
@@ -9,8 +11,9 @@ mod interaction;
 mod render;
 mod settings;
 mod smtc;
+// Keep the file format and editing API intact until Batch B adds the inline editor.
+#[cfg_attr(not(test), allow(dead_code))]
 mod todo;
-mod toolbox;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -20,12 +23,14 @@ use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use clipboard::Clipboard as ClipboardStore;
 use config::{DockMode, MiniStyle};
+use todo::TodoList as TodoStore;
 use desktop::{apply_topmost, install_tray, menu, raise_above_taskbar, sync_fullscreen,
     FULLSCREEN_HIDDEN, WM_APP_SYNC_FOREGROUND, WM_APP_TRAY};
 use frame::{dispatch_messages, redraw, refresh_hz, FrameTimer, PACE, REFRESH_HZ};
-use interaction::{finish_resize, on_card, position, MORPH};
-use render::Pace;
+use interaction::{finish_resize, on_card, position, DEEP_T, MODULE, MORPH};
+use render::{ActiveModule, Pace};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -54,13 +59,14 @@ pub(crate) unsafe fn trim_memory() {
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
 pub(crate) const WM_APP_AUDIO_ACTIVE: u32 = WM_APP + 6;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
-const WM_APP_TOOLBOX_CHANGED: u32 = WM_APP + 7;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 
 thread_local! {
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
+    static TODOS: RefCell<Option<TodoStore>> = const { RefCell::new(None) };
+    static CLIPBOARD: RefCell<ClipboardStore> = RefCell::new(ClipboardStore::default());
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
     static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
     static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
@@ -168,7 +174,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     position(hwnd,config,true)?;
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
-    warn("configure toolbox", apply_toolbox(hwnd, config));
+    warn("configure modules", apply_toolbox(hwnd, config));
     let _hooks = desktop::install_event_hooks();
     apply_topmost(hwnd, config.always_on_top)?;
     sync_fullscreen(hwnd)?;
@@ -207,7 +213,8 @@ pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
         && CONFIG.with(|slot| {
             let c = slot.borrow();
-            c.spectrum_enabled && (MORPH.get() > 0.0 || match c.dock_mode {
+            c.spectrum_enabled && (MORPH.get() < 1.0 || MODULE.get() == ActiveModule::Music)
+                && (MORPH.get() > 0.0 || match c.dock_mode {
                 DockMode::Strip => false,
                 DockMode::MiniLeft | DockMode::MiniRight => c.mini_style == MiniStyle::Capsule,
                 _ => true,
@@ -242,18 +249,49 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
     c
 }
 
-// Called only for persisted settings. Drafts must never start listening, clear
-// pinned entries, trim the history, or open a user's todo file.
+pub(crate) fn select_module(requested: ActiveModule) {
+    let module = CONFIG.with(|slot| requested.resolve(&slot.borrow()));
+    if module == ActiveModule::Todo {
+        TODOS.with(|slot| {
+            if slot.borrow().is_none() {
+                match TodoStore::load() {
+                    Ok(list) => *slot.borrow_mut() = Some(list),
+                    Err(err) => log(format_args!("WARN loading todos: {err}")),
+                }
+            }
+        });
+    }
+    if MODULE.replace(module) != module {
+        interaction::HOVER.set(None);
+        sync_audio();
+    }
+}
+
+// Only invoked for persisted settings. A preview cannot opt in to the listener,
+// trim history or load a todo file. ClipboardStore clamps the limit and clears
+// even pinned entries before unregistering, including on unregistration failure.
 unsafe fn apply_toolbox(hwnd: HWND, c: &config::Config) -> Result<()> {
-    CONFIG.with(|slot| slot.borrow_mut().copy_toolbox_from(c));
-    toolbox::CONTROLLER.with(|t| {
-        t.configure(hwnd, c.enable_todo, c.enable_clipboard, c.clipboard_limit)
-    })
+    let changed = CONFIG.with(|slot| {
+        let mut shown = slot.borrow_mut();
+        let changed = (shown.enable_todo, shown.enable_clipboard) != (c.enable_todo, c.enable_clipboard);
+        shown.copy_toolbox_from(c);
+        changed
+    });
+    let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
+    if !c.enable_todo { TODOS.take(); }
+    if changed {
+        interaction::discard_pointer(hwnd);
+        select_module(MODULE.get());
+        let shown = CONFIG.with(|slot| slot.borrow().clone());
+        warn("place module bar", position(hwnd, &shown, false));
+        warn("update module bar", redraw(hwnd));
+    }
+    listening
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
     let loaded = with_system_autostart(config::Config::load());
-    warn("reload toolbox", apply_toolbox(hwnd, &loaded));
+    warn("reload modules", apply_toolbox(hwnd, &loaded));
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.
     settings::sync_external();
@@ -280,7 +318,6 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
     let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player;
-    if geometry { toolbox::CONTROLLER.with(|t| t.hide()); }
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
         interaction::discard_pointer(hwnd);
     }
@@ -291,6 +328,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
                 if let Some(card) = state.as_mut() {
                     card.reset_morph(c.dock_mode.is_free());
                     MORPH.set(card.morph());
+                    DEEP_T.set(card.deep_t());
                 }
             }
         });
@@ -359,11 +397,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_CLIPBOARDUPDATE => {
-            toolbox::CONTROLLER.with(|t| t.on_clipboard_update());
-            return LRESULT(0);
-        }
-        WM_APP_TOOLBOX_CHANGED => {
-            warn("toolbox dock", redraw(hwnd));
+            if CONFIG.with(|slot| slot.borrow().enable_clipboard) {
+                CLIPBOARD.with(ClipboardStore::on_update);
+            }
             return LRESULT(0);
         }
         WM_APP_TRAY => {
@@ -371,7 +407,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DPICHANGED => {
-            toolbox::CONTROLLER.with(|t| t.hide());
             if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
                 if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
@@ -387,7 +422,6 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            toolbox::CONTROLLER.with(|t| t.hide());
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
@@ -422,10 +456,21 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
+        WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
+            if interaction::dismiss_deep() { warn("leave deep card", redraw(hwnd)); }
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY && lparam.0 & (1 << 30) == 0 => {
+            if interaction::dismiss_deep() || DEEP_T.get() > 0.0 {
+                warn("collapse deep card", redraw(hwnd));
+                return LRESULT(0);
+            }
+            "Escape"
+        }
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
-            toolbox::CONTROLLER.with(|t| t.shutdown());
+            CLIPBOARD.take();
+            TODOS.take();
             finish_resize(hwnd);
             interaction::discard_pointer(hwnd);
             settings::shutdown();

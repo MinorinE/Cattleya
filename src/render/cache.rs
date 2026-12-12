@@ -1,10 +1,10 @@
 use super::animation::Animation;
 use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
 use super::cover::CoverId;
-use super::layout::{buttons, expanded_size, geometry, progress_track, scaled_size};
+use super::layout::{buttons, card_rect_at, content_rect, expanded_size, geometry_at, progress_track, scaled_size};
 use super::surface;
 use super::text::Fonts;
-use super::{card_rect, portrait, rect, Cache, RectF, Surface, ThemePalette};
+use super::{portrait, rect, Cache, RectF, Surface, ThemePalette};
 use crate::config::{
     CardStyle, Config, DockMode, MiniStyle, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
     MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_WIDTH,
@@ -33,6 +33,8 @@ struct AppearanceKey {
     artist_size_bits: u32,
     spectrum_enabled: bool,
     progress_enabled: bool,
+    enable_todo: bool,
+    enable_clipboard: bool,
 }
 
 impl AppearanceKey {
@@ -54,6 +56,8 @@ impl AppearanceKey {
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
             progress_enabled: c.progress_enabled,
+            enable_todo: c.enable_todo,
+            enable_clipboard: c.enable_clipboard,
         }
     }
 }
@@ -63,6 +67,7 @@ struct StaticKey {
     appearance: AppearanceKey,
     dib_size: (i32, i32),
     scale_bits: u32,
+    deep_bits: u32,
     playing: bool,
     has_cover: bool,
     cover: Option<CoverId>,
@@ -191,6 +196,7 @@ impl Cache {
             appearance: AppearanceKey::new(c, *tokens),
             dib_size: (dib_size.cx, dib_size.cy),
             scale_bits: s.to_bits(),
+            deep_bits: a.deep_t.to_bits(),
             playing: a.playing,
             has_cover: self.cover.is_some(),
             cover: self.cover_id,
@@ -199,10 +205,10 @@ impl Cache {
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
 
-        let g = geometry(c, 1.0, s);
+        let g = geometry_at(c, 1.0, a.deep_t, s);
         let island_top = c.dock_mode == DockMode::IslandTop;
         let radius = g.r_bottom * s;
-        let card = card_rect(c, 1.0, s);
+        let card = card_rect_at(c, 1.0, a.deep_t, s);
         let bounds = rect(
             card.left as f32,
             card.top as f32,
@@ -246,7 +252,6 @@ impl Cache {
                 a,
                 1.0,
                 write,
-                None,
                 false,
                 !controls_dynamic,
                 masked,
@@ -283,7 +288,7 @@ impl Cache {
         };
 
         surf.set_opacity(1.0);
-        surf.set_clip(bounds);
+        surf.set_clip(content_rect(c, card, s));
         surf.set_transform(transform.0, transform.1, transform.2);
         match c.card_style {
             CardStyle::Horizontal => {
@@ -323,7 +328,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 15] = [
+        let edits: [fn(&mut Config); 17] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -331,6 +336,8 @@ mod tests {
             |c| c.corner_radius += 1.0, |c| c.bg_alpha ^= 1, |c| c.title_size += 1.0,
             |c| c.artist_size += 1.0, |c| c.spectrum_enabled = !c.spectrum_enabled,
             |c| c.progress_enabled = !c.progress_enabled,
+            |c| c.enable_todo = !c.enable_todo,
+            |c| c.enable_clipboard = !c.enable_clipboard,
         ];
         for (i, edit) in edits.into_iter().enumerate() {
             let mut changed = c.clone();
@@ -354,7 +361,7 @@ mod tests {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
-            appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), playing: true,
+            appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
             has_cover: false, cover: None, order_mode: None, order_enabled: false,
         };
         let text = ["font", "title", "artist", "app"];
@@ -362,6 +369,7 @@ mod tests {
         assert!(base.matches(live, text));
         for changed in [
             StaticKey { dib_size: (3, 2), ..live }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live },
+            StaticKey { deep_bits: 1.0f32.to_bits(), ..live },
             StaticKey { playing: false, ..live }, StaticKey { has_cover: true, ..live },
             StaticKey { order_mode: Some(Order::Shuffle), ..live }, StaticKey { order_enabled: true, ..live },
         ] { assert!(!base.matches(changed, text)); }

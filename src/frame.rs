@@ -14,7 +14,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::FULLSCREEN_HIDDEN;
-use crate::interaction::{advance_dock, arm_mini_peek, resize_frame_due, HOVER, MORPH, PRESS};
+use crate::interaction::{self, advance_dock, arm_mini_peek, resize_frame_due, DEEP, DEEP_T,
+    HOVER, MODULE, MORPH, PRESS};
 use crate::render::{self, Pace};
 use crate::{config, log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WM_APP_DPI_REDRAW};
 
@@ -46,7 +47,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let config = CONFIG.with(|slot| slot.borrow().clone());
+    let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
     sync_dock_timer(hwnd, deadline)?;
@@ -59,15 +60,18 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
         if let Some(renderer) = state.as_mut() {
             let preview = settings::preview_page();
             // On the docking page leave the chosen dock folded for its own live preview.
-            let show_main = expanded || (!crate::interaction::is_dragging() && preview.is_some_and(|page| page != 1));
+            let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
-            let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, HOVER.get(), PRESS.get());
-            if config.dock_mode.is_mini() && frame.is_ok() {
+            let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, DEEP.get(),
+                MODULE.get(), HOVER.get(), PRESS.get());
+            if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
                 if end.is_some() { sync_dock_timer(hwnd, end)?; }
             }
             let previous_morph = MORPH.replace(renderer.morph());
-            if config.dock_mode.can_drag_folded() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
+            DEEP_T.set(renderer.deep_t());
+            if (previous_morph == 0.0) != (renderer.morph() == 0.0)
+                || (previous_morph == 1.0) != (renderer.morph() == 1.0) {
                 sync_audio();
             }
             let pace = match &frame {
@@ -76,6 +80,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
                     renderer.suspend();
                     Pace::Idle
                 }
+                Ok(_) if interaction::settling() => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
             };
