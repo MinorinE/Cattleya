@@ -496,17 +496,8 @@ impl Cache {
                 surf.fill_circle(px, py, 2.0 * s, rgb, lerp(0.45, 0.95, k));
             }
         }
-        // This sends the player's hotkey, not a locally inferred favorite state.
         if let Some(area) = favorite {
-            surf.draw_card_mask(
-                &fonts.favorite_mask,
-                area.left,
-                area.top,
-                area,
-                tokens.ac,
-                if media.is_some() { 0.62 } else { 0.22 },
-                c.bg_alpha == 0,
-            );
+            draw_favorite(surf, c, tokens, media, fonts, a, transform, area);
         }
         if include_dynamic {
             draw_horizontal_dynamic(surf, c, tokens, media, fonts, size, s, a, transform, false);
@@ -564,6 +555,27 @@ pub(super) fn draw_horizontal_dynamic(
     }
 }
 
+// Keep the same outline throughout the tap. SendInput does not tell us
+// whether the player actually toggled the favorite.
+#[allow(clippy::too_many_arguments)]
+pub(super) fn draw_favorite(
+    surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, media: Option<&MediaSnapshot>,
+    fonts: &Fonts, a: &Animation, (k, ox, oy): (f32, f32, f32), area: RectF,
+) {
+    let enabled = media.is_some() && !c.favorite_hotkey.trim().is_empty();
+    let scale = a.favorite_tap.scale(enabled);
+    let pressure = if enabled { a.favorite_tap.pressure() } else { 0.0 };
+    let cx = (area.left + area.right) * 0.5;
+    let cy = (area.top + area.bottom) * 0.5;
+    surf.set_transform(k * scale, ox + k * cx * (1.0 - scale), oy + k * cy * (1.0 - scale));
+    if pressure > 0.0 {
+        surf.fill_circle(cx, cy, (area.right - area.left) * 0.46, tokens.ac, 0.10 * pressure);
+    }
+    let alpha = if media.is_some() { 0.62 + 0.34 * pressure } else { 0.22 };
+    surf.draw_card_mask(&fonts.favorite_mask, area.left, area.top, area, tokens.ac, alpha, c.bg_alpha == 0);
+    surf.set_transform(k, ox, oy);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_controls(
     surf: &mut Surface<'_>,
@@ -577,10 +589,15 @@ pub(super) fn draw_controls(
     shadow: bool,
 ) {
     if let Some(layers) = a.layers { surf.set_opacity(layers.controls * modules::detail_alpha(a.deep_t)); }
+    let order_enabled = media.is_some_and(|m| m.order.next().is_some());
     for (i, (button, area)) in buttons {
         let hv = a.hover[i].value;
         let down = a.press[i].value;
-        let scale = 1.0 - 0.06 * down;
+        let scale = if button == ControlButton::Order {
+            a.order_tap.scale(order_enabled)
+        } else {
+            1.0 - 0.06 * down
+        };
         let cx = (area.left + area.right) * 0.5;
         let cy = (area.top + area.bottom) * 0.5;
         surf.set_transform(
@@ -594,11 +611,10 @@ pub(super) fn draw_controls(
         let (mask, alpha) = match button {
             ControlButton::Order => {
                 let mix = a.order_mix.value.clamp(0.0, 1.0);
-                let enabled = media.is_some_and(|m| m.order.next().is_some());
                 for (mode, weight) in [(a.previous_order, 1.0 - mix), (a.order, mix)] {
                     if weight <= 0.0 { continue; }
                     let index = match mode { Some(Order::Track) => 1, Some(Order::Shuffle) => 2, _ => 0 };
-                    let (color, alpha) = if !enabled {
+                    let (color, alpha) = if !order_enabled {
                         (tokens.ac, 0.22)
                     } else if mode == Some(Order::Sequential) {
                         (lerp_rgb(tokens.mut_fg, tokens.ac, hv), 0.45 + 0.55 * hv)

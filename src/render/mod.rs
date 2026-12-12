@@ -213,6 +213,18 @@ impl Renderer {
         self.clear_static_cache();
     }
 
+    pub(crate) fn music_tap(&mut self, hit: Option<ControlHit>, now: Instant) {
+        match hit {
+            Some(ControlHit::Favorite) => self.animation.favorite_tap.press(now),
+            Some(ControlHit::Playback(ControlButton::Order)) => self.animation.order_tap.press(now),
+            None => {
+                self.animation.favorite_tap.release(now);
+                self.animation.order_tap.release(now);
+            }
+            _ => {}
+        }
+    }
+
     pub(crate) fn record_navigation(&mut self, previous: bool) {
         self.cache.previous_click = previous.then(Instant::now);
     }
@@ -452,6 +464,55 @@ mod tests {
             assert_eq!(renderer.deep_t(), 0.0);
             assert!(!renderer.advance_levels(dock, false, false, at(1460)));
             assert_eq!(renderer.morph(), 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn music_taps_only_move_the_clicked_icon_and_restore_l2_and_l3_pixels() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(1.0)? };
+        // The preview has a track but no repeat/shuffle capability.
+        let media = crate::settings::media_for_card(None, true);
+        assert!(media.is_some_and(|m| m.order.next().is_none()));
+        for card_style in CardStyle::ALL {
+            let c = Config { card_style, dock_mode: DockMode::Island, enable_todo: true, ..Default::default() };
+            let tokens = ThemePalette::preset(c.theme);
+            let s = effective_scale(&c, 120);
+            let size = physical_size(&c, s);
+            let mut dib = unsafe { Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)? };
+            unsafe {
+                ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+            }
+            let mut draw = |r: &mut Renderer| -> Result<Vec<u32>> {
+                let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
+                let mut surf = unsafe { Surface::new(&mut dib) };
+                unsafe {
+                    r.cache.draw(&mut surf, &c, &tokens, media, fonts, s, &r.animation,
+                        1.0, &r.write, ModuleView::default())?;
+                }
+                Ok(surf.pixels().to_vec())
+            };
+            for depth in [0.0, 1.0] {
+                r.animation.deep_t = depth;
+                let rest = draw(&mut r)?;
+                for hit in [ControlHit::Favorite, ControlHit::Playback(ControlButton::Order)] {
+                    let now = Instant::now();
+                    r.music_tap(Some(hit), now);
+                    r.music_tap(None, now + Duration::from_millis(12));
+                    assert!(r.animation.advance_taps(now + Duration::from_millis(52)));
+                    let pressed = draw(&mut r)?;
+                    assert!(pressed != rest);
+                    for (i, (old, new)) in rest.iter().zip(&pressed).enumerate() {
+                        if old == new { continue; }
+                        let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
+                        assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(hit));
+                    }
+                    assert!(!r.animation.advance_taps(now + Duration::from_millis(220)));
+                    assert!(draw(&mut r)? == rest);
+                    assert_eq!(r.animation.order, None);
+                }
+            }
         }
         Ok(())
     }

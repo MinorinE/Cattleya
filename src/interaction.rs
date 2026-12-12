@@ -975,6 +975,14 @@ pub(crate) unsafe fn over_favorite(hwnd: HWND) -> bool {
         && control_at(hwnd, p.x, p.y) == Some(ControlHit::Favorite)
 }
 
+fn music_tap(hit: Option<ControlHit>) {
+    RENDERER.with(|slot| {
+        if let Ok(mut state) = slot.try_borrow_mut() {
+            if let Some(renderer) = state.as_mut() { renderer.music_tap(hit, Instant::now()); }
+        }
+    });
+}
+
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
     let (x, y) = mouse_xy(lparam);
     match control_at(hwnd, x, y) {
@@ -1410,6 +1418,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 if !hotkey.trim().is_empty() && !crate::desktop::send_hotkey(&hotkey) {
                     log(format_args!("WARN favorite hotkey not sent"));
                 }
+                music_tap(hit);
+                warn("favorite tap", redraw(hwnd));
                 return Some(LRESULT(0));
             }
             if let Some(ControlHit::Module(module)) = hit {
@@ -1456,8 +1466,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 return Some(LRESULT(0));
             }
             if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::shared_snapshot().1) {
-                if button == ControlButton::Order && media.order.next().is_none() {
-                    return Some(LRESULT(0));
+                if button == ControlButton::Order {
+                    music_tap(hit);
+                    if media.order.next().is_none() {
+                        // A muted press acknowledges the pointer, not a mode change.
+                        warn("order tap", redraw(hwnd));
+                        return Some(LRESULT(0));
+                    }
                 }
                 SetCapture(hwnd);
                 if GetCapture() != hwnd { return Some(LRESULT(0)); }
@@ -1468,6 +1483,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
+            music_tap(None);
             if let Some((target, revision)) = LIST_PRESS.take() {
                 if GetCapture() != hwnd { return Some(LRESULT(0)); }
                 let _ = ReleaseCapture();

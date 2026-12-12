@@ -1,7 +1,7 @@
 //! Visible rows are laid out once in client pixels. Drawing, the native input
 //! overlay and pointer handling all consume these same rectangles.
 use super::animation::{ActiveModule, Animation};
-use super::card::{draw_controls, CONTROL_ORDER};
+use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
 use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
@@ -469,9 +469,7 @@ impl Cache {
             let glyph = mask(write, fmt, &preview(text), r, size * s, true)?;
             surf.draw_card_mask(&glyph, r.left, r.top, r, color, a.text_alpha, c.bg_alpha == 0);
         }
-        let heart = g.favorite;
-        surf.draw_card_mask(&fonts.favorite_mask, heart.left, heart.top, heart, t.ac,
-            if media.is_some() { 0.62 } else { 0.22 }, c.bg_alpha == 0);
+        draw_favorite(surf, c, t, media, fonts, a, (1.0, 0.0, 0.0), g.favorite);
         if include_dynamic { g.draw_dynamic(surf, c, t, a); }
         draw_controls(surf, t, media, fonts, s, a, (1.0, 0.0, 0.0),
             CONTROL_ORDER.into_iter().zip(g.buttons).enumerate(), c.bg_alpha == 0);
