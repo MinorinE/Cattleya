@@ -7,6 +7,8 @@ mod desktop;
 mod frame;
 mod inline_edit;
 mod interaction;
+mod netease_cdp;
+mod netease_log;
 mod render;
 mod settings;
 mod smtc;
@@ -189,7 +191,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
         hwnd.0, render::effective_scale(config, dpi), bounds.right-bounds.left, bounds.bottom-bounds.top));
     raise_above_taskbar(hwnd);
-    let smtc_handle = smtc::start(hwnd, config.preferred_app.clone(), config.fallback_any_player).map_err(|err| {
+    let smtc_handle = smtc::start(hwnd, config).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
     WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
@@ -318,7 +320,9 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || (c.mini_style, c.mini_scale) != (old.mini_style, old.mini_scale)
         || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
-    let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player;
+    let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player
+        || c.netease_log_progress != old.netease_log_progress || c.netease_cdp_port != old.netease_cdp_port
+        || c.favorite_hotkey != old.favorite_hotkey;
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
         inline_edit::hide();
         interaction::discard_pointer(hwnd);
@@ -367,7 +371,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     if player_changed {
         WORKER.with(|slot| {
             if let Some(worker) = slot.borrow().as_ref() {
-                worker.set_filter(c.preferred_app.clone(), c.fallback_any_player);
+                worker.configure(c);
             }
         });
     }
@@ -453,14 +457,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(applied as isize);
         }
         WM_APP_AUDIO_ACTIVE => {
-            if !FULLSCREEN_HIDDEN.get() && MORPH.get() == 0.0
-                && matches!(PACE.get(), Pace::Idle | Pace::Progress)
-                && CONFIG.with(|slot| {
-                    let c = slot.borrow();
-                    c.dock_mode.is_mini() && c.mini_style == MiniStyle::Capsule && c.spectrum_enabled
-                })
+            if !FULLSCREEN_HIDDEN.get() && matches!(PACE.get(), Pace::Idle | Pace::Progress)
+                && CONFIG.with(|slot| slot.borrow().spectrum_enabled)
             {
-                warn("Mini spectrum wake", redraw(hwnd));
+                warn("spectrum wake", redraw(hwnd));
             }
             return LRESULT(0);
         }

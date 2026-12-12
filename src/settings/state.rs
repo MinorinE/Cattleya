@@ -10,7 +10,7 @@ pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Opt
     }
     static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
     Some(SAMPLE.get_or_init(|| MediaSnapshot {
-        order: Default::default(), timeline: None, app: String::new(), status: "Paused",
+        track_id: 0, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
         title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
         cover_bytes: [].as_slice().into(), cover_hash: 0,
     }))
@@ -354,7 +354,7 @@ mod tests {
         let Some(sample) = media_for_card(None, true) else { panic!("missing sample") };
         assert!(media_for_card(None, false).is_none());
         let mut real = MediaSnapshot {
-            order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
+            track_id: 0, liked: None, order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
             title: "Live title".into(), artist: "Live artist".into(), album: String::new(),
             cover_bytes: [1u8, 2, 3].as_slice().into(), cover_hash: 7,
         };
@@ -367,6 +367,20 @@ mod tests {
         real.title.clear();
         real.artist.clear();
         assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, sample)));
+    }
+
+    #[test]
+    fn netease_settings_preview_independently_and_restore_on_cancel() {
+        let saved = Config::default();
+        let mut ui = Ui::new(saved.clone());
+        ui.set(NeteaseLogProgress, "false".into());
+        ui.set(NeteaseCdpPort, "1023".into());
+        assert_eq!(ui.invalid(96).map(|(key, _)| key), Some(NeteaseCdpPort));
+        let Some(log_off) = ui.preview_candidate(&saved, 96) else { panic!("missing log preview") };
+        assert!(!log_off.netease_log_progress && log_off.netease_cdp_port == 0);
+        ui.set(NeteaseCdpPort, "9223".into());
+        assert!(ui.preview_candidate(&log_off, 96).is_some_and(|c| c.netease_cdp_port == 9223));
+        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
     }
 
     #[test]

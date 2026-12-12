@@ -167,7 +167,7 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = !matches!(row.kind, Switch | Number);
+            let full = row.key == Key::NeteaseCdpPort || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;
                 column = 0;
@@ -183,7 +183,13 @@ impl Ui {
                     .map(|name| segment_width(name) + SEGMENT_GAP).sum::<f32>() - SEGMENT_GAP,
                 Switch => 32.,
             };
-            let metrics = row_layout(width, min);
+            let mut metrics = row_layout(width, min);
+            if row.key == Key::NeteaseCdpPort {
+                metrics.label_width = 208.;
+                metrics.stacked = width < metrics.label_width + min;
+                metrics.control_width = if metrics.stacked { width } else { width - metrics.label_width };
+                metrics.height = if metrics.stacked { 58. } else { 40. };
+            }
             let x = heading.x + column as f32 * (cell + g.gap);
             let label = area(
                 x,
@@ -364,7 +370,7 @@ mod tests {
     #[test]
     fn cjk_and_hotkey_edits_share_pointer_keyboard_and_note_geometry() {
         let mut u = Ui::new(Config { settings_advanced: true, ..Default::default() });
-        for key in [Key::CjkFamily, Key::FavoriteHotkey] {
+        for key in [Key::CjkFamily, Key::FavoriteHotkey, Key::NeteaseCdpPort] {
             u.change_page(key.row().page);
             u.reveal(key);
             let id = Hit::Field(key);

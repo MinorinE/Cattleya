@@ -25,7 +25,7 @@ pub(crate) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
 pub(super) fn strip_sample(media: Option<&MediaSnapshot>, now: Instant) -> (f32, Pace) {
     let playing = media.is_some_and(|m| m.status == "Playing");
     match media.and_then(|m| m.timeline?.progress_at(now, playing)) {
-        Some(p) if playing && p < 1.0 => (p, Pace::Progress),
+        Some(p) if media.is_some_and(MediaSnapshot::advancing) && p < 1.0 => (p, Pace::Progress),
         Some(p) => (p, Pace::Idle),
         None => (0.0, Pace::Idle),
     }
@@ -132,6 +132,11 @@ impl Motion {
 
     pub(super) fn frame(&self) -> Frame { self.frame }
 
+    pub(super) fn ring_moved(&self, progress: f32, scale: f32) -> bool {
+        let pixel = |p: f32| (p * TAU * 12.0 * scale).round() as i32;
+        self.frame.progress.is_none_or(|old| pixel(progress) != pixel(old))
+    }
+
     fn spin(&mut self, spinning: bool, now: Instant) {
         if let Some(last) = self.last_spin {
             let elapsed = if let Some(start) = self.ramp_start {
@@ -194,7 +199,7 @@ impl Motion {
                     && (self.frame.dots != [0; 3] || crate::audio::has_signal());
                 if meter_active || (progress.is_some() && self.ring.moving(now, 0.3)) {
                     Pace::Mini
-                } else if playing && progress.is_some() {
+                } else if media.is_some_and(MediaSnapshot::advancing) && progress.is_some_and(|p| p < 1.0) {
                     Pace::Progress
                 } else {
                     Pace::Idle
@@ -478,7 +483,9 @@ mod tests {
     fn strip_follows_timeline_and_sleeps_when_not_advancing() {
         let now = Instant::now();
         let mut media = MediaSnapshot {
+            track_id: 1, liked: None,
             timeline: Some(crate::smtc::TimelineSnapshot {
+                frozen: false,
                 track_id: 1, start_ms: 500, position_ms: 1000, end_ms: 2500, captured_at: now,
             }),
             status: "Playing", order: Default::default(), cover_hash: 0, cover_bytes: Default::default(),
@@ -492,6 +499,8 @@ mod tests {
         sample(&media, 0, 0.25, Pace::Progress);
         sample(&media, 500, 0.50, Pace::Progress);
         sample(&media, 2000, 1.0, Pace::Idle);
+        if let Some(t) = &mut media.timeline { t.frozen = true; }
+        sample(&media, 500, 0.25, Pace::Idle);
         media.status = "Paused";
         sample(&media, 500, 0.25, Pace::Idle);
         media.status = "Playing";

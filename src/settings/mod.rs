@@ -121,6 +121,7 @@ impl Key {
         match self {
             CjkFamily => Some("填写已安装的字体名称，留空跟随系统。"),
             FavoriteHotkey => Some("与网易云音乐的全局快捷键保持一致，留空禁用。"),
+            NeteaseCdpPort => Some("0 关闭，仅限本机端口 1024–65535。"),
             ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
             Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),
             _ => None,

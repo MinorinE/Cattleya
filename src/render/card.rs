@@ -555,14 +555,13 @@ pub(super) fn draw_horizontal_dynamic(
     }
 }
 
-// Keep the same outline throughout the tap. SendInput does not tell us
-// whether the player actually toggled the favorite.
+// Only a confirmed player state fills the glyph, never a tap or a hotkey.
 #[allow(clippy::too_many_arguments)]
 pub(super) fn draw_favorite(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, media: Option<&MediaSnapshot>,
     fonts: &Fonts, a: &Animation, (k, ox, oy): (f32, f32, f32), area: RectF,
 ) {
-    let enabled = media.is_some() && !c.favorite_hotkey.trim().is_empty();
+    let enabled = media.is_some() && (c.netease_cdp_port != 0 || !c.favorite_hotkey.trim().is_empty());
     let scale = a.favorite_tap.scale(enabled);
     let pressure = if enabled { a.favorite_tap.pressure() } else { 0.0 };
     let cx = (area.left + area.right) * 0.5;
@@ -572,7 +571,12 @@ pub(super) fn draw_favorite(
         surf.fill_circle(cx, cy, (area.right - area.left) * 0.46, tokens.ac, 0.10 * pressure);
     }
     let alpha = if media.is_some() { 0.62 + 0.34 * pressure } else { 0.22 };
-    surf.draw_card_mask(&fonts.favorite_mask, area.left, area.top, area, tokens.ac, alpha, c.bg_alpha == 0);
+    let (mask, color, opacity) = if media.and_then(|m| m.liked) == Some(true) {
+        (&fonts.liked_mask, 0xED405B, 0.94 + 0.06 * pressure)
+    } else {
+        (&fonts.favorite_mask, tokens.ac, alpha)
+    };
+    surf.draw_card_mask(mask, area.left, area.top, area, color, opacity, c.bg_alpha == 0);
     surf.set_transform(k, ox, oy);
 }
 

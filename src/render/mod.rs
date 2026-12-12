@@ -225,6 +225,29 @@ impl Renderer {
         }
     }
 
+    // Only the low-rate progress timer uses this gate. Configuration, pointer,
+    // spectrum and media changes still invalidate the card immediately.
+    pub(crate) fn progress_due(&self, c: &Config, dpi: u32, m: &MediaSnapshot, now: Instant) -> bool {
+        let Some(next) = m.timeline.and_then(|t| t.progress_at(now, m.advancing())) else { return true };
+        if next >= 1.0 || !m.advancing() { return true; }
+        let old = self.animation.progress;
+        let width = if self.morph.value == 0.0 {
+            let scale = effective_scale(c, dpi);
+            if c.dock_mode.is_mini() {
+                return self.mini.ring_moved(next, scale * layout::mini_scale_ratio(c));
+            }
+            let r = card_rect_at(c, 0.0, 0.0, scale);
+            (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * 0.5
+        } else {
+            if self.depth.deep_t == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
+                return true;
+            }
+            progress_rect(c, dpi, 1.0, self.depth.deep_t, ActiveModule::Music)
+                .map_or(0.0, |r| (r.right - r.left) as f32)
+        };
+        (old * width).round() != (next * width).round()
+    }
+
     pub(crate) fn record_navigation(&mut self, previous: bool) {
         self.cache.previous_click = previous.then(Instant::now);
     }
@@ -318,12 +341,12 @@ impl Renderer {
             }
             if moving || tween || theme_moving || cover_moving {
                 Pace::High
-            } else if steady && (self.morph.value > 0.0 || c.spectrum_enabled) {
-                // A folded island draws the meter but not the playback timeline.
+            } else if steady {
                 Pace::Steady
-            } else if self.depth.deep_t == 1.0 && self.animation.playing
-                && modules::clock_seconds(media, self.animation.progress).is_some() {
-                // Even with both visualizers disabled the deep clock is visible.
+            } else if self.morph.value == 1.0 && (c.progress_enabled || self.depth.deep_t == 1.0)
+                && media.is_some_and(MediaSnapshot::advancing) && self.animation.progress < 1.0
+                && crate::interaction::seek_preview(media).is_none() {
+                // The deep clock stays visible even when the track is disabled.
                 Pace::Progress
             } else {
                 Pace::Idle
@@ -331,7 +354,7 @@ impl Renderer {
         };
         self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
         let steady_media = media.filter(|_| {
-            music && pace == Pace::Steady
+            music && matches!(pace, Pace::Steady | Pace::Progress)
                 && self.animation.playing
                 && hovered.is_none()
                 && pressed.is_none()
@@ -469,6 +492,24 @@ mod tests {
     }
 
     #[test]
+    fn progress_timer_skips_subpixel_frames_but_not_deep_clock_changes() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(1.0)? };
+        let c = Config { progress_enabled: true, ..Config::default() };
+        let mut media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?.clone();
+        let now = Instant::now();
+        media.status = "Playing";
+        media.timeline = Some(crate::smtc::TimelineSnapshot {
+            track_id: 1, frozen: false, start_ms: 0, end_ms: 3_600_000, position_ms: 0, captured_at: now,
+        });
+        assert!(!r.progress_due(&c, 96, &media, now + Duration::from_millis(250)));
+        assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(80)));
+        r.depth.deep_t = 1.0;
+        assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[test]
     fn music_taps_only_move_the_clicked_icon_and_restore_l2_and_l3_pixels() -> Result<()> {
         use std::time::Duration;
         let mut r = unsafe { Renderer::new(1.0)? };
@@ -484,24 +525,34 @@ mod tests {
             unsafe {
                 ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
             }
-            let mut draw = |r: &mut Renderer| -> Result<Vec<u32>> {
+            let mut draw = |r: &mut Renderer, liked: Option<bool>| -> Result<Vec<u32>> {
+                let mut shown = media.ok_or(E_FAIL)?.clone();
+                shown.liked = liked;
                 let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
                 let mut surf = unsafe { Surface::new(&mut dib) };
                 unsafe {
-                    r.cache.draw(&mut surf, &c, &tokens, media, fonts, s, &r.animation,
+                    r.cache.draw(&mut surf, &c, &tokens, Some(&shown), fonts, s, &r.animation,
                         1.0, &r.write, ModuleView::default())?;
                 }
                 Ok(surf.pixels().to_vec())
             };
             for depth in [0.0, 1.0] {
                 r.animation.deep_t = depth;
-                let rest = draw(&mut r)?;
+                let rest = draw(&mut r, None)?;
+                assert!(draw(&mut r, Some(false))? == rest);
+                let filled = draw(&mut r, Some(true))?;
+                assert!(filled != rest);
+                for (i, (old, new)) in rest.iter().zip(&filled).enumerate() {
+                    if old == new { continue; }
+                    let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
+                    assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
+                }
                 for hit in [ControlHit::Favorite, ControlHit::Playback(ControlButton::Order)] {
                     let now = Instant::now();
                     r.music_tap(Some(hit), now);
                     r.music_tap(None, now + Duration::from_millis(12));
                     assert!(r.animation.advance_taps(now + Duration::from_millis(52)));
-                    let pressed = draw(&mut r)?;
+                    let pressed = draw(&mut r, None)?;
                     assert!(pressed != rest);
                     for (i, (old, new)) in rest.iter().zip(&pressed).enumerate() {
                         if old == new { continue; }
@@ -509,7 +560,7 @@ mod tests {
                         assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(hit));
                     }
                     assert!(!r.animation.advance_taps(now + Duration::from_millis(220)));
-                    assert!(draw(&mut r)? == rest);
+                    assert!(draw(&mut r, None)? == rest);
                     assert_eq!(r.animation.order, None);
                 }
             }

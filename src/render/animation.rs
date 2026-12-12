@@ -501,7 +501,7 @@ impl Animation {
         }
         self.playing = playing;
         let flag = |v: bool| if v { 1.0 } else { 0.0 };
-        let steady = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
+        let steady = playing && c.spectrum_enabled && crate::audio::has_signal();
         let mut tween = self.text_start.is_some();
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
@@ -531,7 +531,7 @@ impl Animation {
         if sample {
             self.last_sample = now;
         }
-        if playing && c.spectrum_enabled {
+        if steady {
             if sample {
                 let rise = 1.0 - (1.0_f32 - 0.30).powf(frames);
                 let fall = 1.0 - (1.0_f32 - 0.10).powf(frames);

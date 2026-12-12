@@ -1414,9 +1414,12 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             let hit = control_at(hwnd, x, y);
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
             if hit == Some(ControlHit::Favorite) {
-                let hotkey = CONFIG.with(|slot| slot.borrow().favorite_hotkey.clone());
-                if !hotkey.trim().is_empty() && !crate::desktop::send_hotkey(&hotkey) {
-                    log(format_args!("WARN favorite hotkey not sent"));
+                if let Some(media) = smtc::shared_snapshot().1.filter(|m| m.is_cloudmusic()) {
+                    WORKER.with(|slot| {
+                        if let Some(worker) = slot.borrow().as_ref() {
+                            worker.command(smtc::MediaCommand::Favorite { track_id: media.track_id });
+                        }
+                    });
                 }
                 music_tap(hit);
                 warn("favorite tap", redraw(hwnd));
@@ -1943,7 +1946,7 @@ mod peek_tests {
     #[test]
     fn seek_requires_a_live_track_and_keeps_capture_beyond_the_bar() {
         let mut t = smtc::TimelineSnapshot {
-            track_id: 21, start_ms: 300, position_ms: 350, end_ms: 300, captured_at: Instant::now(),
+            track_id: 21, frozen: false, start_ms: 300, position_ms: 350, end_ms: 300, captured_at: Instant::now(),
         };
         assert_eq!(seek_track(None), None);
         assert_eq!(seek_track(Some(t)), None);

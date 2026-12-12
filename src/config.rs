@@ -86,6 +86,9 @@ peek_duration_sec=1.7
 preferred_app=
 favorite_hotkey=Ctrl+Alt+L
 fallback_any_player=true
+# 网易云播放进度缺失时只读本地日志；CDP 端口 0 为关闭，启用时填 1024 至 65535
+netease_log_progress=true
+netease_cdp_port=0
 click_through=false
 always_on_top=true
 autostart=false
@@ -354,6 +357,8 @@ pub(crate) struct Config {
     pub peek_duration_sec: f32,
     pub preferred_app: Option<String>,
     pub favorite_hotkey: String,
+    pub netease_log_progress: bool,
+    pub netease_cdp_port: u16,
     pub fallback_any_player: bool,
     pub click_through: bool,
     pub always_on_top: bool,
@@ -407,6 +412,8 @@ impl Default for Config {
             peek_duration_sec: 1.7,
             preferred_app: None,
             favorite_hotkey: "Ctrl+Alt+L".into(),
+            netease_log_progress: true,
+            netease_cdp_port: 0,
             fallback_any_player: true,
             click_through: false,
             always_on_top: true,
@@ -486,6 +493,10 @@ pub(crate) fn write_atomic(path: &Path, text: &str, replace: bool) -> io::Result
         let _ = fs::remove_file(temp);
     }
     result
+}
+
+pub(crate) fn parse_netease_cdp_port(value: &str) -> Option<u16> {
+    value.parse::<u16>().ok().filter(|&port| port == 0 || port >= 1024)
 }
 
 pub(crate) fn color(value: &str) -> Option<u32> {
@@ -589,6 +600,8 @@ impl Config {
             ("peek_duration_sec", self.peek_duration_sec.to_string()),
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
             ("favorite_hotkey", self.favorite_hotkey.clone()),
+            ("netease_log_progress", self.netease_log_progress.to_string()),
+            ("netease_cdp_port", self.netease_cdp_port.to_string()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
             ("always_on_top", self.always_on_top.to_string()),
@@ -732,6 +745,8 @@ impl Config {
                 "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
                 "preferred_app" => config.preferred_app = (!value.is_empty()).then(|| value.to_owned()),
                 "favorite_hotkey" => config.favorite_hotkey = value.to_owned(),
+                "netease_log_progress" => field!(netease_log_progress, value.parse::<bool>().ok()),
+                "netease_cdp_port" => field!(netease_cdp_port, parse_netease_cdp_port(value)),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
@@ -830,6 +845,39 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn netease_settings_default_and_round_trip_with_legacy_ini() {
+        for original in ["", TEMPLATE, "# legacy\r\npreferred_app=cloudmusic.exe"] {
+            let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(c.netease_log_progress);
+            assert_eq!(c.netease_cdp_port, 0);
+            for (log_progress, port) in [(false, 1024), (true, 9223), (true, 65535), (false, 0)] {
+                c.netease_log_progress = log_progress;
+                c.netease_cdp_port = port;
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!(saved.netease_log_progress, log_progress);
+                assert_eq!(saved.netease_cdp_port, port);
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_netease_port_disables_cdp_even_after_a_valid_assignment() {
+        for invalid in ["", "1", "1023", "65536", "-1", "9.5", "localhost:9223"] {
+            let mut warnings = Vec::new();
+            let ini = format!("netease_cdp_port=9223\nnetease_cdp_port={invalid}\nnetease_log_progress=no");
+            let (c, _) = Config::parse(&ini, |w| warnings.push(w.to_string()));
+            assert_eq!(c.netease_cdp_port, 0);
+            assert!(c.netease_log_progress);
+            assert_eq!(warnings, [
+                "WARN config.ini line 2: invalid netease_cdp_port; using default",
+                "WARN config.ini line 3: invalid netease_log_progress; using default",
+            ]);
+        }
+    }
 
     #[test]
     fn cjk_font_and_hotkey_defaults_preserve_legacy_ini_behavior() {

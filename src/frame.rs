@@ -248,7 +248,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
                 if wake == WAIT_OBJECT_0 {
                     armed_for = None;
                     if let Some(step) = interval.filter(|_| main_deadline <= Instant::now()) {
-                        warn("animation frame", redraw_frame(hwnd));
+                        warn("animation frame", redraw_timer(hwnd));
                         main_deadline += step;
                         let now = Instant::now();
                         if matches!(PACE.get(), Pace::Mini | Pace::Progress) || main_deadline <= now {
@@ -278,7 +278,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
 pub(crate) unsafe fn handle_timer(hwnd: HWND, id: usize) -> bool {
     match id {
         1 => {
-            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_frame(hwnd)); }
+            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_timer(hwnd)); }
         }
         2 => {
             if DOCK_DEADLINE.get().is_some() {
@@ -293,6 +293,22 @@ pub(crate) unsafe fn handle_timer(hwnd: HWND, id: usize) -> bool {
 pub(crate) unsafe fn stop_timers(hwnd: HWND) {
     if WINDOW_TIMER_MS.replace(0) != 0 { warn("stop animation", KillTimer(hwnd, 1)); }
     warn("stop dock deadline", sync_dock_timer(hwnd, None));
+}
+
+unsafe fn redraw_timer(hwnd: HWND) -> Result<()> {
+    if PACE.get() == Pace::Progress && !interaction::is_dragging() {
+        if let Some(media) = smtc::shared_snapshot().1 {
+            let dpi = GetDpiForWindow(hwnd);
+            let due = RENDERER.with(|slot| {
+                let Ok(renderer) = slot.try_borrow() else { return true };
+                renderer.as_ref().is_none_or(|r| CONFIG.with(|c| {
+                    r.progress_due(&c.borrow(), dpi, &media, Instant::now())
+                }))
+            });
+            if !due { return Ok(()); }
+        }
+    }
+    redraw_frame(hwnd)
 }
 
 pub(crate) unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {

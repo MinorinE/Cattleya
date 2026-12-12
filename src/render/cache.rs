@@ -99,6 +99,7 @@ struct StaticKey {
     cover: Option<CoverId>,
     order_mode: Option<Order>,
     order_enabled: bool,
+    liked: Option<bool>,
     clock: Option<(i64, i64)>,
 }
 
@@ -231,6 +232,7 @@ impl Cache {
             cover: self.cover_id,
             order_mode: a.order,
             order_enabled: media.order.next().is_some(),
+            liked: media.liked,
             clock: if deep { modules::clock_seconds(Some(media), a.progress) } else { None },
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
@@ -419,7 +421,7 @@ mod tests {
         let live = StaticKey {
             cjk_font_family: Rc::from(""),
             appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
-            has_cover: false, cover: None, order_mode: None, order_enabled: false, clock: None,
+            has_cover: false, cover: None, order_mode: None, order_enabled: false, liked: None, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
         let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
@@ -429,6 +431,8 @@ mod tests {
             StaticKey { dib_size: (3, 2), ..live.clone() }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live.clone() },
             StaticKey { deep_bits: 1.0f32.to_bits(), ..live.clone() },
             StaticKey { clock: Some((61, 120)), ..live.clone() },
+            StaticKey { liked: Some(true), ..live.clone() },
+            StaticKey { liked: Some(false), ..live.clone() },
             StaticKey { playing: false, ..live.clone() }, StaticKey { has_cover: true, ..live.clone() },
             StaticKey { order_mode: Some(Order::Shuffle), ..live.clone() }, StaticKey { order_enabled: true, ..live.clone() },
         ] { assert!(!base.matches(&changed, text)); }

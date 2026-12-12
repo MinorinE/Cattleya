@@ -74,6 +74,8 @@ settings![
     (App, "首选播放器", 6, Text),
     (Fallback, "回退到其他播放器", 6, Switch),
     (FavoriteHotkey, "喜欢快捷键", 6, Text),
+    (NeteaseLogProgress, "网易云日志进度", 6, Switch),
+    (NeteaseCdpPort, "网易云 CDP 端口（高级/可选）", 6, Number),
 ];
 impl Key {
     pub(super) fn row(self) -> Row {
@@ -114,6 +116,8 @@ impl Key {
             Fps => (c.fps_mode as usize).to_string(),
             App => c.preferred_app.clone().unwrap_or_default(),
             FavoriteHotkey => c.favorite_hotkey.clone(),
+            NeteaseLogProgress => c.netease_log_progress.to_string(),
+            NeteaseCdpPort => c.netease_cdp_port.to_string(),
             Fallback => c.fallback_any_player.to_string(),
             Spectrum => c.spectrum_enabled.to_string(),
             Progress => c.progress_enabled.to_string(),
@@ -303,6 +307,11 @@ impl Key {
                 }
                 c.favorite_hotkey = v.to_owned();
             }
+            NeteaseLogProgress => c.netease_log_progress = v.parse().map_err(|_| bad())?,
+            NeteaseCdpPort => {
+                c.netease_cdp_port = crate::config::parse_netease_cdp_port(v)
+                    .ok_or_else(|| "网易云 CDP 端口须为 0（关闭）或 1024 至 65535。".to_owned())?;
+            }
             Fallback => c.fallback_any_player = v.parse().map_err(|_| bad())?,
             Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
@@ -346,12 +355,32 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 43);
+        assert_eq!(ROWS.len(), 45);
         assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 25);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn netease_controls_validate_and_copy_independently() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        assert!(NeteaseLogProgress.assign(&mut draft, "false").is_ok());
+        assert!(NeteaseLogProgress.assign(&mut draft, "no").is_err());
+        copy_field(&mut saved, &draft, NeteaseLogProgress);
+        assert_eq!(NeteaseLogProgress.value(&saved), "false");
+        for valid in ["1024", "9223", "65535", "0"] {
+            assert!(NeteaseCdpPort.assign(&mut draft, valid).is_ok());
+            for invalid in ["", "1", "1023", "65536", "-1", "1234.5"] {
+                assert!(NeteaseCdpPort.assign(&mut draft, invalid).is_err());
+                assert_eq!(NeteaseCdpPort.value(&draft), valid);
+            }
+            copy_field(&mut saved, &draft, NeteaseCdpPort);
+            assert_eq!(NeteaseCdpPort.value(&saved), valid);
+            assert!(!saved.netease_log_progress);
+        }
+    }
+
     #[test]
     fn optional_font_and_hotkey_validate_copy_and_clear() {
         let mut c = Config::default();
@@ -465,6 +494,8 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         Fps => dst.fps_mode = src.fps_mode,
         App => dst.preferred_app = src.preferred_app.clone(),
         FavoriteHotkey => dst.favorite_hotkey.clone_from(&src.favorite_hotkey),
+        NeteaseLogProgress => dst.netease_log_progress = src.netease_log_progress,
+        NeteaseCdpPort => dst.netease_cdp_port = src.netease_cdp_port,
         Fallback => dst.fallback_any_player = src.fallback_any_player,
         Spectrum => dst.spectrum_enabled = src.spectrum_enabled,
         Progress => dst.progress_enabled = src.progress_enabled,

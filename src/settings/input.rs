@@ -27,7 +27,7 @@ pub(super) unsafe fn create_edits(hwnd: HWND, instance: HINSTANCE) -> Result<Vec
         .filter(|r| matches!(r.kind, Color | Number | Text | Slider(..)))
         .map(|r| r.key);
     for (i, key) in fields.enumerate() {
-        let num = if matches!(key, Width | Height | ClipboardLimit) {
+        let num = if matches!(key, Width | Height | ClipboardLimit | NeteaseCdpPort) {
             ES_NUMBER
         } else {
             0
@@ -682,7 +682,7 @@ mod tests {
 
     #[test]
     fn external_font_and_hotkey_refresh_their_native_edits_without_losing_drafts() {
-        for (key, value) in [(CjkFamily, "Yu Gothic UI"), (FavoriteHotkey, "Ctrl+F11")] {
+        for (key, value) in [(CjkFamily, "Yu Gothic UI"), (FavoriteHotkey, "Ctrl+F11"), (NeteaseCdpPort, "9223")] {
             let mut u = Ui::new(Config::default());
             let mut external = u.base.clone();
             u.editing = Some(key);
