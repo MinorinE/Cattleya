@@ -1,6 +1,6 @@
 use super::animation::ActiveModule;
 use super::card::{horizontal_progress_bounds, CONTROL_ORDER};
-use super::{mini, portrait};
+use super::{mini, modules::MusicLayout, portrait};
 use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES, MAX_DIB_EDGE};
 use crate::config::{
     CardStyle, Config, DockMode, MIN_CARD_SCALE, MAX_CARD_SCALE, MIN_ISLAND_SCALE, MAX_ISLAND_SCALE,
@@ -366,6 +366,7 @@ pub(crate) fn progress_rect(
         return None;
     }
     let s = effective_scale(c, dpi);
+    if deep_t >= 0.5 { return Some(MusicLayout::new(c, m, deep_t, s).progress_rect()); }
     let g = geometry_at(c, if c.dock_mode.is_mini() { 1.0 } else { m }, deep_t, s);
     let track = progress_track(c, scaled_size(expanded_size(c), s), s);
     let (above, below) = match c.card_style {
@@ -397,6 +398,7 @@ pub(crate) fn hit_test(
         }
     }
     if module.resolve(c) != ActiveModule::Music { return None; }
+    if deep_t >= 0.5 { return MusicLayout::new(c, m, deep_t, scale).hit_test(x, y); }
     let g = geometry_at(c, if c.dock_mode.is_mini() { 1.0 } else { m }, deep_t, scale);
     let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
     match c.card_style {
@@ -474,13 +476,13 @@ mod tests {
     }
 
     #[test]
-    fn deep_music_targets_follow_zoom_and_do_not_bleed_into_other_modules() {
+    fn compact_music_targets_follow_zoom_and_do_not_bleed_into_other_modules() {
         use ActiveModule::*;
         for dock_mode in DockMode::ALL {
             let c = Config { dock_mode, enable_todo: true, enable_clipboard: true, ..Default::default() };
             let s = effective_scale(&c, 144);
             let size = scaled_size(expanded_size(&c), s);
-            for d in [0.0, 0.25, 0.75, 1.0] {
+            for d in [0.0, 0.25, 0.49] {
                 let g = geometry_at(&c, 1.0, d, s);
                 let Some(track) = progress_rect(&c, 144, 1.0, d, Music) else { panic!("missing track") };
                 let painted = progress_track(&c, size, s);

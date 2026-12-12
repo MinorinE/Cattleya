@@ -1,18 +1,15 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
-// Batch B reconnects the history commands to the in-card list. The listener stays live now.
-#[cfg_attr(not(test), allow(dead_code))]
 mod clipboard;
 mod config;
 mod desktop;
 mod frame;
+mod inline_edit;
 mod interaction;
 mod render;
 mod settings;
 mod smtc;
-// Keep the file format and editing API intact until Batch B adds the inline editor.
-#[cfg_attr(not(test), allow(dead_code))]
 mod todo;
 mod win32;
 
@@ -262,6 +259,8 @@ pub(crate) fn select_module(requested: ActiveModule) {
         });
     }
     if MODULE.replace(module) != module {
+        interaction::list_changed(true);
+        unsafe { inline_edit::hide(); }
         interaction::HOVER.set(None);
         sync_audio();
     }
@@ -273,13 +272,15 @@ pub(crate) fn select_module(requested: ActiveModule) {
 unsafe fn apply_toolbox(hwnd: HWND, c: &config::Config) -> Result<()> {
     let changed = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
-        let changed = (shown.enable_todo, shown.enable_clipboard) != (c.enable_todo, c.enable_clipboard);
+        let changed = (shown.enable_todo, shown.enable_clipboard, shown.clipboard_limit)
+            != (c.enable_todo, c.enable_clipboard, c.clipboard_limit);
         shown.copy_toolbox_from(c);
         changed
     });
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
     if !c.enable_todo { TODOS.take(); }
     if changed {
+        interaction::list_changed(true);
         interaction::discard_pointer(hwnd);
         select_module(MODULE.get());
         let shown = CONFIG.with(|slot| slot.borrow().clone());
@@ -319,6 +320,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
     let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player;
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
+        inline_edit::hide();
         interaction::discard_pointer(hwnd);
     }
     if dock_changed {
@@ -397,8 +399,20 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_CLIPBOARDUPDATE => {
-            if CONFIG.with(|slot| slot.borrow().enable_clipboard) {
-                CLIPBOARD.with(ClipboardStore::on_update);
+            if CONFIG.with(|slot| slot.borrow().enable_clipboard)
+                && CLIPBOARD.with(ClipboardStore::on_update)
+                && MODULE.get() == ActiveModule::Clipboard
+            {
+                interaction::list_changed(false);
+                if MORPH.get() > 0.0 { warn("clipboard history", redraw(hwnd)); }
+            }
+            return LRESULT(0);
+        }
+        inline_edit::WM_TODO_SUBMIT => {
+            if let Some(text) = inline_edit::take_submission() {
+                if MODULE.get() == ActiveModule::Todo && interaction::submit_todo(&text) {
+                    warn("add todo", redraw(hwnd));
+                }
             }
             return LRESULT(0);
         }
@@ -456,7 +470,12 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
+        WM_KILLFOCUS if inline_edit::is_open() => {
+            // The owned EDIT takes focus synchronously during ShowWindow.
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
+            inline_edit::hide();
             if interaction::dismiss_deep() { warn("leave deep card", redraw(hwnd)); }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
@@ -469,6 +488,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            inline_edit::shutdown();
             CLIPBOARD.take();
             TODOS.take();
             finish_resize(hwnd);

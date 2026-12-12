@@ -50,8 +50,10 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
+    // Reuse the single dock deadline for transient copy feedback. No polling.
+    let deadline = deadline.into_iter().chain(interaction::list_deadline(&config, dpi)).min();
     sync_dock_timer(hwnd, deadline)?;
-    RENDERER.with(|slot| {
+    RENDERER.with(|slot| -> Result<()> {
         // WIC/COM and Win32 can dispatch another window message during a frame.
         let Ok(mut state) = slot.try_borrow_mut() else {
             PAINT_AGAIN.set(true);
@@ -62,8 +64,8 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             // On the docking page leave the chosen dock folded for its own live preview.
             let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
-            let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, DEEP.get(),
-                MODULE.get(), HOVER.get(), PRESS.get());
+            let frame = interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi,
+                shown, show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()));
             if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
                 if end.is_some() { sync_dock_timer(hwnd, end)?; }
@@ -97,7 +99,8 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0))?;
         }
         Ok(())
-    })
+    })?;
+    interaction::sync_inline(hwnd)
 }
 
 pub(crate) unsafe fn refresh_hz(hwnd: HWND) -> u32 {

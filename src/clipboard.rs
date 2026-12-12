@@ -1,6 +1,7 @@
 //! Opt-in, in-memory Unicode clipboard history on the window thread.
 
 use std::cell::RefCell;
+use std::rc::Rc;
 use std::mem::{forget, size_of, size_of_val};
 
 use windows::core::Result;
@@ -35,6 +36,7 @@ extern "system" {
     fn GlobalAlloc(flags: u32, bytes: usize) -> HGLOBAL;
 }
 
+#[derive(Clone)]
 pub(crate) struct Clip {
     pub(crate) text: String,
     pub(crate) pinned: bool,
@@ -45,13 +47,13 @@ pub(crate) struct Clipboard {
     listener: Option<HWND>,
     last_seen: u32,
     limit: usize, // Zero disables all I/O, even if removing the listener failed.
-    entries: Vec<Clip>,
+    entries: Rc<Vec<Clip>>,
 }
 
 impl Clipboard {
     pub(crate) fn configure(&mut self, hwnd: HWND, enabled: bool, limit: u32) -> Result<()> {
         if !enabled || self.listener.is_some_and(|old| old != hwnd) {
-            self.entries = Vec::new();
+            self.entries = Rc::default();
             self.limit = 0;
             self.last_seen = 0;
             if let Some(old) = self.listener {
@@ -100,11 +102,17 @@ impl Clipboard {
         let (hwnd, units) = {
             let history = state.borrow();
             let Some(hwnd) = history.active() else { return false };
-            let Some(entry) = history.entries.get(index) else { return false };
+            let Some(entry) = history.items().get(index) else { return false };
             let units: Vec<u16> = entry.text.encode_utf16().chain([0]).collect();
             (hwnd, units)
         };
         write_text(hwnd, &units).is_some()
+    }
+
+    // Most writes are uniquely owned. Copy only if Win32 re-enters while
+    // the previous snapshot is still being drawn.
+    pub(crate) fn snapshot(&self) -> Rc<Vec<Clip>> {
+        Rc::clone(&self.entries)
     }
 
     pub(crate) fn items(&self) -> &[Clip] {
@@ -118,7 +126,7 @@ impl Clipboard {
     fn trim(&mut self) {
         // Pins form a stable prefix and do not consume the recent-history quota.
         let keep = self.pinned_count() + self.limit;
-        self.entries.truncate(keep);
+        Rc::make_mut(&mut self.entries).truncate(keep);
     }
 
     fn record(&mut self, text: String) -> bool {
@@ -126,9 +134,9 @@ impl Clipboard {
         let first = self.pinned_count();
         if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
             if index <= first { return false; }
-            self.entries[first..=index].rotate_right(1);
+            Rc::make_mut(&mut self.entries)[first..=index].rotate_right(1);
         } else {
-            self.entries.insert(first, Clip { text, pinned: false });
+            Rc::make_mut(&mut self.entries).insert(first, Clip { text, pinned: false });
             self.trim();
         }
         true
@@ -136,24 +144,24 @@ impl Clipboard {
 
     pub(crate) fn toggle_pin(&mut self, index: usize) -> bool {
         if index >= self.entries.len() { return false; }
-        let mut entry = self.entries.remove(index);
+        let mut entry = Rc::make_mut(&mut self.entries).remove(index);
         entry.pinned = !entry.pinned;
         let boundary = self.pinned_count();
-        self.entries.insert(boundary, entry);
+        Rc::make_mut(&mut self.entries).insert(boundary, entry);
         self.trim();
         true
     }
 
     pub(crate) fn remove(&mut self, index: usize) -> bool {
         if index >= self.entries.len() { return false; }
-        self.entries.remove(index);
+        Rc::make_mut(&mut self.entries).remove(index);
         true
     }
 
     pub(crate) fn clear_unpinned(&mut self) -> bool {
         let keep = self.pinned_count();
         if keep == self.entries.len() { return false; }
-        self.entries.truncate(keep);
+        Rc::make_mut(&mut self.entries).truncate(keep);
         true
     }
 }
@@ -270,6 +278,34 @@ mod tests {
 
     fn texts(history: &Clipboard) -> Vec<&str> {
         history.items().iter().map(|entry| entry.text.as_str()).collect()
+    }
+
+    #[test]
+    fn card_pin_delete_clear_update_real_indices_without_touching_system_clipboard() {
+        use crate::interaction::{apply_list_action, with_module_view, MODULE};
+        use crate::render::{ActiveModule, ModuleHit::*};
+        MODULE.set(ActiveModule::Clipboard);
+        crate::CLIPBOARD.set(history(3, &["keep", "delete", "clear"]));
+        with_module_view(|before| {
+            assert!(apply_list_action(ClipPin(2)));
+            assert_eq!(before.clips[2].text, "keep");
+            with_module_view(|after| {
+                assert_ne!(before.revision, after.revision);
+                assert_eq!(after.clips[0].text, "keep");
+                assert!(after.clips[0].pinned);
+            });
+        });
+        assert!(apply_list_action(ClipDelete(2)));
+        assert!(apply_list_action(ClipClearUnpinned));
+        assert!(!apply_list_action(ClipClearUnpinned));
+        assert!(!apply_list_action(ClipCopy(0))); // No listener in this fixture.
+        with_module_view(|view| {
+            assert_eq!(view.clips.len(), 1);
+            assert_eq!(view.clips[0].text, "keep");
+            assert!(view.copied.is_none());
+        });
+        crate::CLIPBOARD.take();
+        MODULE.set(ActiveModule::Music);
     }
 
     #[test]

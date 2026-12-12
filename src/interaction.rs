@@ -4,7 +4,7 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HMONITOR, MONITORINFO,
+    ClientToScreen, GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HMONITOR, MONITORINFO,
     MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
@@ -14,9 +14,10 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 use crate::config::{self, DockMode, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_CARD_SCALE,
     MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_CARD_SCALE};
 use crate::frame::{redraw, redraw_frame, refresh_hz, REFRESH_HZ};
-use crate::render::{self, ActiveModule, ControlButton, ControlHit};
+use crate::render::{self, ActiveModule, ControlButton, ControlHit, ModuleHit, ModuleLayout, ModuleView};
 use crate::win32::{mouse_xy, track_mouse_leave, WM_MOUSELEAVE_MSG};
-use crate::{log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WORKER};
+use crate::{inline_edit, log, settings, smtc, sync_audio, warn, ClipboardStore, TodoStore,
+    CLIPBOARD, CONFIG, RENDERER, TODOS, WORKER};
 
 #[derive(Default)]
 struct DockInteraction {
@@ -173,6 +174,8 @@ struct SeekDrag {
 
 thread_local! {
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
+    static LIST: Cell<ListState> = Cell::new(ListState::default());
+    static LIST_PRESS: Cell<Option<(ModuleHit, u64)>> = const { Cell::new(None) };
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static CARD_PRESS: Cell<Option<CardPress>> = const { Cell::new(None) };
@@ -184,6 +187,205 @@ thread_local! {
     pub(crate) static MORPH: Cell<f32> = const {Cell::new(1.0)};
     pub(crate) static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
     pub(crate) static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
+}
+
+#[derive(Clone, Copy, Default)]
+struct ListState {
+    revision: u64,
+    scroll: usize,
+    wheel: i32,
+    hovered: Option<ModuleHit>,
+    copied: Option<(usize, Instant)>,
+}
+
+impl ListState {
+    fn scroll_by(&mut self, delta: i32, max: usize) -> bool {
+        // Keep fractional detents from precision wheels. A detent moves one row.
+        let sum = self.wheel + delta;
+        self.wheel = sum % 120;
+        let steps = -(sum / 120) as isize;
+        let old = self.scroll;
+        self.scroll = old.min(max).saturating_add_signed(steps).min(max);
+        if self.scroll == old { return false; }
+        self.hovered = None;
+        true
+    }
+
+    fn copy_result(&mut self, index: usize, ok: bool, now: Instant) -> bool {
+        let previous = self.copied;
+        self.copied = ok.then(|| (index, now + Duration::from_millis(900)));
+        previous != self.copied
+    }
+
+    fn deadline(&mut self, now: Instant) -> Option<Instant> {
+        self.copied = self.copied.filter(|(_, end)| *end > now);
+        self.copied.map(|(_, end)| end)
+    }
+}
+
+// Snapshot the backing vectors, not their strings. Do not keep a RefCell
+// borrow across DirectWrite, Win32 window messages or clipboard callbacks.
+pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
+    let module = MODULE.get();
+    if module == ActiveModule::Music { return draw(ModuleView::default()); }
+    let todos = if module == ActiveModule::Todo {
+        TODOS.with(|slot| slot.borrow().as_ref().map(TodoStore::snapshot))
+    } else { None };
+    let clips = (module == ActiveModule::Clipboard)
+        .then(|| CLIPBOARD.with(|slot| slot.borrow().snapshot()));
+    let state = LIST.get();
+    draw(ModuleView {
+        todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
+        clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
+        revision: state.revision, scroll: state.scroll,
+        hovered: state.hovered, copied: state.copied.map(|(index, _)| index),
+    })
+}
+
+fn list_layout(c: &config::Config, dpi: u32) -> ModuleLayout {
+    with_module_view(|view| ModuleLayout::new(c, render::effective_scale(c, dpi),
+        MORPH.get(), DEEP_T.get(), MODULE.get(), view))
+}
+
+pub(crate) fn list_changed(reset: bool) {
+    let previous = LIST.get();
+    LIST.set(ListState {
+        revision: previous.revision.wrapping_add(1),
+        scroll: if reset { 0 } else { previous.scroll },
+        ..Default::default()
+    });
+}
+
+pub(crate) fn list_deadline(c: &config::Config, dpi: u32) -> Option<Instant> {
+    let mut state = LIST.get();
+    if state.scroll > 0 {
+        state.scroll = state.scroll.min(list_layout(c, dpi).max_scroll());
+    }
+    let end = state.deadline(Instant::now());
+    LIST.set(state);
+    end
+}
+
+fn todo_change(edit: impl FnOnce(&mut TodoStore) -> std::io::Result<bool>) -> bool {
+    let changed = TODOS.with(|slot| slot.borrow_mut().as_mut().map(edit));
+    match changed {
+        Some(Ok(true)) => true,
+        Some(Err(err)) => {
+            log(format_args!("WARN saving todo: {err}"));
+            false
+        }
+        _ => false,
+    }
+}
+
+pub(crate) fn submit_todo(text: &str) -> bool {
+    if !todo_change(|todos| todos.add(text)) { return false; }
+    list_changed(true);
+    true
+}
+
+pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
+    use ModuleHit::*;
+    let changed = match hit {
+        TodoToggle(i) => todo_change(|todos| todos.toggle(i)),
+        TodoDelete(i) => todo_change(|todos| todos.remove(i)),
+        TodoClearCompleted => todo_change(TodoStore::clear_completed),
+        ClipCopy(i) => {
+            let revision = LIST.get().revision;
+            let ok = CLIPBOARD.with(|slot| ClipboardStore::copy(slot, i));
+            let mut state = LIST.get();
+            if state.revision != revision { return false; }
+            let repaint = state.copy_result(i, ok, Instant::now());
+            LIST.set(state);
+            return repaint;
+        }
+        ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
+        ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
+        ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
+        TodoInput => return false, // Native focus is handled outside model mutations.
+    };
+    if changed { list_changed(false); }
+    changed
+}
+
+fn can_edit(module: ActiveModule, deep: bool, dragging: bool) -> bool {
+    module == ActiveModule::Todo && deep && !dragging
+}
+
+unsafe fn edit_position(hwnd: HWND) -> Result<Option<(RECT, u32)>> {
+    if !can_edit(MODULE.get(), DEEP.get(), is_dragging()) { return Ok(None); }
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let c = frame_config();
+    let Some(mut r) = list_layout(&c, dpi).input_rect() else { return Ok(None); };
+    let mut origin = POINT::default();
+    ClientToScreen(hwnd, &mut origin).ok()?;
+    r.left += origin.x;
+    r.right += origin.x;
+    r.top += origin.y;
+    r.bottom += origin.y;
+    Ok(Some((r, (96.0 * render::effective_scale(&c, dpi)).round() as u32)))
+}
+
+unsafe fn open_todo_input(hwnd: HWND) -> Result<()> {
+    let Some((r, dpi)) = edit_position(hwnd)? else { return Ok(()); };
+    if TODOS.with(|slot| slot.borrow().is_none()) {
+        crate::select_module(ActiveModule::Todo);
+        if TODOS.with(|slot| slot.borrow().is_none()) { return Ok(()); }
+    }
+    let colors = RENDERER.with(|slot| slot.try_borrow().ok()
+        .and_then(|renderer| renderer.as_ref().map(render::Renderer::input_colors)));
+    if let Some((bg, fg)) = colors {
+        inline_edit::open(hwnd, r, bg, fg, dpi)?;
+    }
+    Ok(())
+}
+
+// An input opened mid-animation must follow the moving field, not its final
+// destination. Only a live EDIT pays for ClientToScreen.
+pub(crate) unsafe fn sync_inline(hwnd: HWND) -> Result<()> {
+    if !inline_edit::is_open() { return Ok(()); }
+    match edit_position(hwnd)? {
+        Some((r, _)) => inline_edit::reposition(r),
+        None => { inline_edit::hide(); Ok(()) }
+    }
+}
+
+unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
+    if MODULE.get() == ActiveModule::Music || MORPH.get() < 0.90 { return None; }
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return None; }
+    CONFIG.with(|slot| {
+        let c = slot.borrow();
+        if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
+        list_layout(&c, dpi).hit_test(x, y)
+    })
+}
+
+fn hover_list(hovered: Option<ModuleHit>) -> bool {
+    let mut state = LIST.get();
+    if state.hovered == hovered { return false; }
+    state.hovered = hovered;
+    LIST.set(state);
+    true
+}
+
+unsafe fn scroll_list(hwnd: HWND, w: WPARAM, l: LPARAM) {
+    if !DEEP.get() || DEEP_T.get() < 0.5 || MODULE.get() == ActiveModule::Music
+        || holding_card() || LIST_PRESS.get().is_some() { return; }
+    let dpi = GetDpiForWindow(hwnd);
+    let (x, y) = mouse_xy(l);
+    let mut p = POINT { x, y };
+    if dpi == 0 || !ScreenToClient(hwnd, &mut p).as_bool() { return; }
+    let c = frame_config();
+    if !contains(&c, render::effective_scale(&c, dpi), p.x, p.y) { return; }
+    let mut state = LIST.get();
+    let changed = state.scroll_by((w.0 >> 16) as i16 as i32, list_layout(&c, dpi).max_scroll());
+    LIST.set(state);
+    if changed {
+        hover_list(module_hit(hwnd, p.x, p.y));
+        warn("scroll list", redraw(hwnd));
+    }
 }
 
 pub(crate) fn dock_pinned() -> bool { DOCK.with(|slot| slot.borrow().pinned) }
@@ -204,6 +406,8 @@ pub(crate) fn clear_dock_hover() {
 }
 pub(crate) fn reset_dock() {
     DEEP.set(false);
+    list_changed(true);
+    unsafe { inline_edit::hide(); }
     LANDING.set(None);
     DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
 }
@@ -237,6 +441,8 @@ fn toggle_depth() {
 
 pub(crate) fn dismiss_deep() -> bool {
     if !DEEP.replace(false) { return false; }
+    list_changed(true);
+    unsafe { inline_edit::hide(); }
     expand_on_click();
     true
 }
@@ -598,7 +804,7 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
             top: bounds.top + r.top, bottom: bounds.top + r.bottom };
         let expanded = m == 1.0 || c.dock_mode.is_free();
         LANDING.set(place_drop(&mut c, visible, &monitor, dpi, expanded, depth, Instant::now()));
-        if !c.dock_mode.is_free() { DEEP.set(false); }
+        if !c.dock_mode.is_free() { DEEP.set(false); list_changed(true); }
         clear_dock_hover();
         DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
     }
@@ -630,6 +836,8 @@ pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
+    LIST_PRESS.set(None);
+    hover_list(None);
     SEEK.set(None);
     if let Some(press) = CARD_PRESS.take() {
         if DRAGGING.replace(false) {
@@ -918,7 +1126,10 @@ unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
         SIZE { cx: GetSystemMetrics(SM_CXDRAG), cy: GetSystemMetrics(SM_CYDRAG) }
     };
     if !press.dragged(cursor, limit, dragging) { return Ok(()); }
-    DRAGGING.set(true);
+    if !dragging {
+        DRAGGING.set(true);
+        inline_edit::hide();
+    }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     // The hot path only moves the existing layered window. In particular, no
@@ -970,7 +1181,7 @@ unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<(
         },
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
-            if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none()
+            if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
                 && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
                 toggle_depth();
             }
@@ -1028,7 +1239,17 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             return Some(LRESULT(0));
         }
     }
+    if LIST_PRESS.get().is_some() && (matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS)
+        || (message == WM_ACTIVATEAPP && wparam.0 == 0)
+        || (message == WM_KEYDOWN && wparam.0 == crate::VK_ESCAPE_KEY)) {
+        LIST_PRESS.set(None);
+        if GetCapture() == hwnd { let _ = ReleaseCapture(); }
+    }
     match message {
+        WM_MOUSEWHEEL if MODULE.get() != ActiveModule::Music => {
+            scroll_list(hwnd, wparam, lparam);
+            Some(LRESULT(0))
+        }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
             let held = is_dragging();
@@ -1045,7 +1266,11 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 match edge {
                     Some(ResizeEdge::Corner) => Some(IDC_SIZENWSE),
                     Some(_) => Some(IDC_SIZEWE),
-                    None => None,
+                    None => match module_hit(hwnd, point.x, point.y) {
+                        Some(ModuleHit::TodoInput) => Some(IDC_IBEAM),
+                        Some(_) => Some(IDC_HAND),
+                        None => None,
+                    },
                 }
             };
             if let Some(icon) = icon {
@@ -1076,21 +1301,36 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             }
             track_mouse_leave(hwnd);
             let button = button_at(hwnd, lparam);
-            if HOVER.replace(button) != button || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("hover", redraw(hwnd)); }
+            let (x, y) = mouse_xy(lparam);
+            let changed = hover_list(module_hit(hwnd, x, y));
+            if HOVER.replace(button) != button || changed || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) {
+                warn("hover", redraw(hwnd));
+            }
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE_MSG => {
-            if HOVER.take().is_some() || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) { warn("mouse leave", redraw(hwnd)); }
+            let changed = hover_list(None);
+            if HOVER.take().is_some() || changed || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) {
+                warn("mouse leave", redraw(hwnd));
+            }
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
+            inline_edit::hide();
             let (x, y) = mouse_xy(lparam);
             let hit = control_at(hwnd, x, y);
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
             if let Some(ControlHit::Module(module)) = hit {
                 crate::select_module(module);
                 warn("switch module", redraw(hwnd));
+                return Some(LRESULT(0));
+            }
+            // Do not let row controls turn into a body drag or depth toggle.
+            if let Some(target) = module_hit(hwnd, x, y) {
+                let revision = LIST.get().revision;
+                SetCapture(hwnd);
+                if GetCapture() == hwnd { LIST_PRESS.set(Some((target, revision))); }
                 return Some(LRESULT(0));
             }
             // The lane stays a control even if the current track cannot seek.
@@ -1137,6 +1377,21 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_LBUTTONUP => {
+            if let Some((target, revision)) = LIST_PRESS.take() {
+                if GetCapture() != hwnd { return Some(LRESULT(0)); }
+                let _ = ReleaseCapture();
+                // An intervening clipboard notification may have reordered the rows.
+                let (x, y) = mouse_xy(lparam);
+                if revision == LIST.get().revision && module_hit(hwnd, x, y) == Some(target) {
+                    if target == ModuleHit::TodoInput {
+                        warn("open todo input", open_todo_input(hwnd));
+                    } else if apply_list_action(target) {
+                        hover_list(module_hit(hwnd, x, y));
+                        warn("update list", redraw(hwnd));
+                    }
+                }
+                return Some(LRESULT(0));
+            }
             if let Some(drag) = RESIZING.get() {
                 warn("final resize", update_resize(hwnd, drag).map(|_| ()));
                 finish_resize(hwnd);
@@ -1189,6 +1444,58 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod peek_tests {
     use super::*;
+
+    #[test]
+    fn wheel_retains_fractional_detents_clamps_and_resets_on_switch() {
+        let mut state = ListState::default();
+        assert!(!state.scroll_by(120, 10));
+        assert!(!state.scroll_by(-60, 10));
+        assert!(state.scroll_by(-60, 10));
+        assert_eq!(state.scroll, 1);
+        assert!(state.scroll_by(-1200, 10));
+        assert_eq!(state.scroll, 10);
+        assert!(!state.scroll_by(-120, 10));
+        assert!(state.scroll_by(120, 4));
+        assert_eq!(state.scroll, 3);
+        assert!(state.scroll_by(1200, 4));
+        assert_eq!(state.scroll, 0);
+        assert!(state.scroll_by(-240, 4));
+        assert!(!state.scroll_by(-30, 4));
+        LIST.set(state);
+        CONFIG.with(|slot| slot.borrow_mut().enable_clipboard = true);
+        MODULE.set(ActiveModule::Music);
+        crate::select_module(ActiveModule::Clipboard);
+        assert_eq!((LIST.get().scroll, LIST.get().wheel), (0, 0));
+        crate::select_module(ActiveModule::Music);
+    }
+
+    #[test]
+    fn successful_copy_has_one_deadline_and_failed_copy_never_claims_success() {
+        let mut state = ListState::default();
+        let now = Instant::now();
+        assert!(!state.copy_result(0, false, now));
+        assert!(state.copy_result(2, true, now));
+        assert_eq!(state.copied.map(|c| c.0), Some(2));
+        let end = now + Duration::from_millis(900);
+        assert_eq!(state.deadline(now), Some(end));
+        assert_eq!(state.deadline(end), None);
+        assert!(state.copied.is_none());
+        assert!(state.copy_result(1, true, now));
+        assert!(state.copy_result(1, false, now));
+        assert!(state.copied.is_none());
+    }
+
+    #[test]
+    fn inline_input_lives_only_on_a_stationary_deep_todo_card() {
+        use ActiveModule::*;
+        for module in [Todo, Music, Clipboard] {
+            for deep in [false, true] {
+                for dragging in [false, true] {
+                    assert_eq!(can_edit(module, deep, dragging), (module, deep, dragging) == (Todo, true, false));
+                }
+            }
+        }
+    }
 
     #[test]
     fn folded_body_capture_keeps_every_dock_until_release() {

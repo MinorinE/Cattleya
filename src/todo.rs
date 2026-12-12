@@ -1,6 +1,6 @@
 //! One UTF-8 record per line: 0 (open) or 1 (done), tab, escaped text.
 use crate::config::{app_data_dir, write_atomic};
-use std::{fs, io, path::PathBuf};
+use std::{fs, io, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TodoItem {
@@ -10,7 +10,7 @@ pub(crate) struct TodoItem {
 
 pub(crate) struct TodoList {
     path: PathBuf,
-    items: Vec<TodoItem>,
+    items: Rc<Vec<TodoItem>>,
 }
 
 impl TodoList {
@@ -24,7 +24,11 @@ impl TodoList {
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
             Err(err) => return Err(err),
         };
-        Ok(Self { path, items })
+        Ok(Self { path, items: Rc::new(items) })
+    }
+
+    pub(crate) fn snapshot(&self) -> Rc<Vec<TodoItem>> {
+        Rc::clone(&self.items)
     }
 
     pub(crate) fn items(&self) -> &[TodoItem] {
@@ -35,13 +39,13 @@ impl TodoList {
         if text.trim().is_empty() || text.contains('\0') {
             return Ok(false);
         }
-        let mut next = self.items.clone();
+        let mut next = self.items().to_vec();
         next.insert(0, TodoItem { text: text.to_owned(), done: false });
         self.commit(next)
     }
 
     pub(crate) fn toggle(&mut self, index: usize) -> io::Result<bool> {
-        let mut next = self.items.clone();
+        let mut next = self.items().to_vec();
         let Some(item) = next.get_mut(index) else { return Ok(false) };
         item.done = !item.done;
         next.sort_by_key(|item| item.done);
@@ -52,7 +56,7 @@ impl TodoList {
         if index >= self.items.len() {
             return Ok(false);
         }
-        let mut next = self.items.clone();
+        let mut next = self.items().to_vec();
         next.remove(index);
         self.commit(next)
     }
@@ -68,7 +72,7 @@ impl TodoList {
     // The UI must not show an edit as successful if the file could not be replaced.
     fn commit(&mut self, next: Vec<TodoItem>) -> io::Result<bool> {
         write_atomic(&self.path, &serialize(&next), true)?;
-        self.items = next;
+        self.items = Rc::new(next);
         Ok(true)
     }
 }
@@ -161,6 +165,37 @@ mod tests {
             let result = parse(&format!("0\tok\n{bad}\n1\tok\n"));
             assert_eq!(result.err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
         }
+    }
+
+    #[test]
+    fn list_commands_persist_and_keep_an_inflight_frame_consistent() -> io::Result<()> {
+        use crate::interaction::{apply_list_action, submit_todo, with_module_view, MODULE};
+        use crate::render::{ActiveModule, ModuleHit::*};
+        let path = std::env::temp_dir().join(format!("cattleya-card-{}-{}.txt",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        MODULE.set(ActiveModule::Todo);
+        crate::TODOS.set(Some(TodoList::open(path.clone())?));
+        assert!(!submit_todo("   "));
+        assert!(submit_todo("one"));
+        assert!(submit_todo("two"));
+        with_module_view(|view| {
+            assert_eq!(view.todos[0].text, "two");
+            assert!(apply_list_action(TodoToggle(0)));
+            assert!(!view.todos[0].done);
+            with_module_view(|updated| {
+                assert_ne!(updated.revision, view.revision);
+                assert_eq!(updated.todos[1].text, "two");
+                assert!(updated.todos[1].done);
+            });
+        });
+        assert!(apply_list_action(TodoDelete(0)));
+        assert!(!apply_list_action(TodoDelete(1)));
+        assert!(apply_list_action(TodoClearCompleted));
+        assert!(TodoList::open(path.clone())?.items().is_empty());
+        crate::TODOS.take();
+        MODULE.set(ActiveModule::Music);
+        fs::remove_file(path)
     }
 
     #[test]

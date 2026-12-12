@@ -4,7 +4,7 @@ use super::cover::CoverId;
 use super::layout::{buttons, card_rect_at, content_rect, expanded_size, geometry_at, progress_track, scaled_size};
 use super::surface;
 use super::text::Fonts;
-use super::{portrait, rect, Cache, RectF, Surface, ThemePalette};
+use super::{modules, portrait, rect, ActiveModule, Cache, ModuleHit, ModuleView, RectF, Surface, ThemePalette};
 use crate::config::{
     CardStyle, Config, DockMode, MiniStyle, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
     MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_WIDTH,
@@ -62,6 +62,30 @@ impl AppearanceKey {
     }
 }
 
+// A settled list is already in the layered window. Keep only its stamp,
+// never another bitmap or any clipboard text in the static media cache.
+#[derive(Clone, Copy, PartialEq)]
+pub(super) struct ListKey {
+    appearance: AppearanceKey,
+    scale_bits: u32,
+    deep_bits: u32,
+    module: ActiveModule,
+    revision: u64,
+    scroll: usize,
+    hovered: Option<ModuleHit>,
+    copied: Option<usize>,
+}
+
+impl ListKey {
+    pub(super) fn new(c: &Config, tokens: ThemePalette, s: f32, a: &Animation, view: ModuleView<'_>) -> Self {
+        Self {
+            appearance: AppearanceKey::new(c, tokens),
+            scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
+            revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 struct StaticKey {
     appearance: AppearanceKey,
@@ -73,6 +97,7 @@ struct StaticKey {
     cover: Option<CoverId>,
     order_mode: Option<Order>,
     order_enabled: bool,
+    clock: Option<(i64, i64)>,
 }
 
 pub(super) struct StaticBase {
@@ -192,6 +217,7 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
     ) -> Result<()> {
+        let deep = a.deep_t >= 0.5;
         let key = StaticKey {
             appearance: AppearanceKey::new(c, *tokens),
             dib_size: (dib_size.cx, dib_size.cy),
@@ -202,6 +228,7 @@ impl Cache {
             cover: self.cover_id,
             order_mode: a.order,
             order_enabled: media.order.next().is_some(),
+            clock: if deep { modules::clock_seconds(Some(media), a.progress) } else { None },
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
 
@@ -230,9 +257,10 @@ impl Cache {
         let (controls_dynamic, masked) = if let Some(flags) = hit {
             flags
         } else {
-            let controls_dynamic = c.card_style == CardStyle::Horizontal
+            let controls_dynamic = !deep && c.card_style == CardStyle::Horizontal
                 && horizontal_controls_dynamic(c, expanded, s);
-            let masked = dynamic_clears_corners(
+            // Deep dynamic pixels stay on the cover and the padded center track.
+            let masked = deep || dynamic_clears_corners(
                 c,
                 expanded,
                 s,
@@ -252,6 +280,7 @@ impl Cache {
                 a,
                 1.0,
                 write,
+                ModuleView::default(),
                 false,
                 !controls_dynamic,
                 masked,
@@ -288,6 +317,10 @@ impl Cache {
         };
 
         surf.set_opacity(1.0);
+        if deep {
+            modules::MusicLayout::new(c, 1.0, a.deep_t, s).draw_dynamic(surf, c, tokens, a);
+            return Ok(());
+        }
         surf.set_clip(content_rect(c, card, s));
         surf.set_transform(transform.0, transform.1, transform.2);
         match c.card_style {
@@ -357,12 +390,32 @@ mod tests {
     }
 
     #[test]
+    fn list_pixels_invalidate_only_on_visible_changes() {
+        let c = Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+        let mut a = Animation::new();
+        a.module = ActiveModule::Clipboard;
+        a.deep_t = 1.0;
+        let stamp = |a: &Animation, view| ListKey::new(&c, ThemePalette::preset(c.theme), 1.0, a, view);
+        let view = ModuleView::default();
+        let live = stamp(&a, view);
+        assert!(stamp(&a, view) == live);
+        for v in [
+            ModuleView { revision: 1, ..view },
+            ModuleView { scroll: 1, ..view },
+            ModuleView { hovered: Some(ModuleHit::ClipCopy(0)), ..view },
+            ModuleView { copied: Some(0), ..view },
+        ] { assert!(stamp(&a, v) != live); }
+        a.module = ActiveModule::Todo;
+        assert!(stamp(&a, view) != live);
+    }
+
+    #[test]
     fn static_base_invalidates_on_render_inputs_and_text() {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
             appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
-            has_cover: false, cover: None, order_mode: None, order_enabled: false,
+            has_cover: false, cover: None, order_mode: None, order_enabled: false, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
         let base = StaticBase { key: live, text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
@@ -370,6 +423,7 @@ mod tests {
         for changed in [
             StaticKey { dib_size: (3, 2), ..live }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live },
             StaticKey { deep_bits: 1.0f32.to_bits(), ..live },
+            StaticKey { clock: Some((61, 120)), ..live },
             StaticKey { playing: false, ..live }, StaticKey { has_cover: true, ..live },
             StaticKey { order_mode: Some(Order::Shuffle), ..live }, StaticKey { order_enabled: true, ..live },
         ] { assert!(!base.matches(changed, text)); }

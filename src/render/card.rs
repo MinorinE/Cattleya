@@ -8,7 +8,7 @@ use super::layout::{
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts};
 use super::theme::ThemePalette;
-use super::{mini, portrait, Cache, GlyphMask, TitleMask};
+use super::{mini, modules, portrait, Cache, GlyphMask, ModuleView, TitleMask};
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use windows::core::Result;
@@ -67,33 +67,6 @@ pub(super) fn horizontal_controls_dynamic(c: &Config, size: SIZE, s: f32) -> boo
     buttons(size, s, c.corner_radius).any(|(_, (_, area))| area.left < spectrum_right + 1.0)
 }
 
-// No placeholder records: reveal neutral row shapes as the shared plate grows.
-fn draw_skeleton(surf: &mut Surface<'_>, body: RectF, tokens: &ThemePalette, module: ActiveModule, s: f32) {
-    let todo = module == ActiveModule::Todo;
-    let pitch = (if todo { 36.0 } else { 46.0 }) * s;
-    let left = body.left + 18.0 * s;
-    let line = left + (if todo { 24.0 } else { 34.0 }) * s;
-    let width = body.right - 18.0 * s - line;
-    if width <= 0.0 { return; }
-    for (i, fraction) in [0.72, 0.51, 0.84, 0.64, 0.43, 0.76, 0.55, 0.70].into_iter().enumerate() {
-        let cy = body.top + 8.0 * s + (i as f32 + 0.5) * pitch;
-        let reveal = smooth((body.bottom - cy - 7.0 * s) / (pitch * 0.5));
-        if reveal == 0.0 { break; }
-        if todo {
-            let ring = rect(left, cy - 6.0 * s, left + 12.0 * s, cy + 6.0 * s);
-            surf.stroke_rounded_rect_width(ring, 6.0 * s, tokens.ac, 0.38 * reveal, s);
-        } else {
-            let tile = rect(left, cy - 13.0 * s, left + 23.0 * s, cy + 13.0 * s);
-            surf.fill_rounded_rect(tile, 5.0 * s, tokens.ac, 0.12 * reveal);
-            let meta = rect(line, cy + 4.0 * s, line + width * 0.30, cy + 8.0 * s);
-            surf.fill_rounded_rect(meta, 2.0 * s, tokens.mut_fg, 0.14 * reveal);
-        }
-        let y = if todo { cy } else { cy - 5.0 * s };
-        let bar = rect(line, y - 3.0 * s, line + width * fraction, y + 3.0 * s);
-        surf.fill_rounded_rect(bar, 3.0 * s, tokens.fg, 0.13 * reveal);
-    }
-}
-
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_module_tabs(
@@ -142,8 +115,9 @@ impl Cache {
         a: &Animation,
         m: f32,
         write: &IDWriteFactory2,
+        view: ModuleView<'_>,
     ) -> Result<()> {
-        self.draw_inner(surf, c, tokens, media, fonts, s, a, m, write, true, true, true)
+        self.draw_inner(surf, c, tokens, media, fonts, s, a, m, write, view, true, true, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -158,6 +132,7 @@ impl Cache {
         a: &Animation,
         m: f32,
         write: &IDWriteFactory2,
+        view: ModuleView<'_>,
         include_dynamic: bool,
         include_controls: bool,
         apply_mask: bool,
@@ -242,8 +217,10 @@ impl Cache {
         // The folded dock always shows media. Fade its cover away with the other
         // folded details when the destination is a non-music module.
         let music = a.module == ActiveModule::Music;
-        if music || (!strip && ac > 0.001) {
-            surf.set_opacity(if strip { ae } else if music { 1.0 } else { ac });
+        let deep_music = music && a.deep_t >= 0.5;
+        let detail = modules::detail_alpha(a.deep_t);
+        if !deep_music && (music || (!strip && ac > 0.001)) {
+            surf.set_opacity(detail * if strip { ae } else if music { 1.0 } else { ac });
             let anchor = self.draw_cover_slot(surf, c, tokens, fonts, s, a, m, &slot,
                 mini_cover.as_ref(), folded_bounds, island_s);
             surf.reset_transform();
@@ -260,10 +237,13 @@ impl Cache {
             surf.set_opacity(ae);
             self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
             if !music {
-                draw_skeleton(surf, content_rect(c, card, s), tokens, a.module, s);
+                modules::draw_list(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             }
         }
-        let result = if music && ae > 0.001 {
+        surf.set_opacity(ae * detail);
+        let result = if deep_music {
+            self.draw_deep_music(surf, c, tokens, media, fonts, s, a, m, write, include_dynamic)
+        } else if music && ae > 0.001 {
             let content = if c.dock_mode.is_mini() { &slot } else { &g };
             let transform = (content.k, content.ox * s, content.oy * s);
             surf.set_clip(content_rect(c, card, s));
@@ -596,7 +576,7 @@ pub(super) fn draw_controls(
     buttons: impl Iterator<Item = (usize, (ControlButton, RectF))>,
     shadow: bool,
 ) {
-    if let Some(layers) = a.layers { surf.set_opacity(layers.controls); }
+    if let Some(layers) = a.layers { surf.set_opacity(layers.controls * modules::detail_alpha(a.deep_t)); }
     for (i, (button, area)) in buttons {
         let hv = a.hover[i].value;
         let down = a.press[i].value;

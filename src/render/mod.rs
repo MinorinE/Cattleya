@@ -4,6 +4,7 @@ mod card;
 mod cover;
 mod layout;
 mod mini;
+mod modules;
 mod portrait;
 mod surface;
 mod text;
@@ -18,7 +19,7 @@ use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory2
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use self::animation::Animation;
-use self::cache::StaticBase;
+use self::cache::{ListKey, StaticBase};
 use self::cover::{CoverFade, CoverId};
 use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
@@ -26,6 +27,7 @@ use self::theme::ThemeAnimator;
 
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
+pub(crate) use self::modules::{ModuleHit, ModuleLayout, ModuleView};
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
     hit_test, in_resize_grip, island_effective_scale,
@@ -85,6 +87,7 @@ struct Cache {
     previous_click: Option<Instant>,
     ambient: Option<ThemePalette>,
     static_base: Option<StaticBase>,
+    list_key: Option<ListKey>,
 }
 
 impl Cache {
@@ -98,6 +101,7 @@ impl Cache {
 
     fn clear_static_base(&mut self) {
         self.static_base = None;
+        self.list_key = None;
     }
 }
 
@@ -159,6 +163,10 @@ impl Renderer {
 
     pub fn morph(&self) -> f32 {
         self.morph.value
+    }
+
+    pub(crate) fn input_colors(&self) -> (u32, u32) {
+        ModuleLayout::input_colors(&self.theme.tokens())
     }
 
     pub(crate) fn deep_t(&self) -> f32 {
@@ -249,6 +257,7 @@ impl Renderer {
         expanded: bool,
         deep: bool,
         module: ActiveModule,
+        view: ModuleView<'_>,
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
@@ -292,6 +301,10 @@ impl Renderer {
             } else if steady && (self.morph.value > 0.0 || c.spectrum_enabled) {
                 // A folded island draws the meter but not the playback timeline.
                 Pace::Steady
+            } else if self.depth.deep_t == 1.0 && self.animation.playing
+                && modules::clock_seconds(media, self.animation.progress).is_some() {
+                // Even with both visualizers disabled the deep clock is visible.
+                Pace::Progress
             } else {
                 Pace::Idle
             }
@@ -313,7 +326,7 @@ impl Renderer {
                         == if c.spectrum_enabled { 1.0 } else { 0.0 })
         });
         if steady_media.is_none() {
-            self.clear_static_cache();
+            self.cache.static_base = None;
         }
 
         let scale = layout::effective_scale(c, dpi);
@@ -343,6 +356,13 @@ impl Renderer {
             c,
             scale,
         )?;
+        let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
+            && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.deep_t)
+            .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
+        if list_key.is_some() && list_key == self.cache.list_key {
+            return Ok(pace);
+        }
+        self.cache.list_key = None;
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
@@ -351,7 +371,7 @@ impl Renderer {
                 let mut surf = Surface::new(dib);
                 surf.restrict_to(area);
                 self.cache.draw(&mut surf, c, &tokens, media, fonts, scale, &self.animation,
-                    self.morph.value, &self.write)?;
+                    self.morph.value, &self.write, view)?;
             }
         } else {
             let mut surf = Surface::new(dib);
@@ -378,6 +398,7 @@ impl Renderer {
                     &self.animation,
                     self.morph.value,
                     &self.write,
+                    view,
                 )?;
             }
         }
@@ -389,6 +410,7 @@ impl Renderer {
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
+        self.cache.list_key = list_key;
         self.mini_stamp = stamp;
         Ok(pace)
     }
@@ -450,7 +472,7 @@ mod tests {
                 renderer.animation.deep_t = deep_t;
                 unsafe {
                     renderer.cache.draw(&mut surf, &c, &tokens, None, fonts, s,
-                        &renderer.animation, 1.0, &renderer.write)?;
+                        &renderer.animation, 1.0, &renderer.write, ModuleView::default())?;
                 }
                 assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
                 let card = card_rect_at(&c, 1.0, deep_t, s);
