@@ -255,7 +255,9 @@ impl Graphics {
         button(g, surf, u, Hit::Close, close, "\u{E711}", false);
         g.fill(surf, area(20., 168., 136., hairline), 0., palette.line, 1.);
         for (i, title) in PAGES.iter().enumerate() {
-            let alpha = if i >= 3 {
+            let alpha = if i == QUOTA_PAGE {
+                flag(u.page_visible(i))
+            } else if i >= 3 {
                 u.tween(
                     Motion::NavFade(i),
                     enabled,
@@ -307,15 +309,10 @@ impl Graphics {
                 1.,
             );
         }
-        g.text(
-            surf,
-            area(24., footer - 32., 132., 24.),
-            concat!("v", env!("CARGO_PKG_VERSION")),
-            1,
-            LEFT,
-            palette.dim,
-            1.,
-        );
+        if !u.draft.settings_advanced || footer > 392. {
+            g.text(surf, area(24., footer - 32., 132., 24.),
+                concat!("v", env!("CARGO_PKG_VERSION")), 1, LEFT, palette.dim, 1.);
+        }
         font_check.refresh(&u.draft)?;
         let fallback = font_check.primary_missing || font_check.cjk_missing;
         let view = u.viewport();
@@ -327,6 +324,9 @@ impl Graphics {
         surf.set_clip(view.physical(g.s));
         let heading = u.page_heading();
         g.text(surf, heading, PAGES[u.page], 2, LEFT, WHITE, 1.);
+        if u.page == QUOTA_PAGE {
+            quota_view::draw(g, surf, u, false);
+        }
         let rows = u.rows(u.page);
         // Follow the actual grid, including wrapped segments and expanded colour presets.
         if let Some((_, first, _)) = rows.first() {
@@ -387,6 +387,10 @@ impl Graphics {
         }
         surf.set_clip(bounds.physical(g.s));
         g.fill(surf, area(0., footer, bounds.w, hairline), 0., palette.line, 1.);
+        if u.page == QUOTA_PAGE {
+            quota_view::draw(g, surf, u, true);
+            return Ok(());
+        }
         for (i, title) in ["恢复默认", "应用", "保存", "取消"].into_iter().enumerate() {
             let r = u.chrome(Hit::Button(i));
             let text = if i == 0 && u.reset_armed.is_some_and(|end| end > u.now) {

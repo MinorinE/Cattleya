@@ -39,6 +39,7 @@ pub(super) fn row_layout(width: f32, minimum_control_width: f32) -> RowLayout {
 
 use super::{
     area, Box2, Hit, Key, Kind::*, Row, Ui, FOOTER_HEIGHT, ROWS, SIDEBAR_WIDTH, TITLE_HEIGHT,
+    PAGES, QUOTA_PAGE,
 };
 
 const SEGMENT_GAP: f32 = 14.;
@@ -259,6 +260,9 @@ impl Ui {
 
     pub(super) fn scroll_limit(&self) -> f32 {
         let v = self.viewport();
+        if self.page == QUOTA_PAGE {
+            return (self.quota_layout().bottom + self.scroll + 14. - v.y - v.h).max(0.);
+        }
         self.rows(self.page)
             .into_iter()
             .map(|(row, _, field)| self.row_bottom(row.key, field) + self.scroll + 12. - v.y - v.h)
@@ -283,6 +287,7 @@ impl Ui {
         match hit {
             Hit::Close => area(w - 40., 8., 28., 28.),
             Hit::Advanced => area(w - 168., 8., 120., 28.),
+            Hit::Nav(QUOTA_PAGE) if !self.draft.settings_advanced => area(12., 206., 152., 32.),
             Hit::Nav(i) => area(
                 12.,
                 56. + 36. * i as f32 + if i >= 3 { 16. } else { 0. },
@@ -303,8 +308,14 @@ impl Ui {
     pub(super) fn targets(&self) -> Vec<(Hit, Box2)> {
         let mut out = Vec::new();
         let mut popup_field = None;
-        for id in (0..self.page_count()).map(Hit::Nav).chain([Hit::Advanced, Hit::Close]) {
+        for id in (0..PAGES.len()).filter(|&i| self.page_visible(i)).map(Hit::Nav)
+            .chain([Hit::Advanced, Hit::Close])
+        {
             out.push((id, self.chrome(id)));
+        }
+        if self.page == QUOTA_PAGE {
+            out.extend(self.quota_layout().targets);
+            return out;
         }
         for (row, _, r) in self.rows(self.page) {
             let k = row.key;
@@ -362,7 +373,8 @@ impl Ui {
                     id, Hit::Segment(..) | Hit::Readout(_) | Hit::Field(_) |
                         Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_) | Hit::QuotaOpen | Hit::QuotaRefresh
                 );
-                (!content || in_view) && inside(*r)
+                let in_body = matches!(id, Hit::Quota(a) if !a.footer());
+                (!(content || in_body) || in_view) && inside(*r)
             })
             .map(|(id, _)| id)
     }

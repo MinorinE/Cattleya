@@ -291,6 +291,28 @@ fn refresh_quota(force: bool) -> bool {
     QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, force)))
 }
 
+// Saving a profile replaces the entire request generation, even during a fetch.
+// Only apply_modules may create an engine; editing cannot opt a user into quota.
+unsafe fn reload_quota_after_edit(refresh: bool) {
+    QUOTA.with(|slot| {
+        if let Some(engine) = slot.borrow_mut().as_mut() {
+            engine.clear_and_shrink();
+        }
+    });
+    RENDERER.with(|slot| {
+        if let Ok(mut state) = slot.try_borrow_mut() {
+            if let Some(renderer) = state.as_mut() { renderer.invalidate_quota(); }
+        }
+    });
+    if refresh { refresh_quota(true); }
+    if MODULE.get() == ActiveModule::Quota {
+        interaction::list_changed(true);
+        if let Some(hwnd) = MAIN_HWND.get().filter(|_| MORPH.get() > 0.0) {
+            warn("quota profile changed", redraw(hwnd));
+        }
+    }
+}
+
 fn open_quota_config() {
     use std::os::windows::ffi::OsStrExt;
     use windows::core::PCWSTR;

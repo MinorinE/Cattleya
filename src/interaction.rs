@@ -367,11 +367,8 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
         Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
-        Quota(render::QuotaHit::Configure) => {
-            crate::open_quota_config();
-            return false;
-        }
-        TodoInput => return false, // Native focus is handled outside model mutations.
+        // Native focus changes are handled after capture is released, outside model mutations.
+        Quota(render::QuotaHit::Configure) | TodoInput => return false,
     };
     if changed { list_changed(false); }
     changed
@@ -1524,6 +1521,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 if revision == LIST.get().revision && module_hit(hwnd, x, y) == Some(target) {
                     if target == ModuleHit::TodoInput {
                         warn("open todo input", open_todo_input(hwnd));
+                    } else if target == ModuleHit::Quota(render::QuotaHit::Configure) {
+                        warn("open quota settings", settings::open_page(hwnd, settings::QUOTA_PAGE));
                     } else if apply_list_action(target) {
                         hover_list(module_hit(hwnd, x, y));
                         warn("update list", redraw(hwnd));

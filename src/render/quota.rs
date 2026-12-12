@@ -95,6 +95,13 @@ impl QuotaLayout {
 #[derive(Default)]
 pub(super) struct QuotaMasks(Vec<Label>);
 
+impl super::Renderer {
+    pub(crate) fn invalidate_quota(&mut self) {
+        self.cache.quota_masks = QuotaMasks::default();
+        self.cache.list_key = None;
+    }
+}
+
 #[derive(Clone, Copy, PartialEq)]
 enum Style { Heading, Name, Value, Meta, Button, Hint }
 
@@ -205,7 +212,11 @@ impl Cache {
         surf.set_clip(g.list);
         let rows: &[QuotaRow] = q.map_or(&[][..], |v| v.rows.as_slice());
         if rows.is_empty() {
-            let msg = if loading { "正在刷新…" } else { error.unwrap_or("点击「配置」启用平台") };
+            let msg = if loading { "正在刷新…" } else if g.deep {
+                error.unwrap_or("点击「配置」启用渠道")
+            } else {
+                error.unwrap_or("展开卡片后点「配置」")
+            };
             text(surf, msg, g.list, 12.0, Style::Hint, t.mut_fg, 1.0)?;
         }
         for (i, r) in g.rows() {
@@ -378,8 +389,13 @@ mod tests {
         q.loading = true;
         assert!(empty != draw(&mut r, &q)?);
         assert!(!r.cache.quota_masks.0.is_empty());
+        r.invalidate_quota();
+        assert_eq!(r.cache.quota_masks.0.capacity(), 0);
+        assert!(r.dib.is_some());
+        assert!(empty != draw(&mut r, &q)?);
         r.release_modules();
         assert_eq!(r.cache.quota_masks.0.capacity(), 0);
+        assert!(r.dib.is_none());
         Ok(())
     }
 }

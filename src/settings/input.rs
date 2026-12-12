@@ -1,5 +1,6 @@
 //! Native EDIT controls, input dispatch and settings draft reconciliation.
-use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS}, Hit, Motion, Page, Ui};
+use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS},
+    Hit, Motion, Page, Ui, QuotaAction, QUOTA_PAGE, PAGES};
 use crate::{config::{Config, DockMode}, render::Dib, win32::{mouse_xy, track_mouse_leave}};
 use std::time::{Duration, Instant};
 use windows::{
@@ -32,23 +33,22 @@ pub(super) unsafe fn create_edits(hwnd: HWND, instance: HINSTANCE) -> Result<Vec
         } else {
             0
         };
-        let edit = CreateWindowExW(
-            WINDOW_EX_STYLE::default(),
-            w!("EDIT"),
-            None,
-            WS_CHILD | WINDOW_STYLE((ES_AUTOHSCROLL | num) as u32),
-            0,
-            0,
-            0,
-            0,
-            hwnd,
-            HMENU((100 + i) as *mut _),
-            instance,
-            None,
-        )?;
+        let edit = create_edit(hwnd, instance, 100 + i, num as u32)?;
         edits.push((key, edit));
     }
     Ok(edits)
+}
+
+unsafe fn create_edit(hwnd: HWND, instance: HINSTANCE, id: usize, style: u32) -> Result<HWND> {
+    CreateWindowExW(WINDOW_EX_STYLE::default(), w!("EDIT"), None,
+        WS_CHILD | WINDOW_STYLE(ES_AUTOHSCROLL as u32 | style), 0, 0, 0, 0,
+        hwnd, HMENU(id as *mut _), instance, None)
+}
+
+pub(super) unsafe fn create_quota_edits(hwnd: HWND, instance: HINSTANCE) -> Result<[HWND; 2]> {
+    // A password EDIT never shares text, undo history or copy/cut with a normal EDIT.
+    Ok([create_edit(hwnd, instance, 300, 0)?,
+        create_edit(hwnd, instance, 301, ES_PASSWORD as u32)?])
 }
 
 impl Page {
@@ -75,7 +75,7 @@ impl Page {
         if font.is_invalid() {
             return Err(Error::from_win32());
         }
-        for (_, h) in &self.edits {
+        for h in self.edits.iter().map(|(_, h)| h).chain(&self.quota_edits) {
             SendMessageW(*h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         }
         *self.font.borrow_mut() = Some(EditFont(font));
@@ -84,14 +84,9 @@ impl Page {
     // ULW presents the DIB, not a redirected child-window surface. Let the real EDIT
     // paint its own glyphs and selection into the same DIB before presentation.
     pub(super) unsafe fn composite_edit(&self, dib: &Dib) {
-        let key = {
-            let u = self.ui.borrow();
-            u.editing
-        };
-        let Some(key) = key else { return; };
-        let Some(edit) = self.edit(key) else {
-            return;
-        };
+        let edit = self.ui.borrow().editing.and_then(|key| self.edit(key))
+            .or_else(|| self.quota_edit());
+        let Some(edit) = edit else { return };
         let mut pos = POINT::default();
         if !ClientToScreen(edit, &mut pos).as_bool()
             || !ScreenToClient(self.hwnd, &mut pos).as_bool()
@@ -136,6 +131,9 @@ impl Page {
             u.editing = Some(k);
             (u.value(k), u.edit_rect(k))
         };
+        self.place_edit(h, value, r)
+    }
+    pub(super) unsafe fn place_edit(&self, h: HWND, value: String, r: super::Box2) -> Result<()> {
         self.programmatic.set(true);
         let result = SetWindowTextW(h, &HSTRING::from(value));
         self.programmatic.set(false);
@@ -161,6 +159,13 @@ impl Page {
         if self.programmatic.get() {
             return;
         }
+        if self.quota_edits.contains(&h) {
+            if finish && self.quota_edit() == Some(h) {
+                self.finish_quota_edit(h);
+            }
+            self.request();
+            return;
+        }
         let editing = self.ui.borrow().editing;
         let Some(k) = editing else { return };
         if Some(h) != self.edit(k) {
@@ -184,6 +189,12 @@ impl Page {
         self.request();
     }
     pub(super) unsafe fn blur(&self) {
+        if let Some(h) = self.quota_edit() {
+            self.finish_quota_edit(h);
+            if GetFocus() == h {
+                let _ = SetFocus(self.hwnd);
+            }
+        }
         let editing = self.ui.borrow().editing;
         if let Some(h) = editing.and_then(|k| self.edit(k)) {
             self.input(h, true);
@@ -247,7 +258,7 @@ impl Page {
         let mut u = self.ui.borrow_mut();
         u.draft.settings_advanced = enabled;
         u.saved_until = None;
-        if !enabled && u.page >= 3 {
+        if !u.page_visible(u.page) {
             u.change_page(0);
         }
     }
@@ -287,10 +298,15 @@ impl Page {
                     u.reset_armed = Some(now + Duration::from_secs(3));
                 }
             }
+            Hit::Quota(action) => {
+                self.quota_action(action);
+                self.request();
+                return;
+            }
             Hit::QuotaOpen | Hit::QuotaRefresh => {
                 if !self.ui.borrow().quota_actions_enabled() { return; }
                 if id == Hit::QuotaOpen {
-                    crate::open_quota_config();
+                    self.navigate(QUOTA_PAGE);
                 } else if crate::refresh_quota(true) && crate::MODULE.get() == crate::ActiveModule::Quota {
                     crate::interaction::list_changed(false);
                     crate::warn("refresh quota", crate::redraw(self.main));
@@ -311,7 +327,7 @@ impl Page {
             Hit::Readout(k) => crate::warn("edit slider value", self.show_edit(k)),
             Hit::ResetColor(k) => self.ui.borrow_mut().set(k, String::new()),
             Hit::Nav(i) => {
-                self.ui.borrow_mut().change_page(i);
+                self.navigate(i);
                 crate::warn("settings preview page", crate::redraw(self.main));
             }
             Hit::Segment(k, i) => {
@@ -423,6 +439,11 @@ impl Page {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
+        if self.quota_edit() == Some(self.quota_edits[1])
+            && (ctrl && matches!(v, 67 | 88 | 45) || shift && v == 46)
+        {
+            return true; // Do not copy/cut a password, including legacy Insert/Delete shortcuts.
+        }
         let focus = self.ui.borrow().focus;
         if v == 27 {
             if self.ui.borrow().popup_open {
@@ -441,9 +462,8 @@ impl Page {
         if self.ui.borrow().fade.is_some() {
             return true;
         }
-        if alt && (49..49 + self.ui.borrow().page_count()).contains(&v) {
-            self.blur();
-            self.ui.borrow_mut().change_page(v - 49);
+        if alt && (49..49 + PAGES.len()).contains(&v) && self.ui.borrow().page_visible(v - 49) {
+            self.navigate(v - 49);
             self.request();
             return true;
         }
@@ -462,10 +482,15 @@ impl Page {
             return true;
         }
         if ctrl && (v == 13 || v == 83) {
-            self.apply(true);
+            if self.ui.borrow().page == QUOTA_PAGE {
+                self.blur();
+                self.activate(Hit::Quota(QuotaAction::Save));
+            } else {
+                self.apply(true);
+            }
             return true;
         }
-        let editing = self.ui.borrow().editing.is_some();
+        let editing = self.ui.borrow().editing.is_some() || self.quota_edit().is_some();
         if v == 9 || (v == 13 && editing) {
             self.blur();
             let targets = self.ui.borrow().keyboard_targets();
@@ -485,6 +510,10 @@ impl Page {
                     | Hit::Segment(k, _) | Hit::ResetColor(k) => Some(k),
                     Hit::Preset(_) => u.popup,
                     Hit::QuotaOpen | Hit::QuotaRefresh => Some(EnableQuota),
+                    Hit::Quota(a) => {
+                        u.reveal_quota(a);
+                        None
+                    }
                     _ => None,
                 };
                 if let Some(k) = key {
@@ -493,7 +522,7 @@ impl Page {
                 }
             }
             self.ui.borrow_mut().focus = Some(id);
-            if matches!(id, Hit::Readout(_))
+            if matches!(id, Hit::Readout(_) | Hit::Quota(QuotaAction::Input(_)))
                 || matches!(id,Hit::Field(k) if matches!(k.row().kind,Text|Number|Color))
             {
                 self.activate(id);
@@ -508,10 +537,17 @@ impl Page {
         }
         match (v, focus) {
             (38 | 40, Some(Hit::Nav(i))) => {
-                let n = self.ui.borrow().page_count();
-                let next = (i + if v == 38 { n - 1 } else { 1 }) % n;
-                self.ui.borrow_mut().focus = Some(Hit::Nav(next));
+                let n = PAGES.len();
+                let step = if v == 38 { n - 1 } else { 1 };
+                let mut next = (i + step) % n;
+                while !self.ui.borrow().page_visible(next) {
+                    next = (next + step) % n;
+                }
                 self.activate(Hit::Nav(next));
+            }
+            (37 | 39, Some(Hit::Quota(QuotaAction::Tab(i)))) => {
+                let n = super::quota_page::CHANNELS.len();
+                self.activate(Hit::Quota(QuotaAction::Tab((i + if v == 37 { n - 1 } else { 1 }) % n)));
             }
             (35 | 36 | 37 | 39, Some(Hit::Segment(k, i))) => {
                 let last = k.segment_names().len() - 1;
@@ -550,7 +586,8 @@ impl Page {
             }
             (32, Some(id)) => self.activate(id),
             (13, Some(id @ Hit::Field(k))) if matches!(k.row().kind, Switch) => self.activate(id),
-            (13, Some(id @ (Hit::Button(_) | Hit::QuotaOpen | Hit::QuotaRefresh))) => self.activate(id),
+            (13, Some(id @ (Hit::Button(_) | Hit::QuotaOpen | Hit::QuotaRefresh | Hit::Quota(_) | Hit::Nav(_)))) => self.activate(id),
+            (13, _) if self.ui.borrow().page == QUOTA_PAGE => return true,
             (13, _) => self.apply(true),
             _ => return false,
         }
@@ -599,7 +636,7 @@ impl Ui {
         if c.settings_advanced != self.base.settings_advanced {
             if self.draft.settings_advanced == self.base.settings_advanced {
                 self.draft.settings_advanced = c.settings_advanced;
-                if self.page >= self.page_count() {
+                if !self.page_visible(self.page) {
                     self.change_page(0);
                     self.focus = None;
                 }
@@ -627,6 +664,12 @@ pub(crate) unsafe fn sync_external() {
             return;
         }
     };
+    if p.ui.borrow().page == QUOTA_PAGE && !c.enable_quota
+        && (p.ui.borrow().base.enable_quota || !c.settings_advanced && p.ui.borrow().base.settings_advanced)
+    {
+        p.discard_quota();
+        p.ui.borrow_mut().change_page(0);
+    }
     let (should_redraw, replace_edit) = p.ui.borrow_mut().merge_external(&c, Instant::now());
     if let Some((k, value)) = replace_edit {
         if let Some(h) = p.edit(k) {

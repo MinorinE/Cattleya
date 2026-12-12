@@ -23,6 +23,13 @@ use windows::{
 
 use crate::config::{app_data_dir, write_atomic};
 
+#[path = "quota_local.rs"]
+mod local;
+pub(crate) use local::{
+    clear_provider_secret, detect_local_provider, load_editable_providers, save_editable_provider,
+    EditableProvider, LocalDetectResult, PendingKey,
+};
+
 pub(crate) const WM_QUOTA_READY: u32 = WM_APP + 9;
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
 const INI_ERROR: &str = "配置有误";
@@ -232,7 +239,7 @@ struct Settings {
     cooldown: Duration,
 }
 
-const PRESETS: [(&str, &str); 6] = [
+pub(crate) const PRESETS: [(&str, &str); 6] = [
     ("codex", "Codex"), ("claude", "Claude"), ("deepseek", "DeepSeek"),
     ("magpie", "Magpie"), ("antigravity", "Antigravity"), ("custom", "自定义"),
 ];
@@ -289,7 +296,7 @@ impl Provider {
     }
 }
 
-struct Sensitive<T: Copy + Default>(Vec<T>);
+pub(crate) struct Sensitive<T: Copy + Default>(pub(crate) Vec<T>);
 
 fn wipe<T: Copy + Default>(data: &mut [T]) {
     for p in data { unsafe { std::ptr::write_volatile(p, T::default()); } }
@@ -350,9 +357,10 @@ fn write_vault(path: &Path, saved: &BTreeMap<String, Vec<u8>>) -> Checked<()> {
     write_atomic(path, &text, true).map_err(|_| STORE_ERROR)
 }
 
+// Serialize the quota editor with the background worker's INI-to-DPAPI migration.
+static MIGRATION: Mutex<()> = Mutex::new(());
+
 fn load_config() -> Checked<Settings> {
-    // A disabled worker may be completing a file migration as a new one starts.
-    static MIGRATION: Mutex<()> = Mutex::new(());
     let _guard = MIGRATION.lock().map_err(|_| STORE_ERROR)?;
     load_ini(&config_path().map_err(|_| INI_ERROR)?)
 }
@@ -365,9 +373,13 @@ fn ini_bytes(path: &Path) -> Checked<Sensitive<u8>> {
     Ok(bytes)
 }
 
-fn load_ini(path: &Path) -> Checked<Settings> {
-    let input = ini_bytes(path)?;
-    let source = std::str::from_utf8(&input.0).map_err(|_| INI_ERROR)?;
+struct ParsedIni<'a> {
+    sections: Vec<Provider>,
+    secrets: BTreeMap<String, &'a str>,
+    clean: String,
+}
+
+fn parse_ini(source: &str) -> Checked<ParsedIni<'_>> {
     let mut clean = String::with_capacity(source.len());
     let mut sections: Vec<Provider> = Vec::new();
     let mut secrets = BTreeMap::new();
@@ -414,21 +426,38 @@ fn load_ini(path: &Path) -> Checked<Settings> {
         clean.push_str(raw);
     }
 
-    let vault = path.with_file_name("quota_secrets.dat");
-    let mut saved = read_vault(&vault)?;
+    Ok(ParsedIni { sections, secrets, clean })
+}
+
+fn migrate_secrets(
+    ini: &ParsedIni<'_>, saved: &mut BTreeMap<String, Vec<u8>>, replacing: Option<&str>,
+) -> Checked<bool> {
     let mut dirty = false;
-    let mut settings = Settings { cooldown: DEFAULT_COOLDOWN, ..Default::default() };
-    for mut p in sections {
-        match secrets.get(&p.id).copied() {
+    for p in &ini.sections {
+        if replacing == Some(p.id.as_str()) { continue; }
+        match ini.secrets.get(&p.id).copied() {
             Some("") => dirty |= saved.remove(&p.id).is_some(),
-            Some(MARKER) => p.sealed = Some(saved.get(&p.id).cloned().unwrap_or_default()),
+            Some(MARKER) | None => {}
             Some(clear) => {
-                let sealed = dpapi(clear.as_bytes(), &p.binding(), true)?.0.clone();
-                saved.insert(p.id.clone(), sealed.clone());
-                p.sealed = Some(sealed);
+                saved.insert(p.id.clone(), dpapi(clear.as_bytes(), &p.binding(), true)?.0.clone());
                 dirty = true;
             }
-            None => {}
+        }
+    }
+    Ok(dirty)
+}
+
+fn load_ini(path: &Path) -> Checked<Settings> {
+    let input = ini_bytes(path)?;
+    let source = std::str::from_utf8(&input.0).map_err(|_| INI_ERROR)?;
+    let ini = parse_ini(source)?;
+    let vault = path.with_file_name("quota_secrets.dat");
+    let mut saved = read_vault(&vault)?;
+    let dirty = migrate_secrets(&ini, &mut saved, None)?;
+    let mut settings = Settings { cooldown: DEFAULT_COOLDOWN, ..Default::default() };
+    for mut p in ini.sections {
+        if ini.secrets.get(&p.id).is_some_and(|v| !v.is_empty()) {
+            p.sealed = Some(saved.get(&p.id).cloned().unwrap_or_default());
         }
         if p.id == "quota" {
             if let Ok(mins @ 1..=1440) = p.field("cooldown_minutes").parse::<u64>() {
@@ -441,9 +470,9 @@ fn load_ini(path: &Path) -> Checked<Settings> {
     if dirty {
         if ini_bytes(path)?.0 != input.0 { return Err("配置已变更"); }
         write_vault(&vault, &saved)?;
-        if clean != source {
+        if ini.clean != source {
             if ini_bytes(path)?.0 != input.0 { return Err("配置已变更"); }
-            write_atomic(path, &clean, true).map_err(|_| STORE_ERROR)?;
+            write_atomic(path, &ini.clean, true).map_err(|_| STORE_ERROR)?;
         }
     }
     Ok(settings)
@@ -926,6 +955,28 @@ mod tests {
         fs::remove_file(&path)?;
         fs::remove_dir(dir)?;
         Ok(())
+    }
+
+    #[test]
+    fn clearing_a_profile_drops_pending_results_without_disabling_or_starting_quota() {
+        let (tx, rx) = mpsc::channel();
+        let engine = Quota {
+            snapshot: Rc::new(QuotaSnapshot {
+                loading: true, rows: vec![QuotaRow::default()], error: None,
+            }),
+            inbox: Some(rx),
+            ..Default::default()
+        };
+        let generation = engine.generation.clone();
+        crate::QUOTA.set(Some(engine));
+        unsafe { crate::reload_quota_after_edit(false); }
+        assert_eq!(generation.load(Ordering::Acquire), 1);
+        assert!(tx.send((0, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
+        let Some(mut cleared) = crate::QUOTA.take() else { panic!("editor disabled quota") };
+        assert!(!cleared.take_ready());
+        assert_eq!(*cleared.snapshot(), QuotaSnapshot::default());
+        unsafe { crate::reload_quota_after_edit(true); }
+        assert!(crate::QUOTA.take().is_none());
     }
 
     #[test]

@@ -29,6 +29,7 @@ pub(super) enum Hit {
     Button(usize),
     QuotaOpen,
     QuotaRefresh,
+    Quota(QuotaAction),
     Close,
     Preset(usize),
 }
@@ -91,6 +92,7 @@ pub(super) struct Ui {
     pub(super) popup: Option<Key>,
     pub(super) popup_open: bool,
     pub(super) editing: Option<Key>,
+    pub(super) quota: quota_page::Form,
     pub(super) springs: HashMap<Motion, Spring>,
     pub(super) fade: Option<Fade>,
     pub(super) pulses: HashMap<Key, Instant>,
@@ -121,6 +123,7 @@ impl Ui {
             popup: None,
             popup_open: false,
             editing: None,
+            quota: Default::default(),
             springs: HashMap::new(),
             fade: None,
             pulses: HashMap::new(),
@@ -156,10 +159,14 @@ impl Ui {
         sp.value
     }
     pub(super) fn change_page(&mut self, page: usize) {
-        if page >= self.page_count() {
+        if !self.page_visible(page) {
             return;
         }
         if self.page != page {
+            if self.page == QUOTA_PAGE {
+                self.quota = Default::default();
+            }
+            self.focus = Some(Hit::Nav(page));
             self.reset_armed = None;
             self.springs.remove(&Motion::Scroll);
             self.scroll = 0.;
@@ -251,7 +258,7 @@ impl Ui {
         self.popup_open = false;
         self.popup = None;
         self.pressed = None;
-        if self.page >= self.page_count() {
+        if self.page == QUOTA_PAGE || !self.page_visible(self.page) {
             self.change_page(0);
             self.focus = None;
         }
@@ -298,12 +305,9 @@ impl Ui {
         self.scroll_goal = (self.scroll_goal + delta).clamp(0., self.scroll_limit());
         self.scroll_until = Some(Instant::now() + Duration::from_millis(800));
     }
-    pub(super) fn page_count(&self) -> usize {
-        if self.draft.settings_advanced {
-            PAGES.len()
-        } else {
-            3
-        }
+    pub(super) fn page_visible(&self, i: usize) -> bool {
+        i < 3 || i < PAGES.len() && (self.draft.settings_advanced
+            || i == QUOTA_PAGE && self.base.enable_quota)
     }
     pub(super) fn drag(&mut self, id: Hit, x: i32, scale: f32) {
         if let Hit::Field(k) = id {
