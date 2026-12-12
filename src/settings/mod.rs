@@ -122,6 +122,7 @@ impl Key {
             CjkFamily => Some("填写已安装的字体名称，留空跟随系统。"),
             FavoriteHotkey => Some("与网易云音乐的全局快捷键保持一致，留空禁用。"),
             NeteaseCdpPort => Some("0 关闭，仅限本机端口 1024–65535。"),
+            EnableQuota => Some("应用启用后可配置平台。保存 quota.ini 后点刷新，密钥将由 Windows 加密。"),
             EnableLyrics => Some("应用后向 LRCLIB 发送歌名、歌手和时长以查询同步歌词。"),
             ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
             Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),

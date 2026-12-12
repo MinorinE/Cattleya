@@ -80,6 +80,7 @@ impl Cache {
                 ActiveModule::Music => (0, "音乐"),
                 ActiveModule::Todo => (1, "待办"),
                 ActiveModule::Clipboard => (2, "剪贴板"),
+                ActiveModule::Quota => (3, "额度"),
             };
             let slot = &mut self.module_labels[index];
             let mask = if let Some(mask) = slot {
@@ -242,7 +243,9 @@ impl Cache {
         if ae > 0.001 {
             surf.set_opacity(ae);
             self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
-            if !music {
+            if a.module == ActiveModule::Quota {
+                self.draw_quota(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
+            } else if !music {
                 modules::draw_list(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             }
         }

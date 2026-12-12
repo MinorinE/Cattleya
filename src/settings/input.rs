@@ -287,6 +287,17 @@ impl Page {
                     u.reset_armed = Some(now + Duration::from_secs(3));
                 }
             }
+            Hit::QuotaOpen | Hit::QuotaRefresh => {
+                if !self.ui.borrow().quota_actions_enabled() { return; }
+                if id == Hit::QuotaOpen {
+                    crate::open_quota_config();
+                } else if crate::refresh_quota(true) && crate::MODULE.get() == crate::ActiveModule::Quota {
+                    crate::interaction::list_changed(false);
+                    crate::warn("refresh quota", crate::redraw(self.main));
+                }
+                self.request();
+                return;
+            }
             Hit::Advanced => {
                 let enabled = !self.ui.borrow().draft.settings_advanced;
                 self.advanced(enabled);
@@ -473,6 +484,7 @@ impl Page {
                     Hit::Field(k) | Hit::Readout(k) | Hit::Swatch(k)
                     | Hit::Segment(k, _) | Hit::ResetColor(k) => Some(k),
                     Hit::Preset(_) => u.popup,
+                    Hit::QuotaOpen | Hit::QuotaRefresh => Some(EnableQuota),
                     _ => None,
                 };
                 if let Some(k) = key {
@@ -538,7 +550,7 @@ impl Page {
             }
             (32, Some(id)) => self.activate(id),
             (13, Some(id @ Hit::Field(k))) if matches!(k.row().kind, Switch) => self.activate(id),
-            (13, Some(id @ Hit::Button(_))) => self.activate(id),
+            (13, Some(id @ (Hit::Button(_) | Hit::QuotaOpen | Hit::QuotaRefresh))) => self.activate(id),
             (13, _) => self.apply(true),
             _ => return false,
         }

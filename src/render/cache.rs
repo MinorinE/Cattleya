@@ -36,6 +36,7 @@ struct AppearanceKey {
     progress_enabled: bool,
     enable_todo: bool,
     enable_clipboard: bool,
+    enable_quota: bool,
     enable_lyrics: bool,
     lyrics_translation: bool,
 }
@@ -61,6 +62,7 @@ impl AppearanceKey {
             progress_enabled: c.progress_enabled,
             enable_todo: c.enable_todo,
             enable_clipboard: c.enable_clipboard,
+            enable_quota: c.enable_quota,
             enable_lyrics: c.enable_lyrics,
             lyrics_translation: c.lyrics_translation,
         }
@@ -370,7 +372,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 19] = [
+        let edits: [fn(&mut Config); 20] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -380,6 +382,7 @@ mod tests {
             |c| c.progress_enabled = !c.progress_enabled,
             |c| c.enable_todo = !c.enable_todo,
             |c| c.enable_clipboard = !c.enable_clipboard,
+            |c| c.enable_quota = !c.enable_quota,
             |c| c.enable_lyrics = !c.enable_lyrics,
             |c| c.lyrics_translation = !c.lyrics_translation,
         ];

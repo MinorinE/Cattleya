@@ -10,6 +10,7 @@ mod interaction;
 mod lyrics;
 mod netease_cdp;
 mod netease_log;
+mod quota;
 mod render;
 mod settings;
 mod smtc;
@@ -66,6 +67,7 @@ const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
 thread_local! {
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static LYRICS: RefCell<Option<lyrics::Lyrics>> = const { RefCell::new(None) };
+    static QUOTA: RefCell<Option<quota::Quota>> = const { RefCell::new(None) };
     static TODOS: RefCell<Option<TodoStore>> = const { RefCell::new(None) };
     static CLIPBOARD: RefCell<ClipboardStore> = RefCell::new(ClipboardStore::default());
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
@@ -275,11 +277,39 @@ pub(crate) fn select_module(requested: ActiveModule) {
         });
     }
     if MODULE.replace(module) != module {
+        if module == ActiveModule::Quota { refresh_quota(false); }
         interaction::list_changed(true);
         unsafe { inline_edit::hide(); }
         interaction::HOVER.set(None);
         sync_audio();
     }
+}
+
+// Only page entry and explicit UI actions reach this function. No timer.
+fn refresh_quota(force: bool) -> bool {
+    let Some(hwnd) = MAIN_HWND.get() else { return false };
+    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, force)))
+}
+
+fn open_quota_config() {
+    use std::os::windows::ffi::OsStrExt;
+    use windows::core::PCWSTR;
+    use windows::Win32::UI::Shell::ShellExecuteW;
+    let Some(owner) = MAIN_HWND.get() else { return };
+    let opened = quota::config_path().is_ok_and(|path| {
+        let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let result = unsafe {
+            ShellExecuteW(owner, w!("open"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
+        };
+        result.0 as isize > 32
+    });
+    if !opened {
+        unsafe { let _ = MessageBoxW(owner, w!("无法打开 quota.ini，请检查配置目录和文件关联。"), w!("Cattleya"), MB_ICONWARNING); }
+    }
+}
+
+fn stop_quota() {
+    if let Some(mut engine) = QUOTA.take() { engine.clear_and_shrink(); }
 }
 
 fn sync_lyrics(hwnd: HWND) {
@@ -299,15 +329,28 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
     let (changed, closing, start_lyrics) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
-            v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
+            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
         let changed = flags(&shown) != flags(c);
         let closing = (shown.enable_todo && !c.enable_todo)
             || (shown.enable_clipboard && !c.enable_clipboard)
+            || (shown.enable_quota && !c.enable_quota)
             || (shown.enable_lyrics && !c.enable_lyrics);
         let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
         shown.copy_modules_from(c);
         (changed, closing, start_lyrics)
     });
+    if c.enable_quota {
+        QUOTA.with(|slot| {
+            // The initial CONFIG already contains the saved flags on startup.
+            slot.borrow_mut().get_or_insert_with(|| {
+                let mut engine = quota::Quota::default();
+                engine.prepare();
+                engine
+            });
+        });
+    } else {
+        stop_quota();
+    }
     if !c.enable_lyrics { stop_lyrics(); }
     if start_lyrics { sync_lyrics(hwnd); }
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
@@ -504,6 +547,16 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
+        quota::WM_QUOTA_READY => {
+            if QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(quota::Quota::take_ready)) {
+                if MODULE.get() == ActiveModule::Quota {
+                    interaction::list_changed(false);
+                    if MORPH.get() > 0.0 { warn("quota ready", redraw(hwnd)); }
+                }
+                settings::on_media_update();
+            }
+            return LRESULT(0);
+        }
         lyrics::WM_LYRICS_READY => {
             let ready = LYRICS.with(|slot| slot.borrow_mut().as_mut().is_some_and(lyrics::Lyrics::take_ready));
             if ready { warn("lyrics ready", redraw(hwnd)); }
@@ -539,6 +592,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_DESTROY => {
             inline_edit::shutdown();
             stop_lyrics();
+            stop_quota();
             CLIPBOARD.take();
             TODOS.take();
             finish_resize(hwnd);

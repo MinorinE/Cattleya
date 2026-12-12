@@ -120,6 +120,13 @@ pub(super) fn switch_rect(r: Box2) -> Box2 {
     area(r.x + r.w - 28., r.y + (r.h - 14.) / 2., 28., 14.)
 }
 
+pub(super) fn quota_actions(r: Box2) -> [(Hit, Box2); 2] {
+    [
+        (Hit::QuotaOpen, area(r.x, r.y, 110., r.h)),
+        (Hit::QuotaRefresh, area(r.x + 118., r.y, 82., r.h)),
+    ]
+}
+
 pub(super) fn preset_rect(r: Box2, i: usize) -> Box2 {
     area(r.x + 22. * i as f32, r.y + r.h + 5., 14., 14.)
 }
@@ -167,7 +174,7 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics) || !matches!(row.kind, Switch | Number);
+            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::EnableQuota) || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;
                 column = 0;
@@ -181,6 +188,7 @@ impl Ui {
                 Number => 88.,
                 Segments => row.key.segment_names().iter()
                     .map(|name| segment_width(name) + SEGMENT_GAP).sum::<f32>() - SEGMENT_GAP,
+                Switch if row.key == Key::EnableQuota => 244.,
                 Switch => 32.,
             };
             let mut metrics = row_layout(width, min);
@@ -323,7 +331,12 @@ impl Ui {
                     let s = slider_rects(r);
                     out.extend([(Hit::Field(k), s.band), (Hit::Readout(k), s.readout)]);
                 }
-                Switch => out.push((Hit::Field(k), switch_rect(r))),
+                Switch => {
+                    out.push((Hit::Field(k), switch_rect(r)));
+                    if k == Key::EnableQuota && self.quota_actions_enabled() {
+                        out.extend(quota_actions(r));
+                    }
+                }
                 Text | Number => out.push((Hit::Field(k), r)),
             }
         }
@@ -347,7 +360,7 @@ impl Ui {
             .find(|(id, r)| {
                 let content = matches!(
                     id, Hit::Segment(..) | Hit::Readout(_) | Hit::Field(_) |
-                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_)
+                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_) | Hit::QuotaOpen | Hit::QuotaRefresh
                 );
                 (!content || in_view) && inside(*r)
             })
@@ -382,6 +395,30 @@ mod tests {
                 let p = edit_text(edit).physical(scale);
                 assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(id));
             }
+        }
+    }
+
+    #[test]
+    fn quota_actions_require_applied_opt_in_and_share_pointer_and_keyboard_bounds() {
+        for width in [640., 860., 1200.] {
+            let mut u = Ui::new(Config::default());
+            let k = Key::EnableQuota;
+            u.bounds.w = width;
+            u.change_page(k.row().page);
+            u.set(k, "true".into());
+            u.reveal(k);
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaOpen));
+            u.mark_saved(u.draft.clone());
+            let r = u.boxes(k).1;
+            for (hit, button) in quota_actions(r) {
+                assert!(button.x + button.w < switch_rect(r).x);
+                assert!(u.keyboard_targets().contains(&hit));
+                let p = button.physical(1.5);
+                assert_eq!(u.hit((p.left + 2.) as i32, (p.top + 2.) as i32, 1.5), Some(hit));
+            }
+            u.set(k, "false".into());
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
         }
     }
 

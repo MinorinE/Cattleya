@@ -99,6 +99,9 @@ enable_todo=false
 enable_clipboard=false
 clipboard_limit=30
 
+# Agent 额度：在 quota.ini 配置平台，仅切入额度页或手动刷新时查询
+enable_quota=false
+
 # 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）
 enable_lyrics=false
 lyrics_in_island=true
@@ -372,6 +375,7 @@ pub(crate) struct Config {
     pub enable_todo: bool,
     pub enable_clipboard: bool,
     pub clipboard_limit: u32,
+    pub enable_quota: bool,
     pub enable_lyrics: bool,
     pub lyrics_in_island: bool,
     pub lyrics_translation: bool,
@@ -430,6 +434,7 @@ impl Default for Config {
             enable_todo: false,
             enable_clipboard: false,
             clipboard_limit: 30,
+            enable_quota: false,
             enable_lyrics: false,
             lyrics_in_island: true,
             lyrics_translation: true,
@@ -518,13 +523,14 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 
 impl Config {
     pub(crate) fn toolbox_enabled(&self) -> bool {
-        self.enable_todo || self.enable_clipboard
+        self.enable_todo || self.enable_clipboard || self.enable_quota
     }
 
     pub(crate) fn copy_modules_from(&mut self, other: &Self) {
         self.enable_todo = other.enable_todo;
         self.enable_clipboard = other.enable_clipboard;
         self.clipboard_limit = other.clipboard_limit;
+        self.enable_quota = other.enable_quota;
         self.enable_lyrics = other.enable_lyrics;
         self.lyrics_in_island = other.lyrics_in_island;
         self.lyrics_translation = other.lyrics_translation;
@@ -624,6 +630,7 @@ impl Config {
             ("enable_todo", self.enable_todo.to_string()),
             ("enable_clipboard", self.enable_clipboard.to_string()),
             ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
+            ("enable_quota", self.enable_quota.to_string()),
             ("enable_lyrics", self.enable_lyrics.to_string()),
             ("lyrics_in_island", self.lyrics_in_island.to_string()),
             ("lyrics_translation", self.lyrics_translation.to_string()),
@@ -773,6 +780,7 @@ impl Config {
                 "enable_clipboard" => field!(enable_clipboard, value.parse::<bool>().ok()),
                 "clipboard_limit" => field!(clipboard_limit, value.parse::<u32>().ok()
                     .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
+                "enable_quota" => field!(enable_quota, value.parse::<bool>().ok()),
                 "enable_lyrics" => field!(enable_lyrics, value.parse::<bool>().ok()),
                 "lyrics_in_island" => field!(lyrics_in_island, value.parse::<bool>().ok()),
                 "lyrics_translation" => field!(lyrics_translation, value.parse::<bool>().ok()),
@@ -971,6 +979,20 @@ mod tests {
         for (limit, expected) in [(0, 10), (10, 10), (39, 39), (100, 100), (101, 100)] {
             let (c, _) = Config::parse(&format!("clipboard_limit={limit}"), |w| panic!("{w}"));
             assert_eq!(c.clipboard_limit, expected);
+        }
+    }
+
+    #[test]
+    fn quota_requires_explicit_opt_in_and_round_trips_without_credentials() {
+        for input in ["", TEMPLATE, "enable_quota=1", "enable_todo=false"] {
+            let (mut c, _) = Config::parse(input, |_| {});
+            assert!(!c.enable_quota && !c.toolbox_enabled());
+            c.enable_quota = true;
+            let text = c.serialize(input);
+            assert!(!text.contains("api_key"));
+            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+            assert!(saved.enable_quota && saved.toolbox_enabled());
+            assert_eq!(saved.serialize(&text), text);
         }
     }
 

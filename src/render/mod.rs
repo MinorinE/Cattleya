@@ -6,6 +6,7 @@ mod layout;
 mod mini;
 mod modules;
 mod portrait;
+mod quota;
 mod surface;
 mod text;
 mod theme;
@@ -29,6 +30,7 @@ use self::theme::ThemeAnimator;
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::modules::{ModuleHit, ModuleLayout, ModuleView};
+pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
     hit_test, in_resize_grip, island_effective_scale,
@@ -80,7 +82,8 @@ struct ArtistMask {
 
 #[derive(Default)]
 struct Cache {
-    module_labels: [Option<GlyphMask>; 3],
+    module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
+    quota_masks: quota::QuotaMasks,
     caption: Option<Caption>,
     caption_start: Option<Instant>,
     caption_alpha: f32,
@@ -121,6 +124,7 @@ impl Cache {
     fn clear_text(&mut self) {
         self.lyric_masks = Default::default();
         self.module_labels = Default::default();
+        self.quota_masks = Default::default();
         self.title = None;
         self.island_title = None;
         self.island_artist = None;
@@ -683,7 +687,7 @@ mod tests {
         renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] });
         for card_style in CardStyle::ALL {
             let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
-                enable_todo: true, enable_clipboard: true, ..Default::default() };
+                enable_todo: true, enable_clipboard: true, enable_quota: true, ..Default::default() };
             let tokens = ThemePalette::preset(c.theme);
             let s = effective_scale(&c, 120);
             let size = physical_size(&c, s);
@@ -694,7 +698,8 @@ mod tests {
                     &mut renderer.fonts, &mut renderer.cache, &c, s)?;
             }
             let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
-            for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5), (Music, 0.0)] {
+            for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5),
+                (Quota, 1.0), (Quota, 0.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
                 unsafe {

@@ -445,6 +445,16 @@ pub(super) unsafe fn row_draw(
             }
         }
         Switch => {
+            if k == EnableQuota {
+                let [(open, a), (refresh, b)] = layout::quota_actions(r);
+                let enabled = u.quota_actions_enabled();
+                let loading = enabled && crate::QUOTA.with(|slot|
+                    slot.borrow().as_ref().is_some_and(|q| q.snapshot().loading));
+                if !enabled { g.alpha *= 0.4; }
+                button(g, surf, u, open, a, "打开额度配置", false);
+                button(g, surf, u, refresh, b, if loading { "刷新中" } else { "立即刷新" }, false);
+                g.alpha = parent;
+            }
             let to = flag(v == "true");
             let t = u.tween(Motion::Value(k), to, 160., 0.);
             toggle(g, surf, layout::switch_rect(r), t, effects(u, Hit::Field(k)));

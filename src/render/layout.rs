@@ -227,8 +227,7 @@ pub(crate) fn card_rect_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> RECT
 // Both draw and hit testing use these exact client-pixel slots. With music
 // alone there are no slots, and the full plate is available to the content.
 pub(super) fn module_tabs(c: &Config, card: RECT, s: f32) -> impl Iterator<Item = (ActiveModule, RectF)> + '_ {
-    use ActiveModule::*;
-    let modules = [Music, Todo, Clipboard].into_iter()
+    let modules = ActiveModule::ORDER.into_iter()
         .filter(move |module| c.toolbox_enabled() && module.enabled(c));
     let count = modules.clone().count().max(1) as f32;
     let gap = 2.0 * s;
@@ -451,12 +450,14 @@ mod tests {
     #[test]
     fn tabs_match_enabled_modules_and_share_their_drawn_bounds() {
         use ActiveModule::*;
-        for (enable_todo, enable_clipboard, expected) in [
-            (false, false, vec![]), (true, false, vec![Music, Todo]),
-            (false, true, vec![Music, Clipboard]), (true, true, vec![Music, Todo, Clipboard]),
+        for (enable_todo, enable_clipboard, enable_quota, expected) in [
+            (false, false, false, vec![]), (true, false, false, vec![Music, Todo]),
+            (false, true, false, vec![Music, Clipboard]), (true, true, false, vec![Music, Todo, Clipboard]),
+            (false, false, true, vec![Music, Quota]), (true, false, true, vec![Music, Todo, Quota]),
+            (false, true, true, vec![Music, Clipboard, Quota]), (true, true, true, vec![Music, Todo, Clipboard, Quota]),
         ] {
             for dock_mode in DockMode::ALL {
-                let c = Config { dock_mode, enable_todo, enable_clipboard, width: MIN_WIDTH,
+                let c = Config { dock_mode, enable_todo, enable_clipboard, enable_quota, width: MIN_WIDTH,
                     corner_radius: MAX_CORNER_RADIUS, ..Default::default() };
                 let s = effective_scale(&c, 120);
                 let l2 = card_rect(&c, 1.0, s);
@@ -480,6 +481,7 @@ mod tests {
                 }
                 assert_eq!(Todo.resolve(&c), if enable_todo { Todo } else { Music });
                 assert_eq!(Clipboard.resolve(&c), if enable_clipboard { Clipboard } else { Music });
+                assert_eq!(Quota.resolve(&c), if enable_quota { Quota } else { Music });
             }
         }
     }

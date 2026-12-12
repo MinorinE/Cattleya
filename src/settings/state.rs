@@ -27,6 +27,8 @@ pub(super) enum Hit {
     Status,
     Advanced,
     Button(usize),
+    QuotaOpen,
+    QuotaRefresh,
     Close,
     Preset(usize),
 }
@@ -230,6 +232,10 @@ impl Ui {
         candidate.copy_modules_from(displayed);
         (candidate != *displayed && Self::fits(&candidate, dpi)).then_some(candidate)
     }
+    pub(super) fn quota_actions_enabled(&self) -> bool {
+        self.base.enable_quota && self.draft.enable_quota
+    }
+
     pub(super) fn mark_saved(&mut self, draft: Config) {
         self.base = draft;
         self.raw.clear();
@@ -433,7 +439,8 @@ mod tests {
         u.set(EnableTodo, "true".into());
         u.set(EnableClipboard, "true".into());
         u.set(ClipboardLimit, "63".into());
-        assert_eq!(u.dirty(), 3);
+        u.set(EnableQuota, "true".into());
+        assert_eq!(u.dirty(), 4);
         assert!(u.preview_candidate(&saved, 96).is_none());
         u.set(Alpha, "0".into());
         let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };

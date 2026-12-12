@@ -204,13 +204,17 @@ fn wheel_region(
         return None;
     }
     // Treat the complete header band (including gaps between tabs) as a pager.
-    // A list owns every detent below it, even if empty or already at a boundary.
-    if deep && depth >= 0.5 && module != ActiveModule::Music
-        && p.y as f32 >= render::module_content_top(c, morph, depth, s) {
-        Some(WheelRegion::List)
-    } else {
-        Some(WheelRegion::Pages)
-    }
+    // Quota also has a toolbar. Only its actual list viewport owns detents,
+    // even when the list is empty or has reached its boundary.
+    if !deep || depth < 0.5 { return Some(WheelRegion::Pages); }
+    let list = match module {
+        ActiveModule::Music => false,
+        ActiveModule::Todo | ActiveModule::Clipboard =>
+            p.y as f32 >= render::module_content_top(c, morph, depth, s),
+        ActiveModule::Quota => render::QuotaLayout::new(c, s, morph, depth, ModuleView::default())
+            .in_list(p.x, p.y),
+    };
+    Some(if list { WheelRegion::List } else { WheelRegion::Pages })
 }
 
 #[derive(Clone, Copy, Default)]
@@ -235,11 +239,10 @@ impl ListState {
     }
 
     fn page_by(&mut self, c: &config::Config, module: ActiveModule, delta: i32) -> Option<ActiveModule> {
-        use ActiveModule::*;
         let steps = self.detents(WheelRegion::Pages, delta);
         if steps == 0 || !c.toolbox_enabled() { return None; }
         // Coalesced input must not skip an entire page in a single message.
-        let mut order = [Music, Todo, Clipboard];
+        let mut order = ActiveModule::ORDER;
         if steps < 0 { order.reverse(); }
         let index = order.iter().position(|&item| item == module)?;
         order.into_iter().cycle().skip(index + 1).take(order.len() - 1)
@@ -277,8 +280,12 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     } else { None };
     let clips = (module == ActiveModule::Clipboard)
         .then(|| CLIPBOARD.with(|slot| slot.borrow().snapshot()));
+    let quota = if module == ActiveModule::Quota {
+        crate::QUOTA.with(|slot| slot.borrow().as_ref().map(crate::quota::Quota::snapshot))
+    } else { None };
     let state = LIST.get();
     draw(ModuleView {
+        quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
         revision: state.revision, scroll: state.scroll,
@@ -289,6 +296,19 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
 fn list_layout(c: &config::Config, dpi: u32) -> ModuleLayout {
     with_module_view(|view| ModuleLayout::new(c, render::effective_scale(c, dpi),
         MORPH.get(), DEEP_T.get(), MODULE.get(), view))
+}
+
+fn quota_layout(c: &config::Config, dpi: u32) -> render::QuotaLayout {
+    with_module_view(|view| render::QuotaLayout::new(c, render::effective_scale(c, dpi),
+        MORPH.get(), DEEP_T.get(), view))
+}
+
+fn max_scroll(c: &config::Config, dpi: u32) -> usize {
+    if MODULE.get() == ActiveModule::Quota {
+        quota_layout(c, dpi).max_scroll()
+    } else {
+        list_layout(c, dpi).max_scroll()
+    }
 }
 
 pub(crate) fn list_changed(reset: bool) {
@@ -303,7 +323,7 @@ pub(crate) fn list_changed(reset: bool) {
 pub(crate) fn list_deadline(c: &config::Config, dpi: u32) -> Option<Instant> {
     let mut state = LIST.get();
     if state.scroll > 0 {
-        state.scroll = state.scroll.min(list_layout(c, dpi).max_scroll());
+        state.scroll = state.scroll.min(max_scroll(c, dpi));
     }
     let end = state.deadline(Instant::now());
     LIST.set(state);
@@ -346,6 +366,11 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
+        Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
+        Quota(render::QuotaHit::Configure) => {
+            crate::open_quota_config();
+            return false;
+        }
         TodoInput => return false, // Native focus is handled outside model mutations.
     };
     if changed { list_changed(false); }
@@ -402,7 +427,11 @@ unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
-        list_layout(&c, dpi).hit_test(x, y)
+        if MODULE.get() == ActiveModule::Quota {
+            quota_layout(&c, dpi).hit_test(x, y).map(ModuleHit::Quota)
+        } else {
+            list_layout(&c, dpi).hit_test(x, y)
+        }
     })
 }
 
@@ -455,7 +484,7 @@ unsafe fn route_wheel(hwnd: HWND, w: WPARAM, l: LPARAM) {
 
 unsafe fn scroll_list(hwnd: HWND, c: &config::Config, dpi: u32, p: POINT, delta: i32) {
     let mut state = LIST.get();
-    let changed = state.scroll_by(delta, list_layout(c, dpi).max_scroll());
+    let changed = state.scroll_by(delta, max_scroll(c, dpi));
     LIST.set(state);
     if changed {
         hover_list(module_hit(hwnd, p.x, p.y));
@@ -1577,6 +1606,34 @@ mod peek_tests {
         let r = render::card_rect_at(&c, 1.0, 1.0, 1.0);
         let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
         assert_eq!(wheel_region(&c, 1.0, 1.0, true, 1.0, Music, p), None);
+    }
+
+    #[test]
+    fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
+        use ActiveModule::*;
+        use WheelRegion::*;
+        let mut c = config::Config { enable_quota: true, ..Default::default() };
+        let mut state = ListState::default();
+        assert_eq!(state.page_by(&c, Music, -120), Some(Quota));
+        assert_eq!(state.page_by(&c, Quota, -120), Some(Music));
+        c.enable_todo = true;
+        c.enable_clipboard = true;
+        for (from, to) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Quota), (Quota, Music)] {
+            assert_eq!(state.page_by(&c, from, -120), Some(to));
+            assert_eq!(state.page_by(&c, to, 120), Some(from));
+        }
+        for scale in [0.75, 1.0, 1.5] {
+            for depth in [0.0, 1.0] {
+                let card = render::card_rect_at(&c, 1.0, depth, scale);
+                let top = render::module_content_top(&c, 1.0, depth, scale);
+                let x = (card.left + card.right) / 2;
+                let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y });
+                assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
+                assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
+                let center = (top as i32 + card.bottom) / 2;
+                assert_eq!(route(center), Some(if depth > 0.5 { List } else { Pages }));
+            }
+        }
     }
 
     #[test]

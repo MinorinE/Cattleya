@@ -365,6 +365,37 @@ mod tests {
     }
 
     #[test]
+    fn quota_snapshots_are_event_only_and_detach_when_disabled() {
+        use render::ActiveModule::{Music, Quota};
+        let mut c = config::Config::default();
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::select_module(Quota);
+        assert_eq!(MODULE.get(), Music);
+        assert!(!crate::refresh_quota(true));
+        assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
+
+        // Simulate an enabled engine without a window or provider I/O.
+        c.enable_quota = true;
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::QUOTA.with(|slot| *slot.borrow_mut() = Some(crate::quota::Quota::default()));
+        crate::select_module(Quota);
+        assert_eq!(MODULE.get(), Quota);
+        assert!(interaction::with_module_view(|v| v.quota.is_some()));
+        assert_eq!(interaction::list_deadline(&c, 96), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Quota), None);
+        let expanded = render::physical_size(&c, 1.0);
+
+        c.enable_quota = false;
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::stop_quota();
+        crate::select_module(MODULE.get());
+        assert_eq!(MODULE.get(), Music);
+        assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
+        assert!(interaction::with_module_view(|v| v.quota.is_none()));
+        assert!(render::physical_size(&c, 1.0).cy < expanded.cy);
+    }
+
+    #[test]
     fn idle_never_arms_a_window_timer_and_native_frames_need_one_only_as_fallback() {
         for (modal, fallback) in [(false, false), (true, false), (false, true), (true, true)] {
             assert_eq!(window_timer_ms(Pace::Idle, frame_interval(Pace::Idle), modal, fallback), 0);

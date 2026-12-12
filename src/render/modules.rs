@@ -15,6 +15,7 @@ use windows::Win32::Graphics::DirectWrite::{
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleHit {
+    Quota(super::QuotaHit),
     TodoInput,
     TodoToggle(usize),
     TodoDelete(usize),
@@ -29,6 +30,7 @@ pub(crate) enum ModuleHit {
 pub(crate) struct ModuleView<'a> {
     pub(crate) todos: &'a [TodoItem],
     pub(crate) clips: &'a [Clip],
+    pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) revision: u64,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
@@ -90,7 +92,7 @@ impl ModuleLayout {
                 (if deep { view.todos.len() } else { open }, open < view.todos.len())
             }
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
-            ActiveModule::Music => (0, false),
+            ActiveModule::Music | ActiveModule::Quota => (0, false),
         };
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let (left, right) = ((body.left + pad).round(), (body.right - pad).round());
@@ -123,7 +125,7 @@ impl ModuleLayout {
         let y = list_top + blank * 0.5;
         let list = rect(left, y, right, y + pitch * capacity as f32);
         Self {
-            body, todo, deep, interactive: morph >= 0.90 && module != ActiveModule::Music,
+            body, todo, deep, interactive: morph >= 0.90 && matches!(module, ActiveModule::Todo | ActiveModule::Clipboard),
             s, input, list, footer, can_clear, total, first, capacity, pitch,
         }
     }
