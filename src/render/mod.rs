@@ -28,7 +28,7 @@ pub(crate) use self::animation::{shape_ease, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
     card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip, island_effective_scale,
-    mini_base_width, over_toolbox, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+    mini_base_width, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
@@ -346,44 +346,5 @@ impl Renderer {
         dib.present_at(hwnd, 255, origin.as_ref())?;
         self.mini_stamp = stamp;
         Ok(pace)
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn disabling_the_toolbox_restores_the_exact_pixels_after_cache_reuse() -> Result<()> {
-        unsafe {
-            let mut renderer = Renderer::new(1.0)?;
-            for card_style in CardStyle::ALL {
-                for (dock_mode, morph) in [(DockMode::Floating, 1.0), (DockMode::IslandTop, 0.0)] {
-                    let mut c = Config { card_style, dock_mode, bg_alpha: 0, ..Config::default() };
-                    let scale = effective_scale(&c, 120);
-                    let mut dib = Dib::new(physical_size(&c, scale))?;
-                    ensure_fonts_for(&renderer.write, &renderer.catalog, renderer.icon_family,
-                        &mut renderer.fonts, &mut renderer.cache, &c, scale)?;
-                    let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
-                    let tokens = ThemePalette::preset(c.theme);
-                    let mut draw = |config: &Config| -> Result<Vec<u32>> {
-                        let mut surface = Surface::new(&mut dib);
-                        renderer.cache.draw(&mut surface, config, &tokens, None, fonts, scale,
-                            &renderer.animation, morph, &renderer.write, None)?;
-                        Ok(surface.pixels().to_vec())
-                    };
-                    let baseline = draw(&c)?;
-                    c.enable_todo = true;
-                    let with_tools = draw(&c)?;
-                    assert!(with_tools != baseline);
-                    c.enable_todo = false;
-                    c.enable_clipboard = true;
-                    assert!(draw(&c)? == with_tools);
-                    c.enable_clipboard = false;
-                    assert!(draw(&c)? == baseline);
-                }
-            }
-        }
-        Ok(())
     }
 }

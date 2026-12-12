@@ -156,7 +156,9 @@ impl Controller {
             ..Default::default()
         };
         GetMonitorInfoW(MonitorFromRect(&card, MONITOR_DEFAULTTONEAREST), &mut monitor).ok()?;
-        let (origin, layout) = placement(card, monitor.rcWork, GetDpiForWindow(main));
+        let Some((origin, layout)) = placement(card, monitor.rcWork, GetDpiForWindow(main)) else {
+            return Ok(());
+        };
         let size = layout.size;
         let hwnd = CreateWindowExW(
             WS_EX_TOOLWINDOW, CLASS, w!("Cattleya 工具"), WS_POPUP | WS_CLIPCHILDREN,
@@ -242,38 +244,32 @@ impl Layout {
     }
 }
 
-fn placement(card: RECT, work: RECT, dpi: u32) -> (POINT, Layout) {
-    let width = (work.right - work.left).max(1);
-    let height = (work.bottom - work.top).max(1);
-    let mut scale = (dpi.max(96) as f32 / 96.).min(width as f32 / 340.).min(height as f32 / 348.);
-    let gap = (8. * scale).round() as i32;
-    let above = card.top - work.top - gap;
-    let below = work.bottom - card.bottom - gap;
-    let left = card.left - work.left - gap;
-    let right = work.right - card.right - gap;
-    // Prefer fewer complete rows to obscuring the card. Use a side on short displays.
-    let side = above.max(below) < (170. * scale).ceil() as i32 && left.max(right) > above.max(below);
-    let room = if side { left.max(right) } else { above.max(below) };
-    if room > 0 {
-        scale = scale.min(room as f32 / if side { 340. } else { 170. });
+fn placement(card: RECT, work: RECT, dpi: u32) -> Option<(POINT, Layout)> {
+    const GAP: i32 = 6; // Physical pixels, independent of text scaling.
+    const MIN_WIDTH: f32 = 216.; // Both tabs and the close button.
+    let width = work.right - work.left;
+    let above = (card.top - GAP).min(work.bottom) - work.top;
+    let below = work.bottom - (card.bottom + GAP).max(work.top);
+    if width <= 0 || above.max(below) <= 0 {
+        return None;
     }
-    let cx = ((340. * scale).round() as i32).clamp(1, width);
-    let mut cy = ((348. * scale).round() as i32).clamp(1, height);
-    let (x, y) = if side {
-        let x = if right >= left { card.right + gap } else { card.left - gap - cx };
-        (x, card.top)
+    let scale = dpi.max(96) as f32 / 96.;
+    let px = |dip: f32| (dip * scale).round() as i32;
+    let card_width = card.right - card.left;
+    let cx = card_width.clamp(px(MIN_WIDTH), px(640.)).min(width);
+    let x = (card.left + (card_width - cx) / 2).clamp(work.left, work.right - cx);
+
+    // Clip to one side, never clamp the origin back across the card.
+    let height = px(348.);
+    let (y, cy) = if below >= height || below >= above {
+        (work.bottom - below, height.min(below))
     } else {
-        if room > 0 {
-            cy = cy.min(room);
-        }
-        let y = if below >= cy || below >= above { card.bottom + gap } else { card.top - gap - cy };
-        (card.left + (card.right - card.left - cx) / 2, y)
+        let cy = height.min(above);
+        (work.top + above - cy, cy)
     };
-    let pt = POINT {
-        x: x.clamp(work.left, work.right - cx),
-        y: y.clamp(work.top, work.bottom - cy),
-    };
-    (pt, Layout { size: SIZE { cx, cy }, scale })
+    // Keep one complete row usable even in a short work area.
+    let scale = scale.min(cx as f32 / MIN_WIDTH).min(cy as f32 / 170.);
+    Some((POINT { x, y }, Layout { size: SIZE { cx, cy }, scale }))
 }
 
 struct Popup {
@@ -700,15 +696,43 @@ mod tests {
     use super::*;
 
     #[test]
+    fn drawer_tracks_card_width_and_prefers_below_unless_near_bottom() {
+        let work = RECT { left: 0, top: 0, right: 1600, bottom: 1080 };
+        for top in [0, 500, 940] {
+            let card = RECT { left: 500, top, right: 836, bottom: top + 140 };
+            let Some((p, layout)) = placement(card, work, 96) else { panic!("missing drawer") };
+            assert_eq!((p.x, p.x + layout.size.cx), (card.left, card.right));
+            assert_eq!(layout.size.cy, 348);
+            if top == 940 {
+                assert_eq!(p.y + layout.size.cy, card.top - 6);
+            } else {
+                assert_eq!(p.y, card.bottom + 6);
+            }
+        }
+    }
+
+    #[test]
+    fn drawer_clips_to_larger_gap_or_stays_closed() {
+        let work = RECT { left: 0, top: 0, right: 1200, bottom: 400 };
+        for (top, y) in [(100, 246), (160, 0)] {
+            let card = RECT { left: 400, top, right: 736, bottom: top + 140 };
+            let Some((p, layout)) = placement(card, work, 96) else { panic!("missing drawer") };
+            assert_eq!((p.y, layout.size.cy), (y, 154));
+        }
+        let card = RECT { left: 400, top: 6, right: 736, bottom: 394 };
+        assert!(placement(card, work, 96).is_none());
+    }
+
+    #[test]
     fn placement_respects_negative_screen_coordinates_and_the_card() {
         let work = RECT { left: -1920, top: -80, right: 0, bottom: 860 };
         for dpi in [96, 120, 144, 192] {
             for top in [-80, 300, 720] {
                 let card = RECT { left: -350, top, right: -10, bottom: top + 140 };
-                let (p, layout) = placement(card, work, dpi);
+                let Some((p, layout)) = placement(card, work, dpi) else { panic!("missing drawer") };
                 let (r, b) = (p.x + layout.size.cx, p.y + layout.size.cy);
                 assert!(p.x >= work.left && p.y >= work.top && r <= work.right && b <= work.bottom);
-                assert!(b <= card.top || p.y >= card.bottom || r <= card.left || p.x >= card.right);
+                assert!(b <= card.top - 6 || p.y >= card.bottom + 6);
                 assert!(layout.rows(Tab::Todo).2 >= 1 && layout.rows(Tab::Clipboard).2 >= 1);
             }
         }

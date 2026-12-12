@@ -33,7 +33,6 @@ struct AppearanceKey {
     artist_size_bits: u32,
     spectrum_enabled: bool,
     progress_enabled: bool,
-    toolbox_enabled: bool,
 }
 
 impl AppearanceKey {
@@ -55,7 +54,6 @@ impl AppearanceKey {
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
             progress_enabled: c.progress_enabled,
-            toolbox_enabled: c.toolbox_enabled(),
         }
     }
 }
@@ -325,7 +323,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 17] = [
+        let edits: [fn(&mut Config); 15] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -333,7 +331,6 @@ mod tests {
             |c| c.corner_radius += 1.0, |c| c.bg_alpha ^= 1, |c| c.title_size += 1.0,
             |c| c.artist_size += 1.0, |c| c.spectrum_enabled = !c.spectrum_enabled,
             |c| c.progress_enabled = !c.progress_enabled,
-            |c| c.enable_todo = true, |c| c.enable_clipboard = true,
         ];
         for (i, edit) in edits.into_iter().enumerate() {
             let mut changed = c.clone();

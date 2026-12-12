@@ -1,9 +1,8 @@
 use super::animation::Animation;
 use super::layout::{
     buttons, card_rect, corner_inset, cover_radius, expanded_size, favorite_rect, geometry,
-    island_scale_ratio, island_text_width, island_tool_space, lerp, mini_scale_ratio, progress_track, scaled_size,
-    smooth, toolbox_rect, ControlButton, Geometry, COVER_INSET, ISLAND_COVER, ISLAND_INSET, ISLAND_METER_INSET,
-    ISLAND_TEXT_GAP,
+    island_grip_rect, island_scale_ratio, island_width, lerp, mini_scale_ratio, progress_track, scaled_size,
+    smooth, ControlButton, Geometry, COVER_INSET, ISLAND_COVER, ISLAND_INSET, ISLAND_TEXT_GAP,
 };
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts};
@@ -21,18 +20,11 @@ pub(super) const CONTROL_ORDER: [ControlButton; 4] = [
     ControlButton::Order, ControlButton::Previous, ControlButton::PlayPause, ControlButton::Next,
 ];
 
-fn draw_toolbox(surf: &mut Surface<'_>, area: RectF, tokens: &ThemePalette) {
-    let side = area.right - area.left;
-    surf.fill_rounded_rect(area, side * 0.32, tokens.card, 0.80);
-    surf.stroke_rounded_rect(area, side * 0.32, tokens.fg, 0.14);
-    for row in [0.25, 0.54] {
-        for col in [0.25, 0.54] {
-            let x = area.left + side * col;
-            let y = area.top + side * row;
-            let d = side * 0.21;
-            surf.fill_rounded_rect(rect(x, y, x + d, y + d), d * 0.28, tokens.fg, 0.94);
-        }
-    }
+// Reserve the meter's half-width plus clearance on either side of its center.
+const METER_TO_GRIP: f32 = 7.0 + 4.0;
+
+fn island_text_inset(has_media: bool) -> f32 {
+    if has_media { METER_TO_GRIP + 7.0 + 8.0 } else { 2.0 }
 }
 
 unsafe fn island_line(
@@ -139,10 +131,13 @@ impl Cache {
         let ae = a.layers.map_or_else(|| smooth((m - 0.60) / 0.40), |l| l.info);
         let portrait = c.card_style == CardStyle::Portrait;
         let island_s = s * island_scale_ratio(c, s);
-        if island && ac > 0.001 {
+        let island_grip = (island && ac > 0.001).then(|| island_grip_rect(c, card, s));
+        if let Some(grip) = island_grip {
             let title = media.map_or("Cattleya", |m| m.title.as_str());
             let artist = media.map(|m| m.artist.as_str()).filter(|name| !name.trim().is_empty());
-            let width = island_text_width(c, media.is_some()) * island_s;
+            let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;
+            let room = island_width(c) - left - island_text_inset(media.is_some());
+            let width = (room * island_s - (plate.right - grip.left)).max(1.0);
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
             let em = title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 });
             island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
@@ -179,8 +174,8 @@ impl Cache {
         if ac > 0.001 {
             if let Some((shape, frame)) = mini_details.as_ref().zip(a.mini) {
                 shape.details(surf, c, tokens, frame, ac);
-            } else if island {
-                self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, plate, island_anchor);
+            } else if let Some(grip) = island_grip {
+                self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, grip, island_anchor);
             }
         }
         let result = if ae > 0.001 {
@@ -219,11 +214,6 @@ impl Cache {
         } else {
             Ok(())
         };
-        if let Some(area) = toolbox_rect(c, m, s) {
-            surf.set_transform(1.0, ox, oy);
-            surf.set_opacity(if m < 0.30 { ac } else { ae });
-            draw_toolbox(surf, area, tokens);
-        }
         surf.reset_transform();
         surf.set_opacity(1.0);
         if let Some(shape) = &mini_plate {
@@ -301,12 +291,15 @@ impl Cache {
     #[allow(clippy::too_many_arguments)]
     fn draw_folded_island(
         &self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, has_media: bool,
-        s: f32, a: &Animation, ac: f32, plate: RectF, (cover_right, cy): (f32, f32),
+        s: f32, a: &Animation, ac: f32, grip: RectF, (cover_right, cy): (f32, f32),
     ) {
+        let gx = (grip.left + grip.right) * 0.5;
+        let gy = (grip.top + grip.bottom) * 0.5;
+        for dy in [-4.0, 0.0, 4.0] {
+            surf.fill_circle(gx, gy + dy * s, 1.1 * s, tokens.fg, 0.32 * ac);
+        }
         let tx = cover_right + ISLAND_TEXT_GAP * s;
-        let content_right = plate.right - island_tool_space(c) * s;
-        let cx = content_right - ISLAND_METER_INSET * s;
-        let text_end = if has_media { cx - 15.0 * s } else { content_right - 14.0 * s };
+        let text_end = grip.left - island_text_inset(has_media) * s;
         if let Some((_, title_h, title_w, mask)) = &self.island_title {
             let artist_h = self.island_artist.as_ref().map_or(0.0, |(_, h, _, _)| *h);
             let ty = (cy - (*title_h + artist_h) * 0.5).round();
@@ -327,6 +320,7 @@ impl Cache {
             }
         }
         if has_media {
+            let cx = grip.left - METER_TO_GRIP * s;
             let ac = ac * smooth((cx - tx - 7.0 * s) / (8.0 * s));
             let dot = a.dot.value;
             if c.spectrum_enabled {

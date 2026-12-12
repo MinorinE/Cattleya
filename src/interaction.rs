@@ -92,10 +92,18 @@ struct ResizeDrag {
 }
 
 #[derive(Clone, Copy)]
-struct DockPress {
+enum DragTarget {
+    Window,
+    // Relative grab point survives both a partially expanded dock and a DPI change.
+    Dock { grip: (f32, f32) },
+    IslandGrip { window: RECT, offset: i32 },
+}
+
+#[derive(Clone, Copy)]
+struct CardPress {
     origin: POINT,
-    // Relative grab point survives both a partially expanded card and a DPI change.
-    grip: (f32, f32),
+    target: DragTarget,
+    expanded: bool,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -108,7 +116,7 @@ thread_local! {
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
-    static DOCK_PRESS: Cell<Option<DockPress>> = const { Cell::new(None) };
+    static CARD_PRESS: Cell<Option<CardPress>> = const { Cell::new(None) };
     static DRAGGING: Cell<bool> = const {Cell::new(false)};
     pub(crate) static MORPH: Cell<f32> = const {Cell::new(1.0)};
     pub(crate) static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -144,10 +152,16 @@ pub(crate) unsafe fn advance_dock(
             return (expanded, None);
         }
     }
-    if config.dock_mode.can_drag_folded() && is_dragging() { return (false, None); }
-    if config.dock_mode == DockMode::Strip && DOCK_PRESS.get().is_some() && MORPH.get() < 0.90 {
-        // A held strip must not spring out from under the pointer before the drag threshold.
-        return (false, None);
+    if let Some(press) = CARD_PRESS.get() {
+        if is_dragging() || matches!(press.target, DragTarget::IslandGrip { .. })
+            || (!press.expanded && config.dock_mode == DockMode::Strip) {
+            return (false, None);
+        }
+        // A held Level 2 card cannot fold while a click is pending.
+        if press.expanded { return (true, None); }
+    } else if is_dragging() {
+        // The native caption loop owns an expanded card.
+        return (true, None);
     }
     if SEEK.get().is_some() {
         if seek_preview(media).is_some() { return (true, None); }
@@ -162,7 +176,8 @@ pub(crate) unsafe fn advance_dock(
         {
             let scale = render::effective_scale(config, dpi);
             (contains(config, scale, cursor.x, cursor.y)
-                && !(MORPH.get() < 0.30 && render::over_toolbox(config, MORPH.get(), scale, cursor.x, cursor.y))
+                && !(MORPH.get() == 0.0 && matches!(render::hit_test(config, dpi, 0.0, cursor.x, cursor.y),
+                    Some(ControlHit::IslandGrip)))
                 && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none()) || (config.dock_mode.can_drag_folded()
                 && DOCK.with(|slot| slot.borrow().inside)
                 && dock_frame_origin(hwnd, config, dpi, 0.0).is_ok_and(|base|
@@ -345,6 +360,19 @@ pub(crate) unsafe fn float_from_strip(hwnd: HWND, c: &mut config::Config) -> Res
     Ok(())
 }
 
+// Keep both endpoints on screen: the canvas is as wide as the larger of
+// the pill and the expanded card. Offsets are in display DIP, not card DIP.
+fn island_axis(mode: DockMode, monitor: &MONITORINFO, width: i32) -> (i32, i32, i32) {
+    let screen = monitor.rcMonitor;
+    let work = monitor.rcWork;
+    let base = if mode == DockMode::IslandTop {
+        screen.left + (screen.right - screen.left - width) / 2
+    } else {
+        screen.left
+    };
+    (base, work.left, (work.right - width).max(work.left))
+}
+
 pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
     if c.dock_mode.is_free() && !move_floating {return Ok(());}
     let dpi=GetDpiForWindow(hwnd);
@@ -354,27 +382,36 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
     let mi=monitor_bounds(hwnd)?;
     let work=mi.rcWork;
     let (x,y)=match c.dock_mode {
-        DockMode::Island=>{
-            let mut tb=RECT::default();
-            if let Err(err)=FindWindowW(w!("Shell_TrayWnd"),None).and_then(|tray|GetWindowRect(tray,&mut tb)) {
-                log(format_args!("WARN taskbar bounds: {err}"));
-                tb = mi.rcMonitor;
-                tb.top = if work.bottom < tb.bottom { work.bottom } else { tb.bottom - px(48) };
-            }
-            let tb_h = (tb.bottom - tb.top).max(1);
-            render::TASKBAR_HEIGHT.set(tb_h);
-            let pill_h = (render::PILL_HEIGHT * render::island_effective_scale(c, dpi)).round() as i32;
-            let slack = tb_h - pill_h;
-            // The legacy default of six logical pixels is the centered position.
-            let offset = px(c.island_offset_y.saturating_sub(6));
-            let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
-            let pill_bottom = tb.top + margin + pill_h;
-            (tb.left.saturating_add(px(c.island_offset_x)), pill_bottom - size().cy)
+        DockMode::Island | DockMode::IslandTop => {
+            let mut monitor = mi;
+            let y = if c.dock_mode == DockMode::IslandTop {
+                monitor.rcMonitor.top
+            } else {
+                let mut tb = RECT::default();
+                let tray = FindWindowW(w!("Shell_TrayWnd"), None).and_then(|tray| {
+                    GetWindowRect(tray, &mut tb)?;
+                    monitor_bounds(tray)
+                });
+                match tray {
+                    Ok(info) => monitor = info,
+                    Err(err) => {
+                        log(format_args!("WARN taskbar bounds: {err}"));
+                        tb = mi.rcMonitor;
+                        tb.top = if work.bottom < tb.bottom { work.bottom } else { tb.bottom - px(48) };
+                    }
+                }
+                let tb_h = (tb.bottom - tb.top).max(1);
+                render::TASKBAR_HEIGHT.set(tb_h);
+                let pill_h = (render::PILL_HEIGHT * render::island_effective_scale(c, dpi)).round() as i32;
+                let slack = tb_h - pill_h;
+                // The legacy default of six logical pixels is the centered position.
+                let offset = px(c.island_offset_y.saturating_sub(6));
+                let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
+                tb.top + margin + pill_h - size().cy
+            };
+            let (base, lo, hi) = island_axis(c.dock_mode, &monitor, size().cx);
+            (base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y)
         }
-        DockMode::IslandTop=>(
-            mi.rcMonitor.left + ((mi.rcMonitor.right - mi.rcMonitor.left) - size().cx) / 2,
-            mi.rcMonitor.top,
-        ),
         DockMode::Floating=>(px(c.x),px(c.y)),
         DockMode::MiniLeft | DockMode::MiniRight | DockMode::Strip => {
             let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), MORPH.get());
@@ -470,14 +507,25 @@ pub(crate) unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
 // Reconfiguring a card is not a mouse-up. In particular, ReleaseCapture can
 // synchronously send WM_CAPTURECHANGED, which normally *saves* an active resize.
 pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
-    DRAGGING.set(false);
     RESIZING.set(None);
     clear_pointer(hwnd);
+    DRAGGING.set(false);
 }
 
 pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
     SEEK.set(None);
-    if DOCK_PRESS.take().is_some() { DRAGGING.set(false); }
+    if let Some(press) = CARD_PRESS.take() {
+        if DRAGGING.replace(false) {
+            let c = CONFIG.with(|slot| {
+                let mut c = slot.borrow_mut();
+                if let DragTarget::IslandGrip { offset, .. } = press.target {
+                    c.island_offset_x = offset;
+                }
+                c.clone()
+            });
+            warn("restore cancelled drag", position(hwnd, &c, false));
+        }
+    }
     HOVER.set(None);
     PRESS.set(None);
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -492,15 +540,29 @@ pub(crate) unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
     GetWindowRect(main, &mut bounds)?;
     let dpi = GetDpiForWindow(main);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let local = CONFIG.with(|slot| {
+    let morph = MORPH.get();
+    let target = morph.round(); // Same endpoint as Controller::dock_target for tray opens.
+    let mut origin = POINT { x: bounds.left, y: bounds.top };
+    let local = CONFIG.with(|slot| -> Result<RECT> {
         let c = slot.borrow();
-        render::card_rect(&c, MORPH.get(), render::effective_scale(&c, dpi))
-    });
+        let scale = render::effective_scale(&c, dpi);
+        let mut card = render::card_rect(&c, target, scale);
+        if morph != target {
+            if c.dock_mode.can_drag_folded() {
+                origin = dock_frame_origin(main, &c, dpi, target)?;
+            }
+            // A tray command may arrive mid-morph. Keep the current frame clear too.
+            let now = render::card_rect(&c, morph, scale);
+            card.top = card.top.min(bounds.top - origin.y + now.top);
+            card.bottom = card.bottom.max(bounds.top - origin.y + now.bottom);
+        }
+        Ok(card)
+    })?;
     Ok(RECT {
-        left: bounds.left.saturating_add(local.left),
-        right: bounds.left.saturating_add(local.right),
-        top: bounds.top.saturating_add(local.top),
-        bottom: bounds.top.saturating_add(local.bottom),
+        left: origin.x.saturating_add(local.left),
+        right: origin.x.saturating_add(local.right),
+        top: origin.y.saturating_add(local.top),
+        bottom: origin.y.saturating_add(local.bottom),
     })
 }
 
@@ -513,8 +575,7 @@ pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
     })
 }
 
-unsafe fn control_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlHit> {
-    let (x, y) = mouse_xy(lparam);
+unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit> {
     let dpi = GetDpiForWindow(hwnd);
     CONFIG.with(|slot| {
         let c = slot.borrow();
@@ -524,7 +585,8 @@ unsafe fn control_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlHit> {
 }
 
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
-    match control_at(hwnd, lparam) {
+    let (x, y) = mouse_xy(lparam);
+    match control_at(hwnd, x, y) {
         Some(ControlHit::Playback(button)) if smtc::shared_snapshot().1.is_some() => Some(button),
         _ => None,
     }
@@ -549,10 +611,18 @@ fn seek_target(r: RECT, (x, y): (i32, i32), track_id: u64, held: Option<SeekDrag
     Some(SeekDrag { track_id, progress: progress.clamp(0.0, 1.0) })
 }
 
-unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<SeekDrag> {
+unsafe fn progress_area(hwnd: HWND) -> Option<RECT> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return None; }
-    let r = CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get()))?;
+    CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get()))
+}
+
+unsafe fn on_progress(hwnd: HWND, x: i32, y: i32) -> bool {
+    progress_area(hwnd).is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+}
+
+unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<SeekDrag> {
+    let r = progress_area(hwnd)?;
     let track = seek_track(smtc::shared_snapshot().1?.timeline)?;
     seek_target(r, mouse_xy(lparam), track, held)
 }
@@ -560,9 +630,7 @@ unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<
 fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<ResizeEdge> {
     if morph != 0.0 || c.click_through || matches!(c.dock_mode, DockMode::Floating | DockMode::Strip) { return None; }
     let scale = render::effective_scale(c, dpi);
-    if !render::contains(c, morph, scale, x, y) || render::over_toolbox(c, morph, scale, x, y) {
-        return None;
-    }
+    if !render::contains(c, morph, scale, x, y) { return None; }
     let bounds = render::card_rect(c, morph, scale);
     let zone = (7.0 * dpi as f32 / 96.0).round() as i32;
     if c.dock_mode != DockMode::MiniLeft && x - bounds.left < zone {
@@ -699,20 +767,29 @@ fn expand_on_click() {
     });
 }
 
-unsafe fn press_dock(hwnd: HWND, x: i32, y: i32) -> Result<()> {
-    let mut origin = POINT::default();
-    GetCursorPos(&mut origin)?;
+unsafe fn press_card(hwnd: HWND, x: i32, y: i32, island_grip: bool) -> Result<()> {
+    let mut window = RECT::default();
+    GetWindowRect(hwnd, &mut window)?;
+    let origin = POINT { x: window.left + x, y: window.top + y };
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let r = CONFIG.with(|slot| {
+    let morph = MORPH.get();
+    let target = CONFIG.with(|slot| {
         let c = slot.borrow();
-        render::card_rect(&c, MORPH.get(), render::effective_scale(&c, dpi))
+        if island_grip {
+            DragTarget::IslandGrip { window, offset: c.island_offset_x }
+        } else if c.dock_mode.can_drag_folded() {
+            let r = render::card_rect(&c, morph, render::effective_scale(&c, dpi));
+            let grip = ((x - r.left) as f32 / (r.right - r.left) as f32,
+                (y - r.top) as f32 / (r.bottom - r.top) as f32);
+            DragTarget::Dock { grip }
+        } else {
+            DragTarget::Window
+        }
     });
-    let grip = ((x - r.left) as f32 / (r.right - r.left) as f32,
-        (y - r.top) as f32 / (r.bottom - r.top) as f32);
     SetCapture(hwnd);
     if GetCapture() != hwnd { return Err(Error::from_win32()); }
-    DOCK_PRESS.set(Some(DockPress { origin, grip }));
+    CARD_PRESS.set(Some(CardPress { origin, target, expanded: morph == 1.0 }));
     Ok(())
 }
 
@@ -723,15 +800,48 @@ fn drag_dock_origin(r: RECT, work: RECT, cursor: POINT, grip: (f32, f32)) -> POI
     }, r, work)
 }
 
-unsafe fn move_dock(hwnd: HWND, press: DockPress) -> Result<()> {
+unsafe fn move_island(hwnd: HWND, window: RECT, dx: i32) -> Result<()> {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
+    let (base, lo, hi) = island_axis(mode, &monitor_bounds(hwnd)?, window.right - window.left);
+    let x = window.left.saturating_add(dx).clamp(lo, hi);
+    let offset = saved_axis(x - base, lo - base, hi - base, dpi);
+    let changed = CONFIG.with(|slot| {
+        std::mem::replace(&mut slot.borrow_mut().island_offset_x, offset) != offset
+    });
+    if changed {
+        // No repaint, refresh-rate query or file I/O on the pointer's hot path.
+        let x = base.saturating_add(physical(offset, dpi)).clamp(lo, hi);
+        SetWindowPos(hwnd, None, x, window.top, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
+    }
+    Ok(())
+}
+
+unsafe fn move_press(hwnd: HWND, press: CardPress, releasing: bool) -> Result<()> {
     let mut cursor = POINT::default();
     GetCursorPos(&mut cursor)?;
-    if !is_dragging()
-        && cursor.x.abs_diff(press.origin.x) < GetSystemMetrics(SM_CXDRAG).max(1) as u32
-        && cursor.y.abs_diff(press.origin.y) < GetSystemMetrics(SM_CYDRAG).max(1) as u32 {
-        return Ok(());
+    let first = !is_dragging();
+    if first {
+        if cursor.x.abs_diff(press.origin.x) <= GetSystemMetrics(SM_CXDRAG).max(1) as u32
+            && cursor.y.abs_diff(press.origin.y) <= GetSystemMetrics(SM_CYDRAG).max(1) as u32 {
+            return Ok(());
+        }
+        CONTROLLER.with(|t| t.hide());
+        if CARD_PRESS.get().is_none() { return Ok(()); }
+        DRAGGING.set(true);
     }
-    let first = !DRAGGING.replace(true);
+    let grip = match press.target {
+        DragTarget::Window => {
+            // Never enter the native modal move loop after button-up.
+            if !releasing { drag_card(hwnd); }
+            return Ok(());
+        }
+        DragTarget::IslandGrip { window, .. } => {
+            return move_island(hwnd, window, cursor.x.saturating_sub(press.origin.x));
+        }
+        DragTarget::Dock { grip } => grip,
+    };
     if first {
         RENDERER.with(|slot| {
             if let Ok(mut state) = slot.try_borrow_mut() {
@@ -750,16 +860,15 @@ unsafe fn move_dock(hwnd: HWND, press: DockPress) -> Result<()> {
         let c = slot.borrow();
         render::card_rect(&c, 0.0, render::effective_scale(&c, dpi))
     });
-    let p = drag_dock_origin(r, work, cursor, press.grip);
+    let p = drag_dock_origin(r, work, cursor, grip);
     SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
     if first { redraw(hwnd)?; }
     Ok(())
 }
 
 unsafe fn drag_card(hwnd: HWND) {
-    DOCK_PRESS.set(None);
+    CARD_PRESS.set(None);
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-    DRAGGING.set(true);
     modal(hwnd, || SendMessageW(hwnd, WM_NCLBUTTONDOWN, WPARAM(HTCAPTION as usize), LPARAM(0)));
     REFRESH_HZ.set(refresh_hz(hwnd));
     if DRAGGING.replace(false) && IsWindow(hwnd).as_bool() {
@@ -768,7 +877,56 @@ unsafe fn drag_card(hwnd: HWND) {
     }
 }
 
+unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<()> {
+    if GetCapture() != hwnd {
+        clear_pointer(hwnd);
+        return Ok(());
+    }
+    // A coalesced mouse move can leave the last motion visible only at button-up.
+    move_press(hwnd, press, true)?;
+    if CARD_PRESS.take().is_none() { return Ok(()); }
+    let moved = DRAGGING.replace(false);
+    ReleaseCapture()?;
+    if moved {
+        match press.target {
+            DragTarget::IslandGrip { .. } => {
+                let offset = CONFIG.with(|slot| slot.borrow().island_offset_x);
+                config::update_keys(&[("island_offset_x", &offset.to_string())]);
+                settings::sync_external();
+            }
+            DragTarget::Dock { .. } => {
+                REFRESH_HZ.set(refresh_hz(hwnd));
+                save_position(hwnd, true)?;
+            }
+            DragTarget::Window => {}
+        }
+    } else if press.expanded && MORPH.get() == 1.0 && CONFIG.with(|slot| slot.borrow().toolbox_enabled()) {
+        let (x, y) = mouse_xy(lparam);
+        if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none()
+            && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
+            let card = card_screen_rect(hwnd)?;
+            CONTROLLER.with(|t| t.toggle(hwnd, card))?;
+        }
+    } else if !press.expanded && CONFIG.with(|slot| slot.borrow().dock_mode == DockMode::Strip) {
+        expand_on_click();
+    }
+    Ok(())
+}
+
 pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    if let Some(press) = CARD_PRESS.get() {
+        let lost = matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
+            | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)
+            || (message == WM_ACTIVATEAPP && wparam.0 == 0);
+        let stale_grip = matches!(press.target, DragTarget::IslandGrip { .. })
+            && matches!(message, WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE);
+        let escape = message == WM_KEYDOWN && wparam.0 == crate::VK_ESCAPE_KEY;
+        if lost || stale_grip || escape {
+            clear_pointer(hwnd);
+            warn("cancel card press", redraw(hwnd));
+            if escape { return Some(LRESULT(0)); }
+        }
+    }
     if let Some(drag) = SEEK.get() {
         if matches!(message, WM_MOUSEMOVE | WM_LBUTTONUP) {
             let next = seek_at(hwnd, lparam, Some(drag));
@@ -813,12 +971,26 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
-            let edge = RESIZING.get().map(|drag| drag.edge).or_else(|| {
-                (GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool())
-                    .then(|| resize_grip(hwnd, point.x, point.y)).flatten()
-            });
-            if let Some(edge) = edge {
-                let icon = if edge == ResizeEdge::Corner { IDC_SIZENWSE } else { IDC_SIZEWE };
+            let held = CARD_PRESS.get().is_some_and(|p| matches!(p.target, DragTarget::IslandGrip { .. }));
+            let icon = if held {
+                Some(IDC_SIZEALL)
+            } else {
+                let edge = if let Some(drag) = RESIZING.get() {
+                    Some(drag.edge)
+                } else if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool() {
+                    resize_grip(hwnd, point.x, point.y)
+                } else {
+                    return Some(DefWindowProcW(hwnd, message, wparam, lparam));
+                };
+                match edge {
+                    Some(ResizeEdge::Corner) => Some(IDC_SIZENWSE),
+                    Some(_) => Some(IDC_SIZEWE),
+                    None if MORPH.get() == 0.0 && matches!(control_at(hwnd, point.x, point.y),
+                        Some(ControlHit::IslandGrip)) => Some(IDC_SIZEALL),
+                    None => None,
+                }
+            };
+            if let Some(icon) = icon {
                 if let Ok(cursor) = LoadCursorW(None, icon) {
                     SetCursor(cursor);
                     return Some(LRESULT(1));
@@ -836,9 +1008,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 warn("resize", result);
                 return Some(LRESULT(0));
             }
-            if let Some(press) = DOCK_PRESS.get() {
-                warn("move dock", move_dock(hwnd, press));
-                if is_dragging() { return Some(LRESULT(0)); }
+            if let Some(press) = CARD_PRESS.get() {
+                if let Err(err) = move_press(hwnd, press, false) {
+                    clear_pointer(hwnd);
+                    log(format_args!("WARN card drag: {err}"));
+                    warn("cancel card drag", redraw(hwnd));
+                }
+                return Some(LRESULT(0));
             }
             track_mouse_leave(hwnd);
             let button = button_at(hwnd, lparam);
@@ -851,29 +1027,35 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_LBUTTONDOWN => {
             if !on_card(hwnd,lparam) {return Some(LRESULT(0));}
-            let hit = control_at(hwnd, lparam);
-            if matches!(hit, Some(ControlHit::Toolbox)) {
-                let result = card_screen_rect(hwnd).and_then(|card| CONTROLLER.with(|t| t.toggle(hwnd, card)));
-                warn("toggle toolbox", result);
+            let (x, y) = mouse_xy(lparam);
+            let hit = control_at(hwnd, x, y);
+            let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
+            if matches!(hit, Some(ControlHit::IslandGrip)) {
+                CONTROLLER.with(|t| t.hide());
+                clear_dock_hover();
+                warn("press island grip", press_card(hwnd, x, y, true));
+                warn("hold folded island", redraw(hwnd));
                 return Some(LRESULT(0));
             }
-            CONTROLLER.with(|t| t.hide());
-            let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
-            let (x, y) = mouse_xy(lparam);
-            if let Some(drag) = seek_at(hwnd, lparam, None) {
-                SetCapture(hwnd);
-                if GetCapture() == hwnd {
-                    HOVER.set(None);
-                    SEEK.set(Some(drag));
-                    warn("begin seek", redraw(hwnd));
+            // The lane stays a control even if the current track cannot seek.
+            if on_progress(hwnd, x, y) {
+                CONTROLLER.with(|t| t.hide());
+                if let Some(drag) = seek_at(hwnd, lparam, None) {
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd {
+                        HOVER.set(None);
+                        SEEK.set(Some(drag));
+                        warn("begin seek", redraw(hwnd));
+                    }
                 }
                 return Some(LRESULT(0));
             }
-            let edge = resize_grip(hwnd, x, y);
-            if let Some(drag) = edge.and_then(|edge| resize_origin(hwnd, edge)) {
+            if let Some(edge) = resize_grip(hwnd, x, y) {
+                CONTROLLER.with(|t| t.hide());
+                let Some(drag) = resize_origin(hwnd, edge) else { return Some(LRESULT(0)); };
                 SetCapture(hwnd);
+                if GetCapture() != hwnd { return Some(LRESULT(0)); }
                 RESIZING.set(Some(drag));
-                DOCK_PRESS.set(None);
                 if !mode.is_free() {
                     DOCK.with(|slot| {
                         let mut dock = slot.borrow_mut();
@@ -884,27 +1066,27 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 }
                 return Some(LRESULT(0));
             }
-            if !mode.is_free() && MORPH.get() < 0.90 {
-                if mode.can_drag_folded() { warn("press dock", press_dock(hwnd, x, y)); }
+            if !mode.is_free() && MORPH.get() < 1.0 && hit.is_none() {
+                CONTROLLER.with(|t| t.hide());
+                if mode.can_drag_folded() { warn("press dock", press_card(hwnd, x, y, false)); }
                 if mode != DockMode::Strip { expand_on_click(); }
                 warn("press folded dock", redraw(hwnd));
                 return Some(LRESULT(0));
             }
-            if matches!(hit, Some(ControlHit::Favorite)) {
+            if hit.is_none() {
+                warn("press card", press_card(hwnd, x, y, false));
                 return Some(LRESULT(0));
             }
+            CONTROLLER.with(|t| t.hide());
             if let (Some(ControlHit::Playback(button)), Some(media)) = (hit, smtc::shared_snapshot().1) {
                 if button == ControlButton::Order && media.order.next().is_none() {
                     return Some(LRESULT(0));
                 }
                 SetCapture(hwnd);
+                if GetCapture() != hwnd { return Some(LRESULT(0)); }
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if mode.can_drag_folded() {
-                warn("press dock", press_dock(hwnd, x, y));
-            } else if mode.is_free() {
-                drag_card(hwnd);
             }
             Some(LRESULT(0))
         }
@@ -914,16 +1096,11 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 finish_resize(hwnd);
                 return Some(LRESULT(0));
             }
-            if let Some(press) = DOCK_PRESS.take() {
-                warn("final dock drag", move_dock(hwnd, press));
-                if DRAGGING.replace(false) {
-                    REFRESH_HZ.set(refresh_hz(hwnd));
-                    warn("save dock position", save_position(hwnd, true));
-                } else if CONFIG.with(|slot| slot.borrow().dock_mode == DockMode::Strip) {
-                    expand_on_click();
-                }
-                if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-                warn("dock release", redraw(hwnd));
+            if let Some(press) = CARD_PRESS.get() {
+                let result = release_card(hwnd, press, lparam);
+                if result.is_err() { clear_pointer(hwnd); }
+                warn("release card", result);
+                warn("card release redraw", redraw(hwnd));
                 return Some(LRESULT(0));
             }
             if let Some(pressed) = PRESS.take() {
@@ -956,10 +1133,6 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_CAPTURECHANGED => {
             finish_resize(hwnd);
-            if DOCK_PRESS.take().is_some() && DRAGGING.replace(false) {
-                let c = CONFIG.with(|slot| slot.borrow().clone());
-                warn("restore cancelled dock drag", position(hwnd, &c, false).and_then(|_| redraw(hwnd)));
-            }
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             Some(LRESULT(0))
         }

@@ -20,19 +20,7 @@ pub(crate) const PILL_HEIGHT: f32 = 36.0;
 pub(super) const ISLAND_COVER: f32 = 26.0;
 pub(super) const ISLAND_INSET: f32 = (PILL_HEIGHT - ISLAND_COVER) * 0.5;
 pub(super) const ISLAND_TEXT_GAP: f32 = 9.0;
-pub(super) const ISLAND_METER_INSET: f32 = 20.0;
 const STRIP_SIZE: (f32, f32) = (144.0, 8.0);
-const TOOL_SIDE: f32 = 24.0;
-
-pub(super) fn island_tool_space(c: &Config) -> f32 {
-    if c.toolbox_enabled() { TOOL_SIDE + 2.0 } else { 0.0 }
-}
-
-pub(super) fn island_text_width(c: &Config, has_media: bool) -> f32 {
-    let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;
-    let right = if has_media { ISLAND_METER_INSET + 7.0 + 8.0 } else { 14.0 };
-    island_width(c) - left - right - island_tool_space(c)
-}
 
 // Refreshed when the dock is positioned, including display and taskbar changes.
 thread_local! {
@@ -304,33 +292,16 @@ pub(super) fn favorite_rect(size: SIZE, s: f32, outer: f32) -> Option<RectF> {
 pub(crate) enum ControlHit {
     Playback(ControlButton),
     Favorite,
-    Toolbox,
+    IslandGrip,
 }
 
-// Both drawing and picking use the same client-pixel square. On the full card
-// the badge sits on the artwork, never in the transport or seek lanes.
-pub(super) fn toolbox_rect(c: &Config, m: f32, s: f32) -> Option<RectF> {
-    if !c.toolbox_enabled() { return None; }
-    let (right, top, scale) = if m < 0.30 && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
-        let plate = card_rect(c, m, s);
-        let z = s * island_scale_ratio(c, s);
-        (plate.right as f32 - 10.0 * z, (plate.top as f32 + plate.bottom as f32 - TOOL_SIDE * z) * 0.5, z)
-    } else if m > 0.60 {
-        let g = geometry(c, if c.dock_mode.is_mini() { 1.0 } else { m }, s);
-        let cover = if c.card_style == CardStyle::Portrait { portrait::COVER_SIZE } else { 72.0 };
-        let z = g.k * s;
-        (g.ox * s + (COVER_INSET + cover - 4.0) * z, g.oy * s + (COVER_INSET + 4.0) * z, z)
-    } else {
-        return None;
-    };
-    let side = TOOL_SIDE * scale;
-    Some(rect(right - side, top, right, top + side))
-}
-
-pub(crate) fn over_toolbox(c: &Config, m: f32, s: f32, x: i32, y: i32) -> bool {
-    if m > 0.15 && m < 0.90 { return false; }
-    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
-    toolbox_rect(c, m, s).is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
+// Client pixels. The 7 DIP resize edge follows display DPI even when the
+// taskbar caps the island scale, so keep at least 8 display DIP clear.
+pub(super) fn island_grip_rect(c: &Config, plate: RECT, s: f32) -> RectF {
+    let z = s * island_scale_ratio(c, s);
+    let right = plate.right as f32 - (10.0 * z).max(8.0 * s / card_scale(c));
+    let cy = (plate.top + plate.bottom) as f32 * 0.5;
+    rect(right - 16.0 * z, cy - 12.0 * z, right, cy + 12.0 * z)
 }
 
 pub(super) fn progress_track(c: &Config, size: SIZE, s: f32) -> RectF {
@@ -370,8 +341,11 @@ pub(crate) fn progress_rect(c: &Config, dpi: u32, m: f32) -> Option<RECT> {
 
 pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlHit> {
     let scale = effective_scale(c, dpi);
-    if over_toolbox(c, m, scale, x, y) {
-        return Some(ControlHit::Toolbox);
+    if m == 0.0 && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
+        let grip = island_grip_rect(c, card_rect(c, m, scale), scale);
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        return (x >= grip.left && x < grip.right && y >= grip.top && y < grip.bottom)
+            .then_some(ControlHit::IslandGrip);
     }
     if m < 0.90 {
         return None;
@@ -415,44 +389,25 @@ mod tests {
     use crate::config::MAX_CORNER_RADIUS;
 
     #[test]
-    fn toolbox_is_opt_in_and_never_moves_a_card_or_steals_a_seek() {
-        for dock_mode in DockMode::ALL {
+    fn folded_island_grip_clears_resize_edges_even_on_a_short_taskbar() {
+        for dock_mode in [DockMode::Island, DockMode::IslandTop] {
             for card_style in CardStyle::ALL {
-                let mut c = Config { dock_mode, card_style, bg_alpha: 0, width: MIN_WIDTH,
-                    island_width: MIN_ISLAND_WIDTH, card_scale: 0.75, island_scale: 1.25,
-                    corner_radius: MAX_CORNER_RADIUS, ..Config::default() };
-                for dpi in [96, 120, 144, 192] {
+                let c = Config { dock_mode, card_style, island_width: MIN_ISLAND_WIDTH,
+                    card_scale: 1.6, island_scale: 0.75, bg_alpha: 0, ..Default::default() };
+                for dpi in [96, 120, 192] {
+                    let old = TASKBAR_HEIGHT.replace(30);
                     let s = effective_scale(&c, dpi);
-                    for m in [0.0, 1.0] {
-                        c.enable_todo = false;
-                        c.enable_clipboard = false;
-                        let bounds = card_rect(&c, m, s);
-                        let track = progress_rect(&c, dpi, m);
-                        assert!(toolbox_rect(&c, m, s).is_none());
-                        assert_eq!(island_text_width(&c, true), 101.0);
-                        assert_eq!(island_text_width(&c, false), 122.0);
-                        for (todo, clips) in [(true, false), (false, true), (true, true)] {
-                            c.enable_todo = todo;
-                            c.enable_clipboard = clips;
-                            assert_eq!(card_rect(&c, m, s), bounds);
-                            assert_eq!(progress_rect(&c, dpi, m), track);
-                            let r = toolbox_rect(&c, m, s);
-                            if m == 0.0 && !matches!(dock_mode, DockMode::Island | DockMode::IslandTop) {
-                                assert!(r.is_none());
-                                continue;
-                            }
-                            let Some(r) = r else { panic!("missing toolbox") };
-                            let x = ((r.left + r.right) * 0.5) as i32;
-                            let y = ((r.top + r.bottom) * 0.5) as i32;
-                            assert!(contains(&c, m, s, x, y));
-                            assert!(matches!(hit_test(&c, dpi, m, x, y), Some(ControlHit::Toolbox)));
-                            assert!(!over_toolbox(&c, m, s, r.right.ceil() as i32, y));
-                            assert!(track.is_none_or(|bar| r.bottom <= bar.top as f32));
-                            c.enable_todo = false;
-                            c.enable_clipboard = false;
-                            assert!(!matches!(hit_test(&c, dpi, m, x, y), Some(ControlHit::Toolbox)));
-                        }
-                    }
+                    let card = card_rect(&c, 0.0, s);
+                    let grip = island_grip_rect(&c, card, s);
+                    let zone = (7.0 * dpi as f32 / 96.0).round();
+                    assert!(grip.left >= card.left as f32 + zone && grip.right <= card.right as f32 - zone);
+                    let x = ((grip.left + grip.right) * 0.5) as i32;
+                    let y = ((grip.top + grip.bottom) * 0.5) as i32;
+                    assert!(contains(&c, 0.0, s, x, y));
+                    assert!(matches!(hit_test(&c, dpi, 0.0, x, y), Some(ControlHit::IslandGrip)));
+                    assert!(hit_test(&c, dpi, 0.0, grip.right.ceil() as i32, y).is_none());
+                    assert!(hit_test(&c, dpi, 0.1, x, y).is_none());
+                    TASKBAR_HEIGHT.set(old);
                 }
             }
         }

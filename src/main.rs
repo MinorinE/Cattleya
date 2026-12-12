@@ -245,19 +245,10 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
 // Called only for persisted settings. Drafts must never start listening, clear
 // pinned entries, trim the history, or open a user's todo file.
 unsafe fn apply_toolbox(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let changed = CONFIG.with(|slot| {
-        let mut shown = slot.borrow_mut();
-        let changed = shown.toolbox_enabled() != c.toolbox_enabled();
-        shown.copy_toolbox_from(c);
-        changed
-    });
-    let result = toolbox::CONTROLLER.with(|t| {
+    CONFIG.with(|slot| slot.borrow_mut().copy_toolbox_from(c));
+    toolbox::CONTROLLER.with(|t| {
         t.configure(hwnd, c.enable_todo, c.enable_clipboard, c.clipboard_limit)
-    });
-    if changed {
-        warn("toolbox icon", redraw(hwnd));
-    }
-    result
+    })
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
@@ -289,6 +280,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
     let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player;
+    if geometry { toolbox::CONTROLLER.with(|t| t.hide()); }
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
         interaction::discard_pointer(hwnd);
     }
@@ -379,6 +371,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DPICHANGED => {
+            toolbox::CONTROLLER.with(|t| t.hide());
             if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
                 if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
@@ -394,6 +387,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            toolbox::CONTROLLER.with(|t| t.hide());
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
