@@ -165,9 +165,11 @@ impl Cache {
         let portrait = c.card_style == CardStyle::Portrait;
         let island_s = s * island_scale_ratio(c, s);
         if island && ac > 0.001 {
-            let lyric = self.caption.as_ref().filter(|_| c.enable_lyrics && c.lyrics_in_island);
-            let title = lyric.map_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()),
-                |line| line.line.text.as_ref());
+            let lyric = match &self.caption {
+                Some(super::Caption::Line { line, .. }) if c.enable_lyrics && c.lyrics_in_island => Some(line.text.as_ref()),
+                _ => None,
+            };
+            let title = lyric.unwrap_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()));
             let artist = media.filter(|_| lyric.is_none()).map(|m| m.artist.as_str())
                 .filter(|name| !name.trim().is_empty());
             let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;

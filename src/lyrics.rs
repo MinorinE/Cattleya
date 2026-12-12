@@ -28,10 +28,15 @@ pub(crate) struct LyricLine {
 type Lines = Arc<[LyricLine]>;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub(crate) struct Caption {
-    pub(crate) line: LyricLine,
-    pub(crate) next: Option<Arc<str>>,
+pub(crate) enum Caption {
+    Line { line: LyricLine, next: Option<Arc<str>> },
+    Notice(&'static str),
 }
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Miss { NoMatch, Temporary }
+
+type Lookup = Result<Lines, Miss>;
 
 fn stamp(s: &str) -> Option<i64> {
     let (min, rest) = s.split_once(':')?;
@@ -123,7 +128,7 @@ impl Track {
 
 struct Entry {
     track: Track,
-    lines: Option<Lines>,
+    result: Lookup,
     stored: Instant,
 }
 
@@ -131,7 +136,7 @@ struct Entry {
 pub(crate) struct Lyrics {
     selected: Option<Track>,
     track_id: Option<u64>,
-    lines: Option<Lines>,
+    result: Option<Lookup>,
     cache: VecDeque<Entry>,
     worker: Option<Arc<Mailbox>>,
 }
@@ -144,15 +149,15 @@ impl Lyrics {
         let selected = media.and_then(Track::from_media);
         if self.selected == selected { return; }
         self.selected = selected;
-        self.lines = None;
+        self.result = None;
         if let Some(worker) = &self.worker {
             worker.cancel();
         }
         let Some(track) = &self.selected else { return };
         if let Some(i) = self.cache.iter().position(|entry| entry.track == *track) {
             if let Some(entry) = self.cache.remove(i) {
-                if entry.lines.is_some() || entry.stored.elapsed() < NEGATIVE_TTL {
-                    self.lines = entry.lines.clone();
+                if entry.result.is_ok() || entry.stored.elapsed() < NEGATIVE_TTL {
+                    self.result = Some(entry.result.clone());
                     self.cache.push_front(entry);
                     return;
                 }
@@ -165,7 +170,8 @@ impl Lyrics {
             if std::thread::Builder::new().name("lyrics".into()).spawn(move || {
                 thread.run(target);
             }).is_err() {
-                self.selected = None;
+                self.result = Some(Err(Miss::Temporary));
+                crate::log(format_args!("lyrics: worker_unavailable"));
                 return;
             }
             self.worker = Some(worker);
@@ -178,26 +184,31 @@ impl Lyrics {
             return false;
         };
         if Some(&entry.track) != self.selected.as_ref() { return false; }
-        self.lines = entry.lines.clone();
+        self.result = Some(entry.result.clone());
         if self.cache.len() == CACHE_LIMIT { self.cache.pop_back(); }
         self.cache.push_front(entry);
-        self.lines.is_some()
+        // A miss also replaces the loading label, even when the UI is idle.
+        true
+    }
+
+    fn lines(&self) -> Option<&[LyricLine]> {
+        self.result.as_ref()?.as_deref().ok()
     }
 
     pub(crate) fn current_line(&self, pos_ms: i64) -> Option<LyricLine> {
-        let lines = self.lines.as_deref()?;
+        let lines = self.lines()?;
         let i = lines.partition_point(|l| l.at_ms <= pos_ms);
         lines.get(i.checked_sub(1)?).filter(|l| !l.text.is_empty()).cloned()
     }
 
     pub(crate) fn next_line(&self, pos_ms: i64) -> Option<LyricLine> {
-        let lines = self.lines.as_deref()?;
+        let lines = self.lines()?;
         let i = lines.partition_point(|l| l.at_ms <= pos_ms);
         lines[i..].iter().find(|l| !l.text.is_empty()).cloned()
     }
 
     pub(crate) fn next_change_ms(&self, pos_ms: i64) -> Option<i64> {
-        let lines = self.lines.as_deref()?;
+        let lines = self.lines()?;
         lines.get(lines.partition_point(|l| l.at_ms <= pos_ms)).map(|l| l.at_ms)
     }
 
@@ -205,18 +216,32 @@ impl Lyrics {
     // caption from the old track with that newer clock, even for one frame.
     pub(crate) fn sample(&self, media: &MediaSnapshot, now: Instant, deep: bool,
         preview: Option<f32>) -> (Option<Caption>, Option<Instant>) {
-        let Some(t) = media.timeline.filter(|t| media.advancing()
-            && t.track_id == media.track_id && self.track_id == Some(media.track_id))
-        else { return (None, None) };
+        // Only L3 has a status row. The island always falls back to the title.
+        let hint = |text: &'static str| deep.then_some(Caption::Notice(text));
+        if media.status != "Playing" || media.timeline.is_some_and(|t| t.frozen) { return (None, None); }
+        let Some(t) = media.timeline.filter(|t| t.end_ms > t.start_ms && t.track_id == media.track_id)
+        else { return (hint("暂无可用播放进度"), None) };
+        if self.track_id != Some(media.track_id) { return (None, None); }
+        match &self.result {
+            None if self.selected.is_none() => return (hint("当前曲目信息不可用"), None),
+            None => return (hint("正在查找同步歌词…"), None),
+            Some(Err(Miss::NoMatch)) => return (hint("未找到匹配的同步歌词"), None),
+            Some(Err(Miss::Temporary)) => return (hint("歌词查询暂时失败"), None),
+            Some(Ok(_)) => {}
+        }
         let duration = t.end_ms.saturating_sub(t.start_ms);
         let base = t.position_ms.saturating_sub(t.start_ms);
         let elapsed = now.saturating_duration_since(t.captured_at).as_millis() as i64;
         let pos = preview.map_or_else(|| base.saturating_add(elapsed).clamp(0, duration),
             |p| (f64::from(p.clamp(0.0, 1.0)) * duration as f64).round() as i64);
-        let caption = self.current_line(pos).map(|line| Caption {
+        let caption = self.current_line(pos).map(|line| Caption::Line {
             line,
             next: if deep { self.next_line(pos).map(|l| l.text) } else { None },
-        });
+        }).or_else(|| hint(if self.lines().and_then(|l| l.first()).is_some_and(|line| line.at_ms > pos) {
+            "等待首句歌词"
+        } else {
+            "当前时段暂无歌词"
+        }));
         let deadline = self.next_change_ms(pos)
             .filter(|&at| preview.is_none() && at <= duration)
             .and_then(|at| t.captured_at.checked_add(Duration::from_millis(at.saturating_sub(base) as u64)));
@@ -233,7 +258,7 @@ impl Lyrics {
             worker.wake.notify_one();
         }
         self.selected = None;
-        self.lines = None;
+        self.result = None;
         self.cache.clear();
         self.cache.shrink_to_fit();
     }
@@ -300,46 +325,53 @@ impl Mailbox {
             let Some((_, track)) = state.pending.take() else { continue };
             let generation = state.generation;
             drop(state);
-            let lines = lookup(&track, &mut throttle, || self.current(generation));
+            let result = lookup(&track, &mut throttle, || self.current(generation));
             let mut state = self.lock();
             if state.stopped || generation != state.generation { continue; }
-            state.ready = Some(Entry { track, lines, stored: Instant::now() });
+            let category = match &result {
+                Ok(_) => "ready",
+                Err(Miss::NoMatch) => "no_synced_match",
+                Err(Miss::Temporary) => "temporary_failure",
+            };
+            state.ready = Some(Entry { track, result, stored: Instant::now() });
             unsafe {
                 let _ = PostMessageW(HWND(target as *mut c_void), WM_LYRICS_READY, WPARAM(0), LPARAM(0));
             }
+            drop(state);
+            crate::log(format_args!("lyrics: {category}"));
         }
     }
 }
 
-fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Option<Lines> {
+fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Lookup {
     let path = track.cache_path();
     if let Some(file) = path.as_ref().and_then(|p| std::fs::File::open(p).ok()) {
         let mut text = String::new();
         if file.take(MAX_LRC as u64 + 1).read_to_string(&mut text).is_ok() {
-            if let Some(lines) = parse_lrc(&text) { return Some(lines); }
+            if let Some(lines) = parse_lrc(&text) { return Ok(lines); }
         }
     }
-    if !current() || Instant::now() < *throttle { return None; }
+    if !current() || Instant::now() < *throttle { return Err(Miss::Temporary); }
     let query = format!("track_name={}&artist_name={}", encode(&track.title), encode(&track.artist));
     let paths = [
         format!("/api/get?{query}&duration={}", track.seconds),
         format!("/api/search?{query}"),
     ];
     for path_and_query in paths {
-        if !current() { return None; }
-        let body = download(&path_and_query, throttle, &current)?;
-        if !current() { return None; }
-        if let Some((text, lines)) = response(&body, track) {
+        if !current() { return Err(Miss::Temporary); }
+        let body = download(&path_and_query, throttle, &current).ok_or(Miss::Temporary)?;
+        if !current() { return Err(Miss::Temporary); }
+        if let Some((text, lines)) = response(&body, track)? {
             if let Some(path) = &path {
                 if current() { let _ = config::write_atomic(path, &text, true); }
             }
-            return Some(lines);
+            return Ok(lines);
         }
         if path_and_query.starts_with("/api/get?") {
             std::thread::sleep(Duration::from_millis(230));
         }
     }
-    None
+    Err(Miss::NoMatch)
 }
 
 fn encode(s: &str) -> String {
@@ -359,20 +391,24 @@ fn encode(s: &str) -> String {
 
 // LRCLIB v1 returns a flat record (/get) or an array of those records (/search).
 // Parse quoted fields, not substring matches inside plainLyrics or YAML.
-fn response(body: &str, track: &Track) -> Option<(String, Lines)> {
+fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> {
+    use Miss::Temporary;
     let mut src = body.trim();
     let array = src.starts_with('[');
-    if array { src = src[1..].trim_start(); }
+    if array {
+        src = src[1..].trim_start();
+        if src == "]" { return Ok(None); }
+    }
     let mut best = None;
     let mut closest = f64::INFINITY;
     loop {
-        src = src.strip_prefix('{')?.trim_start();
+        src = src.strip_prefix('{').ok_or(Temporary)?.trim_start();
         let (mut name, mut artist, mut duration, mut lrc) = (None, None, None, None);
         loop {
-            let field = string(&mut src)?;
-            src = src.trim_start().strip_prefix(':')?.trim_start();
+            let field = string(&mut src).ok_or(Temporary)?;
+            src = src.trim_start().strip_prefix(':').ok_or(Temporary)?.trim_start();
             if src.starts_with('"') {
-                let value = string(&mut src)?;
+                let value = string(&mut src).ok_or(Temporary)?;
                 match field.as_str() {
                     "trackName" => name = Some(value),
                     "artistName" => artist = Some(value),
@@ -380,11 +416,11 @@ fn response(body: &str, track: &Track) -> Option<(String, Lines)> {
                     _ => {}
                 }
             } else {
-                let n = src.find([',', '}'])?;
+                let n = src.find([',', '}']).ok_or(Temporary)?;
                 let atom = src[..n].trim();
                 if field == "duration" { duration = atom.parse::<f64>().ok(); }
                 if !matches!(atom, "true" | "false" | "null") && !atom.parse::<f64>().is_ok_and(f64::is_finite) {
-                    return None;
+                    return Err(Temporary);
                 }
                 src = &src[n..];
             }
@@ -393,7 +429,7 @@ fn response(body: &str, track: &Track) -> Option<(String, Lines)> {
                 src = rest.trim_start();
                 break;
             }
-            src = src.strip_prefix(',')?.trim_start();
+            src = src.strip_prefix(',').ok_or(Temporary)?.trim_start();
         }
         if let (Some(title), Some(artist), Some(duration), Some(lrc)) = (name, artist, duration, lrc) {
             let delta = (duration - track.seconds as f64).abs();
@@ -407,9 +443,9 @@ fn response(body: &str, track: &Track) -> Option<(String, Lines)> {
                 }
             }
         }
-        if (!array && src.is_empty()) || (array && src == "]") { return best; }
-        if !array { return None; }
-        src = src.strip_prefix(',')?.trim_start();
+        if (!array && src.is_empty()) || (array && src == "]") { return Ok(best); }
+        if !array { return Err(Temporary); }
+        src = src.strip_prefix(',').ok_or(Temporary)?.trim_start();
     }
 }
 
@@ -509,7 +545,7 @@ fn download(path: &str, throttle: &mut Instant, current: &dyn Fn() -> bool) -> O
             &mut size, null_mut()) == 0 { return None; }
         match code {
             200 => {}
-            404 => return Some(String::new()),
+            404 => return Some("[]".to_owned()), // a normal miss, still try search
             429 | 503 => {
                 let seconds = req.header("Retry-After").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(60);
                 *throttle = Instant::now() + Duration::from_secs(u64::from(seconds) + 1);
@@ -572,7 +608,7 @@ mod tests {
     #[test]
     fn binary_search_and_wakes_cover_intro_breaks_seeks_and_end() {
         let mut engine = Lyrics::default();
-        engine.lines = parse_lrc("[offset:100]\n[00:01.20]first\n[00:03.100]\n[00:04.100]last");
+        engine.result = parse_lrc("[offset:100]\n[00:01.20]first\n[00:03.100]\n[00:04.100]last").map(Ok);
         for (pos, expected, change) in [
             (-1, None, Some(1100)), (1099, None, Some(1100)),
             (1100, Some("first"), Some(3000)), (3000, None, Some(4000)),
@@ -596,11 +632,11 @@ mod tests {
             {"artistName":"B","trackName":"A \u661f","duration":118.1,"lyricsfile":"\"syncedLyrics\": }",
               "syncedLyrics":"[00:01.12]A\uD83D\uDE00\n[00:01.12]\u4e2d"}
         ]"#;
-        let Some((_, lines)) = response(data, &track) else { panic!("expected matching record") };
+        let Ok(Some((_, lines))) = response(data, &track) else { panic!("expected matching record") };
         assert_eq!(lines[0].text.as_ref(), "A😀");
         assert_eq!(lines[0].translation.as_deref(), Some("中"));
-        assert!(response(&data.replace("118.1", "140").replace("119", "115"), &track).is_none());
-        assert!(response(r#"{"syncedLyrics":"\ud800"}"#, &track).is_none());
+        assert_eq!(response(&data.replace("118.1", "140").replace("119", "115"), &track), Ok(None));
+        assert_eq!(response(r#"{"syncedLyrics":"\ud800"}"#, &track), Err(Miss::Temporary));
         assert_eq!(encode("A +&星"), "A%20%2B%26%E6%98%9F");
     }
 
@@ -634,22 +670,22 @@ mod tests {
         engine.worker = Some(worker.clone());
         engine.selected = Some(last);
         worker.lock().ready = Some(Entry {
-            track: first, lines: parse_lrc("[00:00.00]old"), stored: Instant::now(),
+            track: first, result: parse_lrc("[00:00.00]old").ok_or(Miss::NoMatch), stored: Instant::now(),
         });
         assert!(!engine.take_ready());
-        assert!(engine.lines.is_none());
+        assert!(engine.result.is_none());
         for seconds in 1..=35 {
             let track = Track { seconds, ..test_track() };
             engine.selected = Some(track.clone());
             worker.lock().ready = Some(Entry {
-                track, lines: parse_lrc("[00:00.00]new"), stored: Instant::now(),
+                track, result: parse_lrc("[00:00.00]new").ok_or(Miss::NoMatch), stored: Instant::now(),
             });
             assert!(engine.take_ready());
         }
         assert_eq!(engine.cache.len(), CACHE_LIMIT);
         assert_eq!(engine.cache.back().map(|e| e.track.seconds), Some(6));
         engine.clear_and_shrink();
-        assert!(engine.worker.is_none() && engine.lines.is_none() && engine.selected.is_none());
+        assert!(engine.worker.is_none() && engine.result.is_none() && engine.selected.is_none());
         assert_eq!(engine.cache.capacity(), 0);
         let state = worker.lock();
         assert!(state.pending.is_none() && state.ready.is_none() && state.stopped);
@@ -665,16 +701,19 @@ mod tests {
         engine.sync(HWND::default(), Some(&song));
         assert!(engine.worker.is_none());
         let timed = parse_lrc("[00:00.500]A\n[00:01.000]\n[00:01.50]B");
-        engine.cache.push_front(Entry { track: test_track(), lines: timed, stored: start });
+        engine.cache.push_front(Entry { track: test_track(), result: timed.ok_or(Miss::NoMatch), stored: start });
         song.status = "Playing";
         engine.sync(HWND::default(), Some(&song));
-        assert_eq!(engine.sample(&song, at(0), true, None), (None, Some(at(377))));
+        assert_eq!(engine.sample(&song, at(0), true, None),
+            (Some(Caption::Notice("等待首句歌词")), Some(at(377))));
+        assert_eq!(engine.sample(&song, at(0), false, None), (None, Some(at(377))));
         let (line, wake) = engine.sample(&song, at(377), true, None);
-        assert_eq!(line.and_then(|l| l.next).as_deref(), Some("B"));
+        assert!(matches!(line, Some(Caption::Line { next: Some(text), .. }) if text.as_ref() == "B"));
         assert_eq!(wake, Some(at(877)));
-        assert_eq!(engine.sample(&song, at(877), true, None), (None, Some(at(1377))));
+        assert_eq!(engine.sample(&song, at(877), true, None),
+            (Some(Caption::Notice("当前时段暂无歌词")), Some(at(1377))));
         let (line, wake) = engine.sample(&song, at(410), false, Some(0.5));
-        assert_eq!(line.map(|l| l.line.at_ms), Some(1500));
+        assert!(matches!(line, Some(Caption::Line { line, .. }) if line.at_ms == 1500));
         assert!(wake.is_none());
         song.track_id += 1;
         if let Some(t) = &mut song.timeline { t.track_id = song.track_id; }
@@ -690,13 +729,52 @@ mod tests {
     }
 
     #[test]
+    fn no_synced_version_is_not_a_network_or_format_failure() {
+        let track = test_track();
+        for data in ["[]", "[  ]", r#"[{"syncedLyrics":null,"duration":118}]"#] {
+            assert_eq!(response(data, &track), Ok(None));
+        }
+        for data in ["", "<html>", "[", "{", r#"{"syncedLyrics":"truncated"#] {
+            assert_eq!(response(data, &track), Err(Miss::Temporary));
+        }
+    }
+
+    #[test]
+    fn deep_only_diagnostics_settle_without_polling_or_repeating_requests() {
+        let mut engine = Lyrics::default();
+        let mut song = test_media();
+        let now = Instant::now();
+        let saved = song.timeline.take();
+        engine.sync(HWND::default(), Some(&song));
+        assert_eq!(engine.sample(&song, now, true, None), (Some(Caption::Notice("暂无可用播放进度")), None));
+        assert_eq!(engine.sample(&song, now, false, None), (None, None));
+        assert!(engine.worker.is_none());
+        song.timeline = saved;
+        let worker = Arc::new(Mailbox::default()); // No network or worker thread in this test.
+        engine.worker = Some(worker.clone());
+        engine.sync(HWND::default(), Some(&song));
+        assert_eq!(engine.sample(&song, now, true, None), (Some(Caption::Notice("正在查找同步歌词…")), None));
+        assert!(worker.lock().pending.take().is_some());
+        for (error, text) in [(Miss::NoMatch, "未找到匹配的同步歌词"), (Miss::Temporary, "歌词查询暂时失败")] {
+            worker.lock().ready = Some(Entry { track: test_track(), result: Err(error), stored: now });
+            assert!(engine.take_ready());
+            engine.sync(HWND::default(), Some(&song));
+            assert!(worker.lock().pending.is_none());
+            assert_eq!(engine.sample(&song, now, true, None), (Some(Caption::Notice(text)), None));
+            assert_eq!(engine.sample(&song, now, false, None), (None, None));
+        }
+    }
+
+    #[test]
     fn memory_and_negative_hits_never_start_a_request() {
         let mut engine = Lyrics::default();
         for lines in [parse_lrc("[00:01.00]X"), None] {
-            engine.cache.push_front(Entry { track: test_track(), lines: lines.clone(), stored: Instant::now() });
+            engine.cache.push_front(Entry {
+                track: test_track(), result: lines.clone().ok_or(Miss::NoMatch), stored: Instant::now(),
+            });
             engine.sync(HWND::default(), Some(&test_media()));
             assert!(engine.worker.is_none());
-            assert_eq!(engine.lines, lines);
+            assert_eq!(engine.lines(), lines.as_deref());
             engine.clear_and_shrink();
         }
     }

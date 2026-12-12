@@ -5,7 +5,7 @@ use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
 use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
-use super::{Cache, ThemePalette};
+use super::{Cache, Caption, ThemePalette};
 use crate::{clipboard::Clip, config::Config, smtc::MediaSnapshot, todo::TodoItem};
 use windows::core::Result;
 use windows::Win32::Foundation::RECT;
@@ -481,15 +481,21 @@ impl Cache {
             surf.draw_card_mask(&glyph, r.left, r.top, r, color, a.text_alpha, c.bg_alpha == 0);
         }
         if let Some(caption) = lines {
-            let translation = caption.line.translation.as_deref()
-                .filter(|_| c.lyrics_translation && space >= 44.0 * s);
+            let (primary, translation, next) = match caption {
+                Caption::Line { line, next } => (
+                    (Some(line.text.as_ref()), &fonts.title, 24.0, 14.5, t.fg, 1.0),
+                    line.translation.as_deref().filter(|_| c.lyrics_translation && space >= 44.0 * s),
+                    next.as_deref(),
+                ),
+                Caption::Notice(text) => ((Some(*text), &fonts.artist, 24.0, 12.5, t.mut_fg, 0.9), None, None),
+            };
             let height = if translation.is_some() { 44.0 * s } else { 24.0 * s };
-            let next = caption.next.as_deref().filter(|_| space >= height + 18.0 * s);
+            let next = next.filter(|_| space >= height + 18.0 * s);
             let height = height + if next.is_some() { 18.0 * s } else { 0.0 };
             let mut top = g.lyrics.top + (space - height) * 0.5;
             let width = g.lyrics.right - g.lyrics.left;
             let rows = [
-                (Some(caption.line.text.as_ref()), &fonts.title, 24.0, 14.5, t.fg, 1.0),
+                primary,
                 (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
                 (next, &fonts.artist, 18.0, 11.5, t.mut_fg, 0.58),
             ];

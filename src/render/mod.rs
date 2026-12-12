@@ -103,7 +103,7 @@ impl Cache {
     fn update_caption(&mut self, caption: Option<Caption>, now: Instant) -> bool {
         if self.caption != caption {
             self.caption = caption;
-            self.caption_start = self.caption.as_ref().map(|_| now);
+            self.caption_start = matches!(self.caption, Some(Caption::Line { .. })).then_some(now);
             self.lyric_masks = Default::default();
             self.island_title = None;
             self.clear_static_base();
@@ -524,7 +524,7 @@ mod tests {
             }
             Ok(surface.pixels().to_vec())
         };
-        let line = Some(Caption {
+        let line = Some(Caption::Line {
             line: crate::lyrics::LyricLine {
                 at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()),
             },
@@ -546,6 +546,10 @@ mod tests {
             assert!(!r.cache.update_caption(None, at));
             assert!(draw(&mut r, &c, 0.0)? == title);
         }
+        let no_lyrics = draw(&mut r, &c, 1.0)?;
+        assert!(!r.cache.update_caption(Some(Caption::Notice("Checking lyrics")), at));
+        assert!(draw(&mut r, &c, 1.0)? != no_lyrics);
+        assert!(r.cache.lyric_masks[0].is_some() && r.cache.lyric_masks[1].is_none());
         r.cache.update_caption(line.clone(), at);
         r.cache.update_caption(line, at + Duration::from_millis(140));
         let bilingual = draw(&mut r, &c, 1.0)?;
