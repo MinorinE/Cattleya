@@ -1,6 +1,6 @@
 //! Native EDIT controls, input dispatch and settings draft reconciliation.
 use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS}, Hit, Motion, Page, Ui};
-use crate::{config::Config, render::Dib, win32::{mouse_xy, track_mouse_leave}};
+use crate::{config::{Config, DockMode}, render::Dib, win32::{mouse_xy, track_mouse_leave}};
 use std::time::{Duration, Instant};
 use windows::{
     core::{w, Error, Result, HSTRING},
