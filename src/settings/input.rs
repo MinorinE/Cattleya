@@ -681,6 +681,21 @@ mod tests {
     }
 
     #[test]
+    fn external_font_and_hotkey_refresh_their_native_edits_without_losing_drafts() {
+        for (key, value) in [(CjkFamily, "Yu Gothic UI"), (FavoriteHotkey, "Ctrl+F11")] {
+            let mut u = Ui::new(Config::default());
+            let mut external = u.base.clone();
+            u.editing = Some(key);
+            assert!(key.assign(&mut external, value).is_ok());
+            assert_eq!(u.merge_external(&external, Instant::now()), (true, Some((key, value.into()))));
+            assert_eq!(key.value(&u.draft), value);
+            u.set(key, String::new());
+            assert_eq!(u.merge_external(&Config::default(), Instant::now()).1, None);
+            assert!(u.value(key).is_empty());
+        }
+    }
+
+    #[test]
     fn external_merge_refreshes_clean_editor_and_preserves_invalid_raw_draft() {
         let mut u = Ui::new(Config::default());
         let mut external = u.base.clone();

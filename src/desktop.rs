@@ -23,11 +23,143 @@ use windows::{
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_F1,
+                VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+            },
             Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIF_MESSAGE, NIF_ICON, NIF_TIP},
             WindowsAndMessaging::*,
         },
     },
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Hotkey {
+    modifiers: Vec<VIRTUAL_KEY>,
+    key: VIRTUAL_KEY,
+}
+
+pub(crate) fn parse_hotkey(spec: &str) -> Option<Hotkey> {
+    let mut parts = spec.split('+').map(str::trim);
+    let name = parts.next_back()?;
+    let key = match name.as_bytes() {
+        [ch] if ch.is_ascii_alphanumeric() => VIRTUAL_KEY(u16::from(ch.to_ascii_uppercase())),
+        [b'f' | b'F', n @ b'1'..=b'9'] => VIRTUAL_KEY(VK_F1.0 + u16::from(*n - b'1')),
+        [b'f' | b'F', b'1', n @ b'0'..=b'2'] => VIRTUAL_KEY(VK_F1.0 + 9 + u16::from(*n - b'0')),
+        _ if name.eq_ignore_ascii_case("space") => VK_SPACE,
+        _ => return None,
+    };
+    let mut modifiers = Vec::with_capacity(4);
+    for part in parts {
+        let vk = if part.eq_ignore_ascii_case("ctrl") {
+            VK_CONTROL
+        } else if part.eq_ignore_ascii_case("alt") {
+            VK_MENU
+        } else if part.eq_ignore_ascii_case("shift") {
+            VK_SHIFT
+        } else if part.eq_ignore_ascii_case("win") {
+            VK_LWIN
+        } else {
+            return None;
+        };
+        if modifiers.contains(&vk) { return None; }
+        modifiers.push(vk);
+    }
+    // Never type a bare character into whichever app happens to have focus.
+    if modifiers.is_empty() { return None; }
+    Some(Hotkey { modifiers, key })
+}
+
+fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut key = KEYBDINPUT { wVk: vk, ..Default::default() };
+    if up { key.dwFlags = KEYEVENTF_KEYUP; }
+    if vk == VK_LWIN { key.dwFlags |= KEYEVENTF_EXTENDEDKEY; }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } }
+}
+
+impl Hotkey {
+    fn dispatch(&self, mut send: impl FnMut(&[INPUT]) -> usize) -> bool {
+        let keys = self.modifiers.iter().copied().chain([self.key]);
+        let events: Vec<_> = keys.clone().map(|vk| key_event(vk, false))
+            .chain(keys.rev().map(|vk| key_event(vk, true)))
+            .collect();
+        let sent = send(&events);
+        if sent == events.len() { return true; }
+        if sent > 0 {
+            // A short write may end mid-chord. Only release keys still down;
+            // never retry a missed key-down and accidentally trigger the action.
+            let held = sent.min(events.len() - sent);
+            send(&events[events.len() - held..]);
+        }
+        false
+    }
+}
+
+pub(crate) unsafe fn send_hotkey(spec: &str) -> bool {
+    let Some(hotkey) = parse_hotkey(spec) else { return false; };
+    // Avoid releasing the user's keys or triggering a different combination.
+    for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, hotkey.key] {
+        if GetAsyncKeyState(i32::from(key.0)) < 0 { return false; }
+    }
+    hotkey.dispatch(|events| SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize)
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn parses_case_whitespace_digits_and_function_keys() {
+        assert_eq!(parse_hotkey("  cTrL + Alt + l "), Some(Hotkey {
+            modifiers: vec![VK_CONTROL, VK_MENU], key: VIRTUAL_KEY(b'L' as u16),
+        }));
+        assert_eq!(parse_hotkey("win + SHIFT + 0"), Some(Hotkey {
+            modifiers: vec![VK_LWIN, VK_SHIFT], key: VIRTUAL_KEY(b'0' as u16),
+        }));
+        for n in 1..=12 {
+            let chord = parse_hotkey(&format!("Ctrl+f{n}"));
+            assert_eq!(chord.map(|v| v.key), Some(VIRTUAL_KEY(VK_F1.0 + n - 1)));
+        }
+        assert_eq!(parse_hotkey("ALT+Space").map(|v| v.key), Some(VK_SPACE));
+    }
+
+    #[test]
+    fn rejects_disabled_incomplete_or_ambiguous_chords() {
+        for spec in ["", " ", "Ctrl", "Ctrl+", "L", "+L", "Ctrl++L", "Ctrl+L+X",
+            "Ctrl+ctrl+L", "Ctrl+Alt", "Meta+A", "Alt+F0", "Win+F13", "Alt+F01", "Alt+中"] {
+            assert!(parse_hotkey(spec).is_none(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn sends_one_balanced_chord_and_releases_only_unmatched_downs_on_short_write() {
+        let Some(chord) = parse_hotkey("Ctrl+Alt+L") else { panic!("invalid default hotkey") };
+        let key = VIRTUAL_KEY(b'L' as u16);
+        let expected = [(VK_CONTROL, false), (VK_MENU, false), (key, false),
+            (key, true), (VK_MENU, true), (VK_CONTROL, true)];
+        for (sent, held) in [0, 1, 2, 3, 2, 1, 0].into_iter().enumerate() {
+            let mut calls = 0;
+            let ok = chord.dispatch(|events| {
+                let actual: Vec<_> = events.iter().map(|e| {
+                    assert_eq!(e.r#type, INPUT_KEYBOARD);
+                    let k = unsafe { e.Anonymous.ki };
+                    (k.wVk, k.dwFlags == KEYEVENTF_KEYUP)
+                }).collect();
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(actual.as_slice(), &expected[..]);
+                    sent
+                } else {
+                    assert_eq!(actual.as_slice(), &expected[expected.len() - held..]);
+                    events.len()
+                }
+            });
+            assert_eq!(ok, sent == expected.len());
+            assert_eq!(calls, if held == 0 { 1 } else { 2 });
+        }
+    }
+}
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: PCWSTR = w!("Cattleya");

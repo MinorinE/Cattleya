@@ -6,7 +6,7 @@ use super::layout::{
     ISLAND_COVER, ISLAND_INSET, ISLAND_TEXT_GAP,
 };
 use super::surface::{lerp_rgb, rect, RectF, Surface};
-use super::text::{rasterize_layout, Fonts};
+use super::text::{rasterize_layout, Fonts, TextStyle};
 use super::theme::ThemePalette;
 use super::{mini, modules, portrait, Cache, GlyphMask, ModuleView, TitleMask};
 use crate::config::{CardStyle, Config, DockMode};
@@ -15,7 +15,7 @@ use windows::core::Result;
 use windows::Win32::Foundation::{RECT, SIZE};
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_LINE_METRICS, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
-    IDWriteFactory2, IDWriteTextFormat,
+    IDWriteFactory2,
 };
 
 pub(super) const CONTROL_ORDER: [ControlButton; 4] = [
@@ -31,14 +31,14 @@ fn island_text_inset(has_media: bool) -> f32 {
 
 unsafe fn island_line(
     cached: &mut Option<(String, f32, f32, GlyphMask)>,
-    write: &IDWriteFactory2, format: &IDWriteTextFormat, text: &str, width: f32, em: f32,
+    write: &IDWriteFactory2, format: &TextStyle, text: &str, width: f32, em: f32,
 ) -> Result<()> {
     let height = 1.30 * em;
     if cached.as_ref().is_some_and(|(old, h, w, _)| old == text && *h == height && *w == width) {
         return Ok(());
     }
     let units: Vec<_> = text.encode_utf16().collect();
-    let layout = write.CreateTextLayout(&units, format, width, height)?;
+    let layout = format.layout(write, &units, width, height)?;
     if !units.is_empty() {
         layout.SetFontSize(em, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
     }
@@ -86,7 +86,7 @@ impl Cache {
                 mask
             } else {
                 let units: Vec<_> = label.encode_utf16().collect();
-                let layout = write.CreateTextLayout(&units, &fonts.title, w, h)?;
+                let layout = fonts.title.layout(write, &units, w, h)?;
                 layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
                 layout.SetFontSize(11.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
                 slot.insert(rasterize_layout(write, &layout, w, h)?)
@@ -441,7 +441,7 @@ impl Cache {
             .is_some_and(|t| !t.portrait && t.text == title && t.room == room && t.height == title_h)
         {
             let text: Vec<_> = title.encode_utf16().collect();
-            let layout = write.CreateTextLayout(&text, &fonts.title, room, title_h)?;
+            let layout = fonts.title.layout(write, &text, room, title_h)?;
             let mut metrics = DWRITE_TEXT_METRICS::default();
             layout.GetMetrics(&mut metrics)?;
             let mut lines = [DWRITE_LINE_METRICS::default()];
@@ -496,7 +496,7 @@ impl Cache {
                 surf.fill_circle(px, py, 2.0 * s, rgb, lerp(0.45, 0.95, k));
             }
         }
-        // SMTC exposes neither the favorite state nor a command to change it.
+        // This sends the player's hotkey, not a locally inferred favorite state.
         if let Some(area) = favorite {
             surf.draw_card_mask(
                 &fonts.favorite_mask,

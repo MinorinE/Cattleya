@@ -37,6 +37,10 @@ pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
 pub(crate) use self::theme::{contrast_ratio, ThemePalette};
 
+pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32) -> f32 {
+    layout::content_rect(c, card_rect_at(c, morph, depth, scale), scale).top
+}
+
 struct Apartment(bool);
 impl Apartment {
     unsafe fn enter() -> Result<Self> {
@@ -184,6 +188,10 @@ impl Renderer {
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
         &self.write
+    }
+
+    pub(crate) unsafe fn cjk_missing(&self, requested: &str) -> Result<bool> {
+        self.catalog.cjk_missing(requested)
     }
 
     pub(crate) unsafe fn resolve_font_family(&self, requested: &str) -> Result<(String, bool)> {

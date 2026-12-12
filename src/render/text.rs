@@ -2,7 +2,7 @@ use super::{portrait, ArtistMask, Cache};
 use crate::config::{CardStyle, Config};
 use crate::smtc::MediaSnapshot;
 use super::surface::div255;
-use std::{cell::OnceCell, ffi::c_void};
+use std::{cell::OnceCell, ffi::c_void, rc::Rc};
 use windows::core::{w, Error, IUnknown, IUnknown_Vtbl, Interface, Result, GUID, HRESULT, HSTRING, PCWSTR};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::DirectWrite::*;
@@ -430,6 +430,11 @@ impl FontCatalog {
         Ok(("Segoe UI", None))
     }
 
+    pub(super) unsafe fn cjk_missing(&self, requested: &str) -> Result<bool> {
+        let family = requested.trim();
+        Ok(!family.is_empty() && !has_family(&self.system, family)?)
+    }
+
     pub(super) unsafe fn resolve_font_family(&self, requested: &str) -> Result<ResolvedFont<'_>> {
         if has_family(&self.embedded, requested)? {
             return Ok(ResolvedFont { family: requested.to_owned(), is_fallback: false, collection: &self.embedded });
@@ -444,13 +449,61 @@ impl FontCatalog {
     }
 }
 
+const CJK_RANGES: [DWRITE_UNICODE_RANGE; 5] = [
+    DWRITE_UNICODE_RANGE { first: 0x3000, last: 0x30ff },
+    DWRITE_UNICODE_RANGE { first: 0x3400, last: 0x4dbf },
+    DWRITE_UNICODE_RANGE { first: 0x4e00, last: 0x9fff },
+    DWRITE_UNICODE_RANGE { first: 0xf900, last: 0xfaff },
+    DWRITE_UNICODE_RANGE { first: 0xff00, last: 0xffef },
+];
+
+pub(super) struct TextStyle {
+    format: IDWriteTextFormat,
+    cjk: Option<(HSTRING, IDWriteFontCollection)>,
+}
+
+impl TextStyle {
+    pub(super) unsafe fn layout(
+        &self, write: &IDWriteFactory2, units: &[u16], w: f32, h: f32,
+    ) -> Result<IDWriteTextLayout> {
+        let layout = write.CreateTextLayout(units, &self.format, w, h)?;
+        let Some((name, collection)) = &self.cjk else { return Ok(layout) };
+
+        // Fallback alone never overrides a glyph present in the primary font.
+        // All configured ranges are BMP; work in DirectWrite's UTF-16 offsets.
+        let mut start = None;
+        for (i, unit) in units.iter().copied().chain([0]).enumerate() {
+            let code = u32::from(unit);
+            if CJK_RANGES.iter().any(|r| r.first <= code && code <= r.last) {
+                start.get_or_insert(i);
+            } else if let Some(first) = start.take() {
+                let range = DWRITE_TEXT_RANGE { startPosition: first as u32, length: (i - first) as u32 };
+                layout.SetFontCollection(collection, range)?;
+                layout.SetFontFamilyName(PCWSTR(name.as_ptr()), range)?;
+            }
+        }
+        Ok(layout)
+    }
+
+    pub(super) unsafe fn rasterize(
+        &self, write: &IDWriteFactory2, text: &str, w: f32, h: f32,
+    ) -> Result<GlyphMask> {
+        if text.is_empty() || w <= 0.0 || h <= 0.0 {
+            return Ok(GlyphMask::default());
+        }
+        let units: Vec<_> = text.encode_utf16().collect();
+        rasterize_layout(write, &self.layout(write, &units, w, h)?, w, h)
+    }
+}
+
 pub(super) struct Fonts {
     pub(super) scale_bits: u32,
     pub(super) requested: String,
     pub(super) family: String,
     pub(super) sizes: (u32, u32),
-    pub(super) title: IDWriteTextFormat,
-    pub(super) artist: IDWriteTextFormat,
+    pub(super) cjk_font_family: Rc<str>,
+    pub(super) title: TextStyle,
+    pub(super) artist: TextStyle,
     pub(super) favorite_mask: GlyphMask,
     pub(super) order_masks: [GlyphMask; 3],
     pub(super) prev_mask: GlyphMask,
@@ -496,14 +549,14 @@ unsafe fn font(
 
 impl Cache {
     pub(super) unsafe fn ensure_artist_for(
-        &mut self, write: &IDWriteFactory2, media: Option<&MediaSnapshot>, format: &IDWriteTextFormat,
+        &mut self, write: &IDWriteFactory2, media: Option<&MediaSnapshot>, format: &TextStyle,
         width: f32, height: f32,
     ) -> Result<()> {
         let artist = media.map_or("等待媒体播放", |m| {
             if m.artist.is_empty() { &m.app } else { &m.artist }
         });
         if !self.artist.as_ref().is_some_and(|a| a.text == artist && a.width == width && a.height == height) {
-            let mask = rasterize_text(write, artist, format, width, height)?;
+            let mask = format.rasterize(write, artist, width, height)?;
             self.artist = Some(ArtistMask { text: artist.to_owned(), width, height, mask });
         }
         Ok(())
@@ -526,10 +579,11 @@ pub(super) unsafe fn ensure_fonts_for(
     };
     let sizes = (title_size.to_bits(), artist_size.to_bits());
     let requested = c.effective_font_family();
+    let cjk = c.cjk_font_family.trim();
     if slot
         .as_ref()
-        .map(|f| (f.scale_bits, f.requested.as_str(), f.sizes))
-        != Some((scale_bits, requested, sizes))
+        .map(|f| (f.scale_bits, f.requested.as_str(), f.cjk_font_family.as_ref(), f.sizes))
+        != Some((scale_bits, requested, cjk, sizes))
     {
         cache.clear_text();
         cache.clear_static_base();
@@ -552,6 +606,23 @@ pub(super) unsafe fn ensure_fonts_for(
             DWRITE_FONT_WEIGHT_NORMAL,
             false,
         )?;
+        let mut title = TextStyle { format: title, cjk: None };
+        let mut artist = TextStyle { format: artist, cjk: None };
+        if catalog.cjk_missing(cjk)? {
+            crate::log(format_args!("WARN CJK font '{cjk}' not installed; using system fallback"));
+        } else if !cjk.is_empty() {
+            let name = HSTRING::from(cjk);
+            let builder = write.CreateFontFallbackBuilder()?;
+            builder.AddMapping(
+                &CJK_RANGES, &[name.as_ptr()], &catalog.system, PCWSTR::null(), PCWSTR::null(), 1.0,
+            )?;
+            builder.AddMappings(&write.GetSystemFontFallback()?)?;
+            let fallback = builder.CreateFontFallback()?;
+            for style in [&mut title, &mut artist] {
+                style.format.cast::<IDWriteTextFormat1>()?.SetFontFallback(&fallback)?;
+                style.cjk = Some((name.clone(), catalog.system.clone()));
+            }
+        }
         let main_fmt = font(
             write,
             icon_family,
@@ -588,6 +659,7 @@ pub(super) unsafe fn ensure_fonts_for(
         *slot = Some(Fonts {
             scale_bits,
             requested: requested.to_owned(),
+            cjk_font_family: Rc::from(cjk),
             family: resolved.family,
             sizes,
             title,
@@ -608,6 +680,60 @@ pub(super) unsafe fn ensure_fonts_for(
 mod tests {
     use super::*;
     use crate::config::{FontPreset, SEGOE_PRESET_FAMILY};
+
+    #[test]
+    fn cjk_face_overrides_only_the_requested_utf16_ranges() -> Result<()> {
+        unsafe {
+            let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_ISOLATED)?;
+            let catalog = FontCatalog::new(&write)?;
+            let mut c = Config::default();
+            c.apply_font_preset(FontPreset::Inter);
+            // Segoe UI is present even on CI hosts without a CJK language pack.
+            // Inspect the assigned runs, not arbitrary platform-dependent pixels.
+            c.cjk_font_family = "Segoe UI".into();
+            let mut slot = None;
+            ensure_fonts_for(&write, &catalog, w!("Segoe UI"), &mut slot, &mut Cache::default(), &c, 1.0)?;
+            let fonts = slot.as_ref().ok_or(E_FAIL)?;
+            let units: Vec<_> = "A9\u{1f600}\u{3000}\u{30ff}\u{3400}\u{4dbf}\u{4e00}\u{9fff}\u{f900}\u{faff}\u{ff00}\u{ffef}B\u{3042}"
+                .encode_utf16().collect();
+            for style in [&fonts.title, &fonts.artist] {
+                let _fallback = style.format.cast::<IDWriteTextFormat1>()?.GetFontFallback()?;
+                let layout = style.layout(&write, &units, 400.0, 36.0)?;
+                for i in 0..units.len() {
+                    let mut buf = [0u16; 32];
+                    layout.GetFontFamilyName(i as u32, &mut buf, None)?;
+                    let expected = if (4..14).contains(&i) || i == 15 { "Segoe UI" } else { "Inter" };
+                    let n = buf.iter().take_while(|&&u| u != 0).count();
+                    assert_eq!(String::from_utf16_lossy(&buf[..n]), expected, "offset {i}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn cjk_switch_refreshes_fonts_and_distinguishes_missing_from_system_default() -> Result<()> {
+        unsafe {
+            let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_ISOLATED)?;
+            let catalog = FontCatalog::new(&write)?;
+            let mut c = Config::default();
+            let mut slot = None;
+            let mut cache = Cache::default();
+            for (name, missing, custom) in [
+                ("", false, false), ("Segoe UI", false, true),
+                ("Cattleya Absent CJK Family", true, false), ("  ", false, false),
+            ] {
+                c.cjk_font_family = name.to_owned();
+                assert_eq!(catalog.cjk_missing(name)?, missing);
+                ensure_fonts_for(&write, &catalog, w!("Segoe UI"), &mut slot, &mut cache, &c, 1.0)?;
+                let fonts = slot.as_ref().ok_or(E_FAIL)?;
+                assert_eq!(fonts.cjk_font_family.as_ref(), name.trim());
+                assert_eq!(fonts.title.cjk.is_some(), custom);
+                assert_eq!(fonts.artist.cjk.is_some(), custom);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn embedded_fonts_resolve_and_rasterize_in_both_weights() -> Result<()> {

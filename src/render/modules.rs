@@ -4,13 +4,13 @@ use super::animation::{ActiveModule, Animation};
 use super::card::{draw_controls, CONTROL_ORDER};
 use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
-use super::text::{rasterize_layout, Fonts, GlyphMask};
+use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
 use super::{Cache, ThemePalette};
 use crate::{clipboard::Clip, config::Config, smtc::MediaSnapshot, todo::TodoItem};
 use windows::core::Result;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::DirectWrite::{
-    IDWriteFactory2, IDWriteTextFormat, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
+    IDWriteFactory2, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -196,12 +196,12 @@ fn preview(text: &str) -> String {
 }
 
 unsafe fn mask(
-    write: &IDWriteFactory2, format: &IDWriteTextFormat, text: &str, r: RectF, em: f32, centered: bool,
+    write: &IDWriteFactory2, format: &TextStyle, text: &str, r: RectF, em: f32, centered: bool,
 ) -> Result<GlyphMask> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
     if w <= 0.0 || h <= 0.0 || text.is_empty() { return Ok(GlyphMask::default()); }
     let units: Vec<_> = text.encode_utf16().collect();
-    let layout = write.CreateTextLayout(&units, format, w, h)?;
+    let layout = format.layout(write, &units, w, h)?;
     layout.SetFontSize(em, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
     if centered { layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?; }
     rasterize_layout(write, &layout, w, h)
@@ -351,6 +351,7 @@ pub(super) struct MusicLayout {
     time: RectF,
     track: RectF,
     buttons: [RectF; 4],
+    favorite: RectF,
     s: f32,
 }
 
@@ -372,14 +373,17 @@ impl MusicLayout {
         let artist = band(35.0, 56.0);
         let time = band(58.0, 78.0);
         let track = band(84.0, 87.0);
-        let buttons = std::array::from_fn(|i| {
-            let x = cx + (i as f32 - 1.5) * 44.0 * u;
+        let pitch = (40.0 * s).min((body.right - body.left) / 5.0);
+        let slot = |i: usize| {
+            let x = cx + (i as f32 - 2.0) * pitch;
             rect(x - 16.0 * s, y + 99.0 * u, x + 16.0 * s, y + 99.0 * u + 32.0 * s)
-        });
-        Self { body, cover, title, artist, time, track, buttons, s }
+        };
+        let buttons = std::array::from_fn(slot);
+        Self { body, cover, title, artist, time, track, buttons, favorite: slot(4), s }
     }
 
     pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
+        if inside(self.favorite, x, y) { return Some(ControlHit::Favorite); }
         CONTROL_ORDER.into_iter().zip(self.buttons)
             .find_map(|(b, r)| inside(r, x, y).then_some(ControlHit::Playback(b)))
     }
@@ -465,6 +469,9 @@ impl Cache {
             let glyph = mask(write, fmt, &preview(text), r, size * s, true)?;
             surf.draw_card_mask(&glyph, r.left, r.top, r, color, a.text_alpha, c.bg_alpha == 0);
         }
+        let heart = g.favorite;
+        surf.draw_card_mask(&fonts.favorite_mask, heart.left, heart.top, heart, t.ac,
+            if media.is_some() { 0.62 } else { 0.22 }, c.bg_alpha == 0);
         if include_dynamic { g.draw_dynamic(surf, c, t, a); }
         draw_controls(surf, t, media, fonts, s, a, (1.0, 0.0, 0.0),
             CONTROL_ORDER.into_iter().zip(g.buttons).enumerate(), c.bg_alpha == 0);
@@ -594,6 +601,9 @@ mod tests {
                         let scale = super::super::effective_scale(&c, dpi);
                         let painted = MusicLayout::new(&c, 1.0, d, scale);
                         assert_eq!(progress_rect(&c, dpi, 1.0, d, ActiveModule::Music), Some(painted.progress_rect()));
+                        let (x, y) = point(painted.favorite);
+                        assert!(painted.buttons[3].right <= painted.favorite.left);
+                        assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
                         for (b, r) in CONTROL_ORDER.into_iter().zip(painted.buttons) {
                             let (x, y) = point(r);
                             assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)));

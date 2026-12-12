@@ -127,11 +127,48 @@ pub(super) const LEFT: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_LEADING;
 pub(super) const CENTER: DWRITE_TEXT_ALIGNMENT = DWRITE_TEXT_ALIGNMENT_CENTER;
 use layout::{preset_rect, switch_rect};
 use widgets::{button, effects, row_draw};
+#[derive(Default)]
+struct FontCheck {
+    primary: String,
+    actual: String,
+    cjk: String,
+    primary_missing: bool,
+    cjk_missing: bool,
+}
+
+impl FontCheck {
+    unsafe fn refresh(&mut self, c: &Config) -> Result<()> {
+        let primary = c.effective_font_family();
+        let cjk = c.cjk_font_family.trim();
+        if self.primary == primary && self.cjk == cjk { return Ok(()); }
+        crate::RENDERER.with(|r| {
+            let slot = r.borrow();
+            let card = slot.as_ref().ok_or(E_FAIL)?;
+            let (actual, primary_missing) = card.resolve_font_family(primary)?;
+            *self = Self {
+                primary: primary.to_owned(), actual, primary_missing,
+                cjk: cjk.to_owned(), cjk_missing: card.cjk_missing(cjk)?,
+            };
+            Ok(())
+        })
+    }
+
+    fn warning(&self) -> String {
+        if self.primary_missing && self.cjk_missing {
+            format!("主字体和中日文字体均缺失，已回退到 {} 和系统字体", self.actual)
+        } else if self.cjk_missing {
+            format!("中日文字体未安装，已跟随系统：{}", self.cjk)
+        } else {
+            format!("字体「{}」未安装 → 当前使用 {}", self.primary, self.actual)
+        }
+    }
+}
+
 pub(super) struct Graphics {
     canvas: Canvas,
     pub(super) dib: Dib,
     pub(super) has_frame: bool,
-    font_check: Option<(String, (String, bool))>,
+    font_check: FontCheck,
 }
 impl Graphics {
     pub(super) unsafe fn new(s: f32, size: SIZE) -> Result<Self> {
@@ -145,7 +182,7 @@ impl Graphics {
             canvas,
             dib,
             has_frame: false,
-            font_check: None,
+            font_check: FontCheck::default(),
         })
     }
     pub(super) unsafe fn draw(&mut self, u: &mut Ui) -> Result<()> {
@@ -167,7 +204,7 @@ impl Graphics {
     unsafe fn scene(
         surf: &mut Surface<'_>,
         g: &mut Canvas,
-        font_check: &mut Option<(String, (String, bool))>,
+        font_check: &mut FontCheck,
         u: &mut Ui,
     ) -> Result<()> {
         let palette = widgets::PALETTE;
@@ -279,19 +316,8 @@ impl Graphics {
             palette.dim,
             1.,
         );
-        let requested = u.draft.effective_font_family().to_owned();
-        if font_check.as_ref().map(|(f, _)| f) != Some(&requested) {
-            let resolved = crate::RENDERER.with(|r| {
-                r.borrow()
-                    .as_ref()
-                    .ok_or(E_FAIL)?
-                    .resolve_font_family(&requested)
-            })?;
-            *font_check = Some((requested, resolved));
-        }
-        let fallback = font_check
-            .as_ref()
-            .is_some_and(|(_, (_, fallback))| *fallback);
+        font_check.refresh(&u.draft)?;
+        let fallback = font_check.primary_missing || font_check.cjk_missing;
         let view = u.viewport();
         let limit = u.scroll_limit();
         u.scroll_goal = u.scroll_goal.clamp(0., limit);
@@ -322,7 +348,8 @@ impl Graphics {
                 g.fill(surf, rule, 0., palette.line, 0.75);
             }
             row_draw(g, surf, u, row, label, field);
-            if fallback && matches!(row.key, FontKey | Family) {
+            if (font_check.primary_missing && matches!(row.key, FontKey | Family))
+                || (font_check.cjk_missing && row.key == CjkFamily) {
                 g.fill(
                     surf,
                     area(label.x + label.w - 9., label.y + label.h / 2. - 2., 4., 4.),
@@ -391,13 +418,7 @@ impl Graphics {
                 u.error.as_ref().map(|(_, s)| s.clone()).unwrap_or_default(),
                 palette.err,
             ),
-            FontFallback => (
-                font_check
-                    .as_ref()
-                    .map(|(f, (actual, _))| format!("字体「{f}」未安装 → 当前使用 {actual}"))
-                    .unwrap_or_default(),
-                palette.warn,
-            ),
+            FontFallback => (font_check.warning(), palette.warn),
             PlayerFallback => (
                 player
                     .map(|m| format!("首选播放器未运行，已回退到 {}", m.app))

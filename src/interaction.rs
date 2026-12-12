@@ -189,21 +189,65 @@ thread_local! {
     pub(crate) static PRESS: Cell<Option<ControlButton>> = const { Cell::new(None) };
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+enum WheelRegion {
+    #[default]
+    Pages,
+    List,
+}
+
+fn wheel_region(
+    c: &config::Config, s: f32, morph: f32, deep: bool, depth: f32, module: ActiveModule, p: POINT,
+) -> Option<WheelRegion> {
+    if c.click_through || !c.toolbox_enabled() || morph < 0.90
+        || !render::contains(c, morph, depth, s, p.x, p.y) {
+        return None;
+    }
+    // Treat the complete header band (including gaps between tabs) as a pager.
+    // A list owns every detent below it, even if empty or already at a boundary.
+    if deep && depth >= 0.5 && module != ActiveModule::Music
+        && p.y as f32 >= render::module_content_top(c, morph, depth, s) {
+        Some(WheelRegion::List)
+    } else {
+        Some(WheelRegion::Pages)
+    }
+}
+
 #[derive(Clone, Copy, Default)]
 struct ListState {
     revision: u64,
     scroll: usize,
     wheel: i32,
+    wheel_region: WheelRegion,
     hovered: Option<ModuleHit>,
     copied: Option<(usize, Instant)>,
 }
 
 impl ListState {
-    fn scroll_by(&mut self, delta: i32, max: usize) -> bool {
-        // Keep fractional detents from precision wheels. A detent moves one row.
+    fn detents(&mut self, region: WheelRegion, delta: i32) -> isize {
+        if self.wheel_region != region {
+            self.wheel_region = region;
+            self.wheel = 0;
+        }
         let sum = self.wheel + delta;
-        self.wheel = sum % 120;
-        let steps = -(sum / 120) as isize;
+        self.wheel = sum % WHEEL_DELTA as i32;
+        -(sum / WHEEL_DELTA as i32) as isize
+    }
+
+    fn page_by(&mut self, c: &config::Config, module: ActiveModule, delta: i32) -> Option<ActiveModule> {
+        use ActiveModule::*;
+        let steps = self.detents(WheelRegion::Pages, delta);
+        if steps == 0 || !c.toolbox_enabled() { return None; }
+        // Coalesced input must not skip an entire page in a single message.
+        let mut order = [Music, Todo, Clipboard];
+        if steps < 0 { order.reverse(); }
+        let index = order.iter().position(|&item| item == module)?;
+        order.into_iter().cycle().skip(index + 1).take(order.len() - 1)
+            .find(|item| item.enabled(c))
+    }
+
+    fn scroll_by(&mut self, delta: i32, max: usize) -> bool {
+        let steps = self.detents(WheelRegion::List, delta);
         let old = self.scroll;
         self.scroll = old.min(max).saturating_add_signed(steps).min(max);
         if self.scroll == old { return false; }
@@ -370,17 +414,48 @@ fn hover_list(hovered: Option<ModuleHit>) -> bool {
     true
 }
 
-unsafe fn scroll_list(hwnd: HWND, w: WPARAM, l: LPARAM) {
-    if !DEEP.get() || DEEP_T.get() < 0.5 || MODULE.get() == ActiveModule::Music
-        || holding_card() || LIST_PRESS.get().is_some() { return; }
+fn reset_wheel() {
+    LIST.set(ListState { wheel: 0, ..LIST.get() });
+}
+
+unsafe fn route_wheel(hwnd: HWND, w: WPARAM, l: LPARAM) {
+    if holding_card() || is_dragging() || RESIZING.get().is_some() || SEEK.get().is_some()
+        || PRESS.get().is_some() || LIST_PRESS.get().is_some() {
+        reset_wheel();
+        return;
+    }
     let dpi = GetDpiForWindow(hwnd);
     let (x, y) = mouse_xy(l);
     let mut p = POINT { x, y };
-    if dpi == 0 || !ScreenToClient(hwnd, &mut p).as_bool() { return; }
+    if dpi == 0 || !ScreenToClient(hwnd, &mut p).as_bool() {
+        reset_wheel();
+        return;
+    }
     let c = frame_config();
-    if !contains(&c, render::effective_scale(&c, dpi), p.x, p.y) { return; }
+    let s = render::effective_scale(&c, dpi);
+    let module = MODULE.get();
+    let delta = (w.0 >> 16) as i16 as i32;
+    match wheel_region(&c, s, MORPH.get(), DEEP.get(), DEEP_T.get(), module, p) {
+        None => reset_wheel(),
+        Some(WheelRegion::List) => scroll_list(hwnd, &c, dpi, p, delta),
+        Some(WheelRegion::Pages) => {
+            let mut state = LIST.get();
+            let next = state.page_by(&c, module, delta);
+            LIST.set(state);
+            if let Some(next) = next {
+                crate::select_module(next);
+                // Selection resets the list, but the same paging gesture can continue.
+                LIST.set(ListState { wheel: state.wheel, ..LIST.get() });
+                hover_list(module_hit(hwnd, p.x, p.y));
+                warn("wheel switch module", redraw(hwnd));
+            }
+        }
+    }
+}
+
+unsafe fn scroll_list(hwnd: HWND, c: &config::Config, dpi: u32, p: POINT, delta: i32) {
     let mut state = LIST.get();
-    let changed = state.scroll_by((w.0 >> 16) as i16 as i32, list_layout(&c, dpi).max_scroll());
+    let changed = state.scroll_by(delta, list_layout(c, dpi).max_scroll());
     LIST.set(state);
     if changed {
         hover_list(module_hit(hwnd, p.x, p.y));
@@ -836,6 +911,7 @@ pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
+    reset_wheel();
     LIST_PRESS.set(None);
     hover_list(None);
     SEEK.set(None);
@@ -891,6 +967,12 @@ unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit> {
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
         render::hit_test(&c, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), x, y)
     })
+}
+
+pub(crate) unsafe fn over_favorite(hwnd: HWND) -> bool {
+    let mut p = POINT::default();
+    GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool()
+        && control_at(hwnd, p.x, p.y) == Some(ControlHit::Favorite)
 }
 
 unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
@@ -1246,8 +1328,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         if GetCapture() == hwnd { let _ = ReleaseCapture(); }
     }
     match message {
-        WM_MOUSEWHEEL if MODULE.get() != ActiveModule::Music => {
-            scroll_list(hwnd, wparam, lparam);
+        WM_MOUSEWHEEL => {
+            route_wheel(hwnd, wparam, lparam);
             Some(LRESULT(0))
         }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
@@ -1309,6 +1391,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE_MSG => {
+            reset_wheel();
             let changed = hover_list(None);
             if HOVER.take().is_some() || changed || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) {
                 warn("mouse leave", redraw(hwnd));
@@ -1316,11 +1399,19 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_LBUTTONDOWN => {
+            reset_wheel();
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
             inline_edit::hide();
             let (x, y) = mouse_xy(lparam);
             let hit = control_at(hwnd, x, y);
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
+            if hit == Some(ControlHit::Favorite) {
+                let hotkey = CONFIG.with(|slot| slot.borrow().favorite_hotkey.clone());
+                if !hotkey.trim().is_empty() && !crate::desktop::send_hotkey(&hotkey) {
+                    log(format_args!("WARN favorite hotkey not sent"));
+                }
+                return Some(LRESULT(0));
+            }
             if let Some(ControlHit::Module(module)) = hit {
                 crate::select_module(module);
                 warn("switch module", redraw(hwnd));
@@ -1444,6 +1535,80 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
 #[cfg(test)]
 mod peek_tests {
     use super::*;
+
+    #[test]
+    fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
+        use ActiveModule::*;
+        let mut state = ListState::default();
+        let mut c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+        for (current, next) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Music)] {
+            assert_eq!(state.page_by(&c, current, -120), Some(next));
+            assert_eq!(state.page_by(&c, next, 120), Some(current));
+        }
+        c.enable_todo = false;
+        assert_eq!(state.page_by(&c, Music, -120), Some(Clipboard));
+        assert_eq!(state.page_by(&c, Clipboard, -120), Some(Music));
+        c.enable_clipboard = false;
+        c.enable_todo = true;
+        assert_eq!(state.page_by(&c, Music, 120), Some(Todo));
+        assert_eq!(state.page_by(&c, Todo, -120), Some(Music));
+        c.enable_clipboard = false;
+        c.enable_todo = false;
+        assert_eq!(state.page_by(&c, Music, -120), None);
+        let r = render::card_rect_at(&c, 1.0, 1.0, 1.0);
+        let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
+        assert_eq!(wheel_region(&c, 1.0, 1.0, true, 1.0, Music, p), None);
+    }
+
+    #[test]
+    fn wheel_accumulates_partial_ticks_but_never_carries_them_across_regions() {
+        use ActiveModule::*;
+        let c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+        let mut state = ListState::default();
+        for _ in 0..3 { assert_eq!(state.page_by(&c, Music, -30), None); }
+        assert_eq!(state.page_by(&c, Music, -60), Some(Todo));
+        assert_eq!(state.wheel, -30);
+        assert_eq!(state.page_by(&c, Todo, -90), Some(Clipboard));
+        assert_eq!(state.page_by(&c, Clipboard, 360), Some(Todo));
+        assert_eq!(state.page_by(&c, Todo, -60), None);
+        assert!(!state.scroll_by(-60, 8));
+        assert_eq!(state.page_by(&c, Todo, -60), None);
+        assert!(!state.scroll_by(-60, 8));
+        assert!(state.scroll_by(-60, 8));
+        assert_eq!(state.scroll, 1);
+    }
+
+    #[test]
+    fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
+        use ActiveModule::*;
+        use WheelRegion::*;
+        for dock_mode in DockMode::ALL {
+            let c = config::Config { dock_mode, enable_todo: true, enable_clipboard: true, ..Default::default() };
+            for s in [0.75, 1.0, 1.5] {
+                for (deep, d) in [(false, 0.0), (true, 0.49), (true, 0.5), (true, 1.0), (false, 0.8)] {
+                    let r = render::card_rect_at(&c, 1.0, d, s);
+                    let top = render::module_content_top(&c, 1.0, d, s) as i32;
+                    let x = (r.left + r.right) / 2;
+                    let body = POINT { x, y: top };
+                    let header = POINT { x, y: top - 1 };
+                    for module in [Music, Todo, Clipboard] {
+                        let route = |p| wheel_region(&c, s, 1.0, deep, d, module, p);
+                        assert_eq!(route(header), Some(Pages));
+                        assert_eq!(route(POINT { x: r.right, y: top }), None);
+                        assert_eq!(wheel_region(&c, s, 0.89, deep, d, module, body), None);
+                        if module != Music && deep && d >= 0.5 {
+                            assert_eq!(route(body), Some(List));
+                            let mut state = ListState::default();
+                            assert!(!state.scroll_by(-120, 0));
+                            assert_eq!(route(body), Some(List));
+                        } else {
+                            assert_eq!(route(body), Some(Pages));
+                        }
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn wheel_retains_fractional_detents_clamps_and_resets_on_switch() {

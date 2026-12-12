@@ -370,6 +370,26 @@ mod tests {
     }
 
     #[test]
+    fn cjk_and_hotkey_preview_validate_and_cancel_independently() {
+        let saved = Config::default();
+        let mut ui = Ui::new(saved.clone());
+        ui.set(CjkFamily, "Yu Gothic UI".into());
+        ui.set(FavoriteHotkey, "Ctrl+".into());
+        assert_eq!(ui.invalid(96).map(|(k, _)| k), Some(FavoriteHotkey));
+        let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
+        assert_eq!(preview.cjk_font_family, "Yu Gothic UI");
+        assert_eq!(preview.favorite_hotkey, saved.favorite_hotkey);
+        ui.set(FavoriteHotkey, "Alt+Shift+F11".into());
+        assert!(ui.invalid(96).is_none());
+        assert!(ui.preview_candidate(&preview, 96).is_some_and(|c| c.favorite_hotkey == "Alt+Shift+F11"));
+        ui.set(FontKey, "1".into());
+        assert_eq!(ui.draft.cjk_font_family, "Yu Gothic UI");
+        ui.set(FavoriteHotkey, String::new());
+        assert!(ui.preview_candidate(&saved, 96).is_some_and(|c| c.favorite_hotkey.is_empty()));
+        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
+    }
+
+    #[test]
     fn autostart_is_not_applied_by_live_preview() {
         let saved = Config::default();
         let mut u = Ui::new(saved.clone());

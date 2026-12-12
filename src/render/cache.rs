@@ -10,6 +10,7 @@ use crate::config::{
     MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_WIDTH,
 };
 use crate::smtc::{MediaSnapshot, Order};
+use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
@@ -86,9 +87,10 @@ impl ListKey {
     }
 }
 
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct StaticKey {
     appearance: AppearanceKey,
+    cjk_font_family: Rc<str>,
     dib_size: (i32, i32),
     scale_bits: u32,
     deep_bits: u32,
@@ -109,8 +111,8 @@ pub(super) struct StaticBase {
 }
 
 impl StaticBase {
-    fn matches(&self, key: StaticKey, text: [&str; 4]) -> bool {
-        self.key == key && self.text.each_ref().map(String::as_str) == text
+    fn matches(&self, key: &StaticKey, text: [&str; 4]) -> bool {
+        &self.key == key && self.text.each_ref().map(String::as_str) == text
     }
 }
 
@@ -219,6 +221,7 @@ impl Cache {
     ) -> Result<()> {
         let deep = a.deep_t >= 0.5;
         let key = StaticKey {
+            cjk_font_family: fonts.cjk_font_family.clone(),
             appearance: AppearanceKey::new(c, *tokens),
             dib_size: (dib_size.cx, dib_size.cy),
             scale_bits: s.to_bits(),
@@ -248,7 +251,7 @@ impl Cache {
         let hit = self
             .static_base
             .as_ref()
-            .filter(|base| base.matches(key, text))
+            .filter(|base| base.matches(&key, text))
             .and_then(|base| {
                 surf.copy_from(&base.pixels)
                     .then_some((base.controls_dynamic, base.masked))
@@ -414,23 +417,25 @@ mod tests {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
+            cjk_font_family: Rc::from(""),
             appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
             has_cover: false, cover: None, order_mode: None, order_enabled: false, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
-        let base = StaticBase { key: live, text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
-        assert!(base.matches(live, text));
+        let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
+        assert!(base.matches(&live, text));
         for changed in [
-            StaticKey { dib_size: (3, 2), ..live }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live },
-            StaticKey { deep_bits: 1.0f32.to_bits(), ..live },
-            StaticKey { clock: Some((61, 120)), ..live },
-            StaticKey { playing: false, ..live }, StaticKey { has_cover: true, ..live },
-            StaticKey { order_mode: Some(Order::Shuffle), ..live }, StaticKey { order_enabled: true, ..live },
-        ] { assert!(!base.matches(changed, text)); }
+            StaticKey { cjk_font_family: Rc::from("Yu Gothic UI"), ..live.clone() },
+            StaticKey { dib_size: (3, 2), ..live.clone() }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live.clone() },
+            StaticKey { deep_bits: 1.0f32.to_bits(), ..live.clone() },
+            StaticKey { clock: Some((61, 120)), ..live.clone() },
+            StaticKey { playing: false, ..live.clone() }, StaticKey { has_cover: true, ..live.clone() },
+            StaticKey { order_mode: Some(Order::Shuffle), ..live.clone() }, StaticKey { order_enabled: true, ..live.clone() },
+        ] { assert!(!base.matches(&changed, text)); }
         for i in 0..text.len() {
             let mut changed = text;
             changed[i] = "changed";
-            assert!(!base.matches(live, changed));
+            assert!(!base.matches(&live, changed));
         }
     }
 }

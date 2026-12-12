@@ -370,10 +370,8 @@ pub(super) unsafe fn row_draw(
             0.8 * (1. - 0.45 * dim)
         },
     );
-    if k == ClipboardLimit {
-        g.text(surf, layout::field_note(label, r),
-            "应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。",
-            1, LEFT, PALETTE.label, 1.);
+    if let Some(note) = k.field_note(&u.draft) {
+        g.text(surf, layout::field_note(label, r), note, 1, LEFT, PALETTE.label, 1.);
     }
     g.alpha *= 1. - 0.55 * dim;
     match row.kind {
@@ -427,17 +425,6 @@ pub(super) unsafe fn row_draw(
                 CardScale | IslandScale | MiniScale => format!("{}%", (val * 100.).round()),
                 _ => v,
             };
-            if k == Alpha && val == 0. {
-                g.text(
-                    surf,
-                    layout::field_note(label, r),
-                    "外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。",
-                    1,
-                    LEFT,
-                    PALETTE.label,
-                    1.,
-                );
-            }
             let (hover, press, focus) = effects(u, Hit::Readout(k));
             g.fill(surf, slider.readout, 5., WHITE, 0.06 * hover + 0.04 * press);
             g.stroke(surf, slider.readout, 5., PALETTE.focus, 0.65 * focus);

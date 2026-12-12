@@ -57,6 +57,7 @@ accent_color=#D8D8D4
 # 字体与字号（font: segoe | inter | plex | noto_serif | consolas；Segoe 按系统版本选择）
 font=segoe
 font_family=Segoe UI Variable
+cjk_font_family=
 title_size=16
 artist_size=12
 
@@ -83,6 +84,7 @@ peek_duration_sec=1.7
 
 # 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）
 preferred_app=
+favorite_hotkey=Ctrl+Alt+L
 fallback_any_player=true
 click_through=false
 always_on_top=true
@@ -334,6 +336,7 @@ pub(crate) struct Config {
     pub accent_color: u32,
     pub font: FontPreset,
     pub font_family: String,
+    pub cjk_font_family: String,
     pub title_size: f32,
     pub artist_size: f32,
     pub spectrum_enabled: bool,
@@ -350,6 +353,7 @@ pub(crate) struct Config {
     pub peek_on_track_change: bool,
     pub peek_duration_sec: f32,
     pub preferred_app: Option<String>,
+    pub favorite_hotkey: String,
     pub fallback_any_player: bool,
     pub click_through: bool,
     pub always_on_top: bool,
@@ -385,6 +389,7 @@ impl Default for Config {
             accent_color: 0xD8D8D4,
             font: FontPreset::Segoe,
             font_family: SEGOE_PRESET_FAMILY.into(),
+            cjk_font_family: String::new(),
             title_size: 16.0,
             artist_size: 12.0,
             spectrum_enabled: true,
@@ -401,6 +406,7 @@ impl Default for Config {
             peek_on_track_change: true,
             peek_duration_sec: 1.7,
             preferred_app: None,
+            favorite_hotkey: "Ctrl+Alt+L".into(),
             fallback_any_player: true,
             click_through: false,
             always_on_top: true,
@@ -565,6 +571,7 @@ impl Config {
             ("accent_color", format!("#{:06X}", self.accent_color)),
             ("font", self.font.as_str().to_owned()),
             ("font_family", self.font_family.to_string()),
+            ("cjk_font_family", self.cjk_font_family.clone()),
             ("title_size", self.title_size.to_string()),
             ("artist_size", self.artist_size.to_string()),
             ("spectrum_enabled", self.spectrum_enabled.to_string()),
@@ -581,6 +588,7 @@ impl Config {
             ("peek_on_track_change", self.peek_on_track_change.to_string()),
             ("peek_duration_sec", self.peek_duration_sec.to_string()),
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
+            ("favorite_hotkey", self.favorite_hotkey.clone()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
             ("always_on_top", self.always_on_top.to_string()),
@@ -699,6 +707,7 @@ impl Config {
                         has_font_family = false;
                     }
                 }
+                "cjk_font_family" => field!(cjk_font_family, (!value.contains('\0')).then(|| value.to_owned())),
                 "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))),
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
@@ -722,6 +731,7 @@ impl Config {
                 "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
                 "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
                 "preferred_app" => config.preferred_app = (!value.is_empty()).then(|| value.to_owned()),
+                "favorite_hotkey" => config.favorite_hotkey = value.to_owned(),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
@@ -820,6 +830,37 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cjk_font_and_hotkey_defaults_preserve_legacy_ini_behavior() {
+        for original in ["", TEMPLATE, "font=inter\nfont_family=Inter"] {
+            let (c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(c.cjk_font_family.is_empty());
+            assert_eq!(c.favorite_hotkey, "Ctrl+Alt+L");
+        }
+        let mut warnings = Vec::new();
+        let (c, _) = Config::parse("cjk_font_family=Noto\0Sans", |w| warnings.push(w.to_string()));
+        assert!(c.cjk_font_family.is_empty());
+        assert_eq!(warnings, ["WARN config.ini line 1: invalid cjk_font_family; using default"]);
+    }
+
+    #[test]
+    fn cjk_font_and_hotkey_round_trip_independently_including_empty_overrides() {
+        for (family, hotkey) in [("Microsoft YaHei UI", "Ctrl + Shift + F9"), ("Yu Gothic UI", ""), ("", "")] {
+            let ini = format!("font=plex\ncjk_font_family= {family} \nfavorite_hotkey= {hotkey} ");
+            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
+            assert_eq!(c.cjk_font_family, family);
+            assert_eq!(c.favorite_hotkey, hotkey);
+            for original in ["# legacy\r\nfont=segoe", TEMPLATE] {
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!(saved.effective_font_family(), "IBM Plex Sans");
+                assert_eq!(saved.cjk_font_family, family);
+                assert_eq!(saved.favorite_hotkey, hotkey);
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
 
     #[test]
     fn toolbox_defaults_and_limits() {

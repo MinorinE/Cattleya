@@ -63,6 +63,7 @@ settings![
     (ArtistColor, "歌手色", 3, Color),
     (Accent, "强调色", 3, Color),
     (Family, "自定义字体名", 4, Text),
+    (CjkFamily, "中日文字体", 4, Text),
     (TitleSize, "歌名字号", 4, Number),
     (ArtistSize, "歌手字号", 4, Number),
     (X, "位置 X", 5, Number),
@@ -72,6 +73,7 @@ settings![
     (Distance, "边缘吸附距离", 5, Number),
     (App, "首选播放器", 6, Text),
     (Fallback, "回退到其他播放器", 6, Switch),
+    (FavoriteHotkey, "喜欢快捷键", 6, Text),
 ];
 impl Key {
     pub(super) fn row(self) -> Row {
@@ -95,6 +97,7 @@ impl Key {
             IslandScale => format!("{:.2}", c.island_scale),
             MiniScale => format!("{:.2}", c.mini_scale),
             Family => c.font_family.to_string(),
+            CjkFamily => c.cjk_font_family.clone(),
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
             Dock => (c.dock_mode as usize).to_string(),
@@ -110,6 +113,7 @@ impl Key {
             IslandWidth => c.island_width.to_string(),
             Fps => (c.fps_mode as usize).to_string(),
             App => c.preferred_app.clone().unwrap_or_default(),
+            FavoriteHotkey => c.favorite_hotkey.clone(),
             Fallback => c.fallback_any_player.to_string(),
             Spectrum => c.spectrum_enabled.to_string(),
             Progress => c.progress_enabled.to_string(),
@@ -228,6 +232,12 @@ impl Key {
                 }
                 c.set_font_family(v.to_owned());
             }
+            CjkFamily => {
+                if v.contains(['\0', '\n', '\r']) {
+                    return Err(bad());
+                }
+                c.cjk_font_family = v.to_owned();
+            }
             TitleSize => {
                 c.title_size = v
                     .parse::<f32>()
@@ -287,6 +297,12 @@ impl Key {
                     .ok_or_else(bad)?
             }
             App => c.preferred_app = (!v.is_empty()).then(|| v.to_owned()),
+            FavoriteHotkey => {
+                if !v.is_empty() && (v.contains(['\r', '\n']) || crate::desktop::parse_hotkey(v).is_none()) {
+                    return Err("请输入有效的快捷键（如 Ctrl+Alt+L），留空禁用。".into());
+                }
+                c.favorite_hotkey = v.to_owned();
+            }
             Fallback => c.fallback_any_player = v.parse().map_err(|_| bad())?,
             Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
@@ -330,12 +346,30 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 41);
+        assert_eq!(ROWS.len(), 43);
         assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 25);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn optional_font_and_hotkey_validate_copy_and_clear() {
+        let mut c = Config::default();
+        let mut saved = c.clone();
+        for (key, value, invalid) in [
+            (CjkFamily, "Noto Serif SC", "Noto\0Serif"),
+            (FavoriteHotkey, "Ctrl+Shift+F9", "Ctrl++L"),
+        ] {
+            assert!(key.assign(&mut c, value).is_ok());
+            assert!(key.assign(&mut c, invalid).is_err());
+            copy_field(&mut saved, &c, key);
+            assert_eq!(key.value(&saved), value);
+            assert!(key.assign(&mut c, "   ").is_ok());
+            assert!(key.value(&c).is_empty());
+        }
+        assert_eq!(c.effective_font_family(), Config::default().effective_font_family());
+    }
+
     #[test]
     fn toolbox_controls_validate_and_copy_independently() {
         let mut c = Config::default();
@@ -413,6 +447,7 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         CardScale => dst.card_scale = src.card_scale,
         IslandScale => dst.island_scale = src.island_scale,
         Family => dst.font_family = src.font_family.clone(),
+        CjkFamily => dst.cjk_font_family.clone_from(&src.cjk_font_family),
         TitleSize => dst.title_size = src.title_size,
         ArtistSize => dst.artist_size = src.artist_size,
         Dock => dst.dock_mode = src.dock_mode,
@@ -429,6 +464,7 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         IslandWidth => dst.island_width = src.island_width,
         Fps => dst.fps_mode = src.fps_mode,
         App => dst.preferred_app = src.preferred_app.clone(),
+        FavoriteHotkey => dst.favorite_hotkey.clone_from(&src.favorite_hotkey),
         Fallback => dst.fallback_any_player = src.fallback_any_player,
         Spectrum => dst.spectrum_enabled = src.spectrum_enabled,
         Progress => dst.progress_enabled = src.progress_enabled,

@@ -386,6 +386,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     if desktop::on_taskbar_created(hwnd, message) { return LRESULT(0); }
     if let Some(value) = interaction::pointer_message(hwnd, message, wparam, lparam) { return value; }
     let reason = match message {
+        // Deliver the heart click without activating the card or focusing the player.
+        WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
+            && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if frame::handle_timer(hwnd, wparam.0) => return LRESULT(0),
         WM_APP_SYNC_FOREGROUND => {
             warn("fullscreen visibility", sync_fullscreen(hwnd));

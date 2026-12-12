@@ -148,7 +148,7 @@ impl Ui {
         if self.popup_open && self.popup == Some(k) {
             let p = preset_rect(r, 0);
             p.y + p.h
-        } else if k == Key::ClipboardLimit || (k == Key::Alpha && self.draft.bg_alpha == 0) {
+        } else if k.field_note(&self.draft).is_some() {
             let note = field_note(r, r);
             note.y + note.h
         } else {
@@ -360,6 +360,24 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn cjk_and_hotkey_edits_share_pointer_keyboard_and_note_geometry() {
+        let mut u = Ui::new(Config { settings_advanced: true, ..Default::default() });
+        for key in [Key::CjkFamily, Key::FavoriteHotkey] {
+            u.change_page(key.row().page);
+            u.reveal(key);
+            let id = Hit::Field(key);
+            assert!(u.keyboard_targets().contains(&id));
+            let edit = u.edit_rect(key);
+            let note = field_note(u.boxes(key).0, edit);
+            assert!(u.row_bottom(key, edit) >= note.y + note.h);
+            for scale in [1., 1.25, 1.5] {
+                let p = edit_text(edit).physical(scale);
+                assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(id));
+            }
+        }
+    }
 
     #[test]
     fn clipboard_readout_and_track_only_accept_input_when_enabled() {

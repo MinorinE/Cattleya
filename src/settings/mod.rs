@@ -117,6 +117,16 @@ impl Box2 {
 }
 use schema::{Key, Key::*, Kind, Kind::*, Row, ROWS};
 impl Key {
+    fn field_note(self, c: &Config) -> Option<&'static str> {
+        match self {
+            CjkFamily => Some("填写已安装的字体名称，留空跟随系统。"),
+            FavoriteHotkey => Some("与网易云音乐的全局快捷键保持一致，留空禁用。"),
+            ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
+            Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),
+            _ => None,
+        }
+    }
+
     fn segment_names(self) -> &'static [&'static str] {
         match self {
             ThemeKey => &Theme::LABELS,
