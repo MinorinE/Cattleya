@@ -5,6 +5,7 @@ mod cover;
 mod layout;
 mod mini;
 mod modules;
+mod notifications;
 mod portrait;
 mod quota;
 mod surface;
@@ -30,6 +31,7 @@ use self::theme::ThemeAnimator;
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::modules::{ModuleHit, ModuleLayout, ModuleView};
+pub(crate) use self::notifications::{island_badge, NotificationHit, NotificationLayout};
 pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
@@ -507,6 +509,38 @@ mod tests {
     use super::*;
 
     #[test]
+    fn folded_notification_uses_one_line_and_restores_media_on_the_same_canvas() -> Result<()> {
+        let mut r = unsafe { Renderer::new(0.0)? };
+        let mut c = Config { enable_notifications: true, ..Default::default() };
+        let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
+        let s = effective_scale(&c, 96);
+        for dock in [DockMode::Island, DockMode::IslandTop] {
+            c.dock_mode = dock;
+            unsafe {
+                r.ensure_canvas(physical_size(&c, s))?;
+                ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+            }
+            for badge in [Some("2 条 · Mail"), None] {
+                let view = ModuleView { notification_badge: badge, ..Default::default() };
+                unsafe {
+                    let mut surf = Surface::new(r.dib.as_mut().ok_or(E_FAIL)?);
+                    r.cache.draw(&mut surf, &c, &ThemePalette::preset(c.theme), Some(media),
+                        r.fonts.as_ref().ok_or(E_FAIL)?, s, &r.animation, 0.0, &r.write, view)?;
+                }
+                let expected = badge.unwrap_or(&media.title);
+                assert!(r.cache.island_title.as_ref().is_some_and(|v| v.0 == expected));
+                if badge.is_some() { assert!(r.cache.island_artist.is_none()); }
+            }
+            let large = physical_size(&c, s);
+            r.release_modules();
+            assert!(r.dib.is_none() && r.cache.island_title.is_none());
+            let compact = Config { enable_notifications: false, ..c.clone() };
+            assert!(physical_size(&compact, s).cy < large.cy);
+        }
+        Ok(())
+    }
+
+    #[test]
     fn island_caption_fades_then_restores_the_title_and_releases_the_large_canvas() -> Result<()> {
         use std::time::Duration;
         let mut r = unsafe { Renderer::new(0.0)? };
@@ -687,7 +721,8 @@ mod tests {
         renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] });
         for card_style in CardStyle::ALL {
             let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
-                enable_todo: true, enable_clipboard: true, enable_quota: true, ..Default::default() };
+                enable_todo: true, enable_clipboard: true, enable_quota: true, enable_notifications: true,
+                ..Default::default() };
             let tokens = ThemePalette::preset(c.theme);
             let s = effective_scale(&c, 120);
             let size = physical_size(&c, s);
@@ -699,7 +734,7 @@ mod tests {
             }
             let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
             for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5),
-                (Quota, 1.0), (Quota, 0.0), (Music, 0.0)] {
+                (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
                 unsafe {

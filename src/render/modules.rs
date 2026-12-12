@@ -16,6 +16,7 @@ use windows::Win32::Graphics::DirectWrite::{
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleHit {
     Quota(super::QuotaHit),
+    Notifications(super::NotificationHit),
     TodoInput,
     TodoToggle(usize),
     TodoDelete(usize),
@@ -31,13 +32,15 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) todos: &'a [TodoItem],
     pub(crate) clips: &'a [Clip],
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
+    pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
+    pub(crate) notification_badge: Option<&'a str>,
     pub(crate) revision: u64,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
     pub(crate) copied: Option<usize>,
 }
 
-fn inside(r: RectF, x: i32, y: i32) -> bool {
+pub(super) fn inside(r: RectF, x: i32, y: i32) -> bool {
     let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
     r.left <= x && x < r.right && r.top <= y && y < r.bottom
 }
@@ -92,7 +95,7 @@ impl ModuleLayout {
                 (if deep { view.todos.len() } else { open }, open < view.todos.len())
             }
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
-            ActiveModule::Music | ActiveModule::Quota => (0, false),
+            ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications => (0, false),
         };
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let (left, right) = ((body.left + pad).round(), (body.right - pad).round());
@@ -197,7 +200,7 @@ fn preview(text: &str) -> String {
     line
 }
 
-unsafe fn mask(
+pub(super) unsafe fn mask(
     write: &IDWriteFactory2, format: &TextStyle, text: &str, r: RectF, em: f32, centered: bool,
 ) -> Result<GlyphMask> {
     let (w, h) = (r.right - r.left, r.bottom - r.top);
@@ -210,7 +213,7 @@ unsafe fn mask(
 }
 
 // Anti-aliased round-capped strokes for the small check, pin and delete symbols.
-fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width: f32, color: u32, alpha: f32) {
+pub(super) fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width: f32, color: u32, alpha: f32) {
     let (dx, dy) = (b.0 - a.0, b.1 - a.1);
     let radius = width * 0.5;
     let pad = radius + 0.5;

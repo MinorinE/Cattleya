@@ -204,7 +204,7 @@ fn wheel_region(
         return None;
     }
     // Treat the complete header band (including gaps between tabs) as a pager.
-    // Quota also has a toolbar. Only its actual list viewport owns detents,
+    // Quota and notifications have toolbars. Only their actual lists own detents,
     // even when the list is empty or has reached its boundary.
     if !deep || depth < 0.5 { return Some(WheelRegion::Pages); }
     let list = match module {
@@ -212,6 +212,8 @@ fn wheel_region(
         ActiveModule::Todo | ActiveModule::Clipboard =>
             p.y as f32 >= render::module_content_top(c, morph, depth, s),
         ActiveModule::Quota => render::QuotaLayout::new(c, s, morph, depth, ModuleView::default())
+            .in_list(p.x, p.y),
+        ActiveModule::Notifications => render::NotificationLayout::new(c, s, morph, depth, ModuleView::default())
             .in_list(p.x, p.y),
     };
     Some(if list { WheelRegion::List } else { WheelRegion::Pages })
@@ -283,8 +285,14 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let quota = if module == ActiveModule::Quota {
         crate::QUOTA.with(|slot| slot.borrow().as_ref().map(crate::quota::Quota::snapshot))
     } else { None };
+    let notifications = if module == ActiveModule::Notifications {
+        crate::NOTIFICATIONS.with(|slot| slot.try_borrow().ok()
+            .and_then(|s| s.as_ref().map(crate::notifications::Notifications::snapshot)))
+    } else { None };
     let state = LIST.get();
     draw(ModuleView {
+        notifications: notifications.as_deref(),
+        notification_badge: None,
         quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
@@ -303,11 +311,18 @@ fn quota_layout(c: &config::Config, dpi: u32) -> render::QuotaLayout {
         MORPH.get(), DEEP_T.get(), view))
 }
 
+fn with_notifications<T>(
+    c: &config::Config, dpi: u32, f: impl FnOnce(render::NotificationLayout<'_>) -> T,
+) -> T {
+    with_module_view(|view| f(render::NotificationLayout::new(c, render::effective_scale(c, dpi),
+        MORPH.get(), DEEP_T.get(), view)))
+}
+
 fn max_scroll(c: &config::Config, dpi: u32) -> usize {
-    if MODULE.get() == ActiveModule::Quota {
-        quota_layout(c, dpi).max_scroll()
-    } else {
-        list_layout(c, dpi).max_scroll()
+    match MODULE.get() {
+        ActiveModule::Quota => quota_layout(c, dpi).max_scroll(),
+        ActiveModule::Notifications => with_notifications(c, dpi, |layout| layout.max_scroll()),
+        _ => list_layout(c, dpi).max_scroll(),
     }
 }
 
@@ -366,6 +381,16 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
+        Notifications(action) => crate::NOTIFICATIONS.with(|slot| {
+            let mut state = slot.borrow_mut();
+            let Some(history) = state.as_mut() else { return false };
+            let before = history.snapshot().revision;
+            match action {
+                render::NotificationHit::ClearOne(id) => history.remove(id),
+                render::NotificationHit::ClearAll => history.clear(),
+            }
+            history.snapshot().revision != before
+        }),
         Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
         // Native focus changes are handled after capture is released, outside model mutations.
         Quota(render::QuotaHit::Configure) | TodoInput => return false,
@@ -424,10 +449,11 @@ unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
-        if MODULE.get() == ActiveModule::Quota {
-            quota_layout(&c, dpi).hit_test(x, y).map(ModuleHit::Quota)
-        } else {
-            list_layout(&c, dpi).hit_test(x, y)
+        match MODULE.get() {
+            ActiveModule::Quota => quota_layout(&c, dpi).hit_test(x, y).map(ModuleHit::Quota),
+            ActiveModule::Notifications => with_notifications(&c, dpi, |layout| layout.hit_test(x, y))
+                .map(ModuleHit::Notifications),
+            _ => list_layout(&c, dpi).hit_test(x, y),
         }
     })
 }
@@ -444,9 +470,13 @@ fn reset_wheel() {
     LIST.set(ListState { wheel: 0, ..LIST.get() });
 }
 
+pub(crate) fn pointer_busy() -> bool {
+    holding_card() || is_dragging() || RESIZING.get().is_some() || SEEK.get().is_some()
+        || PRESS.get().is_some() || LIST_PRESS.get().is_some()
+}
+
 unsafe fn route_wheel(hwnd: HWND, w: WPARAM, l: LPARAM) {
-    if holding_card() || is_dragging() || RESIZING.get().is_some() || SEEK.get().is_some()
-        || PRESS.get().is_some() || LIST_PRESS.get().is_some() {
+    if pointer_busy() {
         reset_wheel();
         return;
     }
@@ -1636,6 +1666,37 @@ mod peek_tests {
     }
 
     #[test]
+    fn notification_wheel_respects_enabled_order_and_deep_content_bounds() {
+        use ActiveModule::*;
+        use WheelRegion::*;
+        let mut c = config::Config { enable_notifications: true, ..Default::default() };
+        let mut state = ListState::default();
+        assert_eq!(state.page_by(&c, Music, -120), Some(Notifications));
+        assert_eq!(state.page_by(&c, Notifications, -120), Some(Music));
+        c.enable_todo = true;
+        c.enable_clipboard = true;
+        c.enable_quota = true;
+        for (from, to) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Quota),
+            (Quota, Notifications), (Notifications, Music)] {
+            assert_eq!(state.page_by(&c, from, -120), Some(to));
+            assert_eq!(state.page_by(&c, to, 120), Some(from));
+        }
+        for scale in [0.75, 1.0, 1.5] {
+            for depth in [0.0, 1.0] {
+                let card = render::card_rect_at(&c, 1.0, depth, scale);
+                let top = render::module_content_top(&c, 1.0, depth, scale);
+                let x = (card.left + card.right) / 2;
+                let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Notifications, POINT { x, y });
+                assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
+                assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
+                assert_eq!(route((top as i32 + card.bottom) / 2), Some(if depth > 0.5 { List } else { Pages }));
+            }
+        }
+        c.enable_notifications = false;
+        assert_eq!(state.page_by(&c, Quota, -120), Some(Music));
+    }
+
+    #[test]
     fn wheel_accumulates_partial_ticks_but_never_carries_them_across_regions() {
         use ActiveModule::*;
         let c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
@@ -1728,7 +1789,7 @@ mod peek_tests {
     #[test]
     fn inline_input_lives_only_on_a_stationary_deep_todo_card() {
         use ActiveModule::*;
-        for module in [Todo, Music, Clipboard] {
+        for module in [Todo, Music, Clipboard, Quota, Notifications] {
             for deep in [false, true] {
                 for dragging in [false, true] {
                     assert_eq!(can_edit(module, deep, dragging), (module, deep, dragging) == (Todo, true, false));

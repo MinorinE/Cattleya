@@ -11,10 +11,13 @@ pub(crate) enum ActiveModule {
     Todo,
     Clipboard,
     Quota,
+    Notifications,
 }
 
 impl ActiveModule {
-    pub(crate) const ORDER: [Self; 4] = [Self::Music, Self::Todo, Self::Clipboard, Self::Quota];
+    pub(crate) const ORDER: [Self; 5] = [
+        Self::Music, Self::Todo, Self::Clipboard, Self::Quota, Self::Notifications,
+    ];
 
     pub(crate) fn enabled(self, c: &Config) -> bool {
         match self {
@@ -22,6 +25,7 @@ impl ActiveModule {
             Self::Todo => c.enable_todo,
             Self::Clipboard => c.enable_clipboard,
             Self::Quota => c.enable_quota,
+            Self::Notifications => c.enable_notifications,
         }
     }
 

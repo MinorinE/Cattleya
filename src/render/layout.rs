@@ -232,12 +232,15 @@ pub(super) fn module_tabs(c: &Config, card: RECT, s: f32) -> impl Iterator<Item 
     let count = modules.clone().count().max(1) as f32;
     let gap = 2.0 * s;
     let w = (card.right - card.left) as f32;
-    let pitch = ((w - 24.0 * s + gap) / count).min(58.0 * s);
-    let left = card.left as f32 + (w - pitch * count + gap) * 0.5;
+    // At minimum width the three-character clipboard label needs more space.
+    let extra = if count == 5.0 { 8.0 * s } else { 0.0 };
+    let pitch = ((w - 24.0 * s + gap - extra) / count).min(58.0 * s);
+    let mut x = card.left as f32 + (w - pitch * count - extra + gap) * 0.5;
     let top = card.top as f32 + 6.0 * s;
-    modules.enumerate().map(move |(i, module)| {
-        let x = left + i as f32 * pitch;
-        (module, rect(x, top, x + pitch - gap, top + 22.0 * s))
+    modules.map(move |module| {
+        let left = x;
+        x += pitch + if module == ActiveModule::Clipboard { extra } else { 0.0 };
+        (module, rect(left, top, x - gap, top + 22.0 * s))
     })
 }
 
@@ -482,6 +485,30 @@ mod tests {
                 assert_eq!(Todo.resolve(&c), if enable_todo { Todo } else { Music });
                 assert_eq!(Clipboard.resolve(&c), if enable_clipboard { Clipboard } else { Music });
                 assert_eq!(Quota.resolve(&c), if enable_quota { Quota } else { Music });
+            }
+        }
+    }
+
+    #[test]
+    fn notification_tab_is_last_and_clickable_with_every_subset() {
+        use ActiveModule::*;
+        for bits in 0..8 {
+            let c = Config { enable_notifications: true, enable_quota: bits & 4 != 0,
+                enable_todo: bits & 1 != 0, enable_clipboard: bits & 2 != 0, width: MIN_WIDTH,
+                ..Default::default() };
+            let s = effective_scale(&c, 120);
+            let expected: Vec<_> = [Music, Todo, Clipboard, Quota, Notifications].into_iter()
+                .filter(|m| m.enabled(&c)).collect();
+            for depth in [0.0, 1.0] {
+                let card = card_rect_at(&c, 1.0, depth, s);
+                let tabs: Vec<_> = module_tabs(&c, card, s).collect();
+                assert_eq!(tabs.iter().map(|(m, _)| *m).collect::<Vec<_>>(), expected);
+                for (module, area) in tabs {
+                    let x = ((area.left + area.right) * 0.5) as i32;
+                    let y = ((area.top + area.bottom) * 0.5) as i32;
+                    assert!(matches!(hit_test(&c, 120, 1.0, depth, Music, x, y),
+                        Some(ControlHit::Module(hit)) if hit == module));
+                }
             }
         }
     }

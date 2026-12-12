@@ -445,11 +445,16 @@ mod tests {
         u.set(ClipboardLimit, "63".into());
         u.set(EnableQuota, "true".into());
         assert_eq!(u.dirty(), 4);
+        u.set(EnableNotifications, "true".into());
+        u.set(NotificationsShowBody, "true".into());
+        u.set(NotificationsDbFallback, "true".into());
+        assert_eq!(u.dirty(), 7);
         assert!(u.preview_candidate(&saved, 96).is_none());
         u.set(Alpha, "0".into());
         let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };
         assert_eq!(shown.bg_alpha, 0);
         assert!(!shown.toolbox_enabled());
+        assert!(!shown.notifications_show_body && !shown.notifications_db_fallback);
         assert_eq!(shown.clipboard_limit, 30);
 
         let active = u.draft.clone();

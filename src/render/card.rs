@@ -81,6 +81,7 @@ impl Cache {
                 ActiveModule::Todo => (1, "待办"),
                 ActiveModule::Clipboard => (2, "剪贴板"),
                 ActiveModule::Quota => (3, "额度"),
+                ActiveModule::Notifications => (4, "通知"),
             };
             let slot = &mut self.module_labels[index];
             let mask = if let Some(mask) = slot {
@@ -170,14 +171,15 @@ impl Cache {
                 Some(super::Caption::Line { line, .. }) if c.enable_lyrics && c.lyrics_in_island => Some(line.text.as_ref()),
                 _ => None,
             };
-            let title = lyric.unwrap_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()));
-            let artist = media.filter(|_| lyric.is_none()).map(|m| m.artist.as_str())
+            let line = view.notification_badge.filter(|_| c.enable_notifications).or(lyric);
+            let title = line.unwrap_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()));
+            let artist = media.filter(|_| line.is_none()).map(|m| m.artist.as_str())
                 .filter(|name| !name.trim().is_empty());
             let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;
             let room = island_width(c) - left - island_text_inset(media.is_some());
             let width = (room * island_s).max(1.0);
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
-            let em = if lyric.is_some() { title_size.clamp(12.0, 14.0) }
+            let em = if line.is_some() { title_size.clamp(12.0, 14.0) }
                 else { title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 }) };
             island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
             if let Some(name) = artist {
@@ -245,6 +247,8 @@ impl Cache {
             self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
             if a.module == ActiveModule::Quota {
                 self.draw_quota(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
+            } else if a.module == ActiveModule::Notifications {
+                self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             } else if !music {
                 modules::draw_list(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             }

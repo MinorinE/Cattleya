@@ -102,6 +102,11 @@ clipboard_limit=30
 # Agent 额度：在 quota.ini 配置平台，仅切入额度页或手动刷新时查询
 enable_quota=false
 
+# 系统通知实验：仅在应用后启动，历史只保留在内存。无包兼容实验仍要求用户授权。
+enable_notifications=false
+notifications_show_body=false
+notifications_db_fallback=false
+
 # 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）
 enable_lyrics=false
 lyrics_in_island=true
@@ -376,6 +381,9 @@ pub(crate) struct Config {
     pub enable_clipboard: bool,
     pub clipboard_limit: u32,
     pub enable_quota: bool,
+    pub enable_notifications: bool,
+    pub notifications_show_body: bool,
+    pub notifications_db_fallback: bool,
     pub enable_lyrics: bool,
     pub lyrics_in_island: bool,
     pub lyrics_translation: bool,
@@ -435,6 +443,9 @@ impl Default for Config {
             enable_clipboard: false,
             clipboard_limit: 30,
             enable_quota: false,
+            enable_notifications: false,
+            notifications_show_body: false,
+            notifications_db_fallback: false,
             enable_lyrics: false,
             lyrics_in_island: true,
             lyrics_translation: true,
@@ -523,7 +534,7 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 
 impl Config {
     pub(crate) fn toolbox_enabled(&self) -> bool {
-        self.enable_todo || self.enable_clipboard || self.enable_quota
+        self.enable_todo || self.enable_clipboard || self.enable_quota || self.enable_notifications
     }
 
     pub(crate) fn copy_modules_from(&mut self, other: &Self) {
@@ -531,6 +542,9 @@ impl Config {
         self.enable_clipboard = other.enable_clipboard;
         self.clipboard_limit = other.clipboard_limit;
         self.enable_quota = other.enable_quota;
+        self.enable_notifications = other.enable_notifications;
+        self.notifications_show_body = other.notifications_show_body;
+        self.notifications_db_fallback = other.notifications_db_fallback;
         self.enable_lyrics = other.enable_lyrics;
         self.lyrics_in_island = other.lyrics_in_island;
         self.lyrics_translation = other.lyrics_translation;
@@ -631,6 +645,9 @@ impl Config {
             ("enable_clipboard", self.enable_clipboard.to_string()),
             ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
             ("enable_quota", self.enable_quota.to_string()),
+            ("enable_notifications", self.enable_notifications.to_string()),
+            ("notifications_show_body", self.notifications_show_body.to_string()),
+            ("notifications_db_fallback", self.notifications_db_fallback.to_string()),
             ("enable_lyrics", self.enable_lyrics.to_string()),
             ("lyrics_in_island", self.lyrics_in_island.to_string()),
             ("lyrics_translation", self.lyrics_translation.to_string()),
@@ -781,6 +798,9 @@ impl Config {
                 "clipboard_limit" => field!(clipboard_limit, value.parse::<u32>().ok()
                     .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
                 "enable_quota" => field!(enable_quota, value.parse::<bool>().ok()),
+                "enable_notifications" => field!(enable_notifications, value.parse::<bool>().ok()),
+                "notifications_show_body" => field!(notifications_show_body, value.parse::<bool>().ok()),
+                "notifications_db_fallback" => field!(notifications_db_fallback, value.parse::<bool>().ok()),
                 "enable_lyrics" => field!(enable_lyrics, value.parse::<bool>().ok()),
                 "lyrics_in_island" => field!(lyrics_in_island, value.parse::<bool>().ok()),
                 "lyrics_translation" => field!(lyrics_translation, value.parse::<bool>().ok()),
@@ -992,6 +1012,23 @@ mod tests {
             assert!(!text.contains("api_key"));
             let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
             assert!(saved.enable_quota && saved.toolbox_enabled());
+            assert_eq!(saved.serialize(&text), text);
+        }
+    }
+
+    #[test]
+    fn notifications_are_opt_in_and_keep_their_privacy_settings_across_restarts() {
+        for input in ["", TEMPLATE, "enable_notifications=1\nnotifications_show_body=yes\nnotifications_db_fallback=on"] {
+            let (mut c, _) = Config::parse(input, |_| {});
+            assert!(!c.enable_notifications && !c.notifications_show_body && !c.notifications_db_fallback);
+            c.notifications_show_body = true;
+            c.notifications_db_fallback = true;
+            assert!(!c.toolbox_enabled());
+            c.enable_notifications = true;
+            let text = c.serialize(input);
+            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+            assert!(saved.toolbox_enabled() && saved.enable_notifications && saved.notifications_show_body);
+            assert!(saved.notifications_db_fallback);
             assert_eq!(saved.serialize(&text), text);
         }
     }

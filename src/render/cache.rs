@@ -37,6 +37,8 @@ struct AppearanceKey {
     enable_todo: bool,
     enable_clipboard: bool,
     enable_quota: bool,
+    enable_notifications: bool,
+    notifications_show_body: bool,
     enable_lyrics: bool,
     lyrics_translation: bool,
 }
@@ -63,6 +65,8 @@ impl AppearanceKey {
             enable_todo: c.enable_todo,
             enable_clipboard: c.enable_clipboard,
             enable_quota: c.enable_quota,
+            enable_notifications: c.enable_notifications,
+            notifications_show_body: c.notifications_show_body,
             enable_lyrics: c.enable_lyrics,
             lyrics_translation: c.lyrics_translation,
         }
@@ -78,6 +82,7 @@ pub(super) struct ListKey {
     deep_bits: u32,
     module: ActiveModule,
     revision: u64,
+    notification_revision: u64,
     scroll: usize,
     hovered: Option<ModuleHit>,
     copied: Option<usize>,
@@ -89,6 +94,7 @@ impl ListKey {
             appearance: AppearanceKey::new(c, tokens),
             scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
             revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
+            notification_revision: view.notifications.map_or(0, |n| n.revision),
         }
     }
 }
@@ -372,7 +378,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 20] = [
+        let edits: [fn(&mut Config); 22] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -383,6 +389,8 @@ mod tests {
             |c| c.enable_todo = !c.enable_todo,
             |c| c.enable_clipboard = !c.enable_clipboard,
             |c| c.enable_quota = !c.enable_quota,
+            |c| c.enable_notifications = !c.enable_notifications,
+            |c| c.notifications_show_body = !c.notifications_show_body,
             |c| c.enable_lyrics = !c.enable_lyrics,
             |c| c.lyrics_translation = !c.lyrics_translation,
         ];
@@ -421,6 +429,20 @@ mod tests {
         ] { assert!(stamp(&a, v) != live); }
         a.module = ActiveModule::Todo;
         assert!(stamp(&a, view) != live);
+    }
+
+    #[test]
+    fn notification_cache_uses_revision_not_text() {
+        let c = Config { enable_notifications: true, ..Default::default() };
+        let mut a = Animation::new();
+        a.module = ActiveModule::Notifications;
+        let key = |revision| {
+            let snapshot = crate::notifications::Snapshot { revision, ..Default::default() };
+            let view = ModuleView { notifications: Some(&snapshot), ..Default::default() };
+            ListKey::new(&c, ThemePalette::preset(c.theme), 1.0, &a, view)
+        };
+        assert!(key(1) == key(1));
+        assert!(key(1) != key(2));
     }
 
     #[test]

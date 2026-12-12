@@ -416,6 +416,7 @@ pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
     sync_audio();
     if hidden {
+        crate::frame::dismiss_notification();
         dismiss_deep();
         crate::interaction::discard_pointer(hwnd);
         PACE.set(Pace::Idle);
@@ -441,7 +442,8 @@ unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, obje
         return;
     }
     if let Some(hwnd) = MAIN_HWND.get() {
-        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(0), LPARAM(0));
+        let foreground = event == EVENT_SYSTEM_FOREGROUND;
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(foreground as usize), LPARAM(0));
     }
 }
 

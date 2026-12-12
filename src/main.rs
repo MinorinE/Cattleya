@@ -10,6 +10,7 @@ mod interaction;
 mod lyrics;
 mod netease_cdp;
 mod netease_log;
+mod notifications;
 mod quota;
 mod render;
 mod settings;
@@ -68,6 +69,7 @@ thread_local! {
     static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
     static LYRICS: RefCell<Option<lyrics::Lyrics>> = const { RefCell::new(None) };
     static QUOTA: RefCell<Option<quota::Quota>> = const { RefCell::new(None) };
+    static NOTIFICATIONS: RefCell<Option<notifications::Notifications>> = const { RefCell::new(None) };
     static TODOS: RefCell<Option<TodoStore>> = const { RefCell::new(None) };
     static CLIPBOARD: RefCell<ClipboardStore> = RefCell::new(ClipboardStore::default());
     static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
@@ -276,6 +278,7 @@ pub(crate) fn select_module(requested: ActiveModule) {
             }
         });
     }
+    if module == ActiveModule::Notifications { update_notifications(None); }
     if MODULE.replace(module) != module {
         if module == ActiveModule::Quota { refresh_quota(false); }
         interaction::list_changed(true);
@@ -334,6 +337,61 @@ fn stop_quota() {
     if let Some(mut engine) = QUOTA.take() { engine.clear_and_shrink(); }
 }
 
+fn stop_notifications() {
+    if let Some(mut engine) = NOTIFICATIONS.take() { engine.clear_and_shrink(); }
+    frame::dismiss_notification();
+}
+
+fn release_module_pixels() {
+    RENDERER.with(|slot| {
+        if let Ok(mut state) = slot.try_borrow_mut() {
+            if let Some(renderer) = state.as_mut() { renderer.release_modules(); }
+        }
+    });
+}
+
+// WM_NOTIFICATIONS_READY delivers a generation, not a pointer or toast data.
+// Existing activation events recheck consent without an idle timer.
+fn update_notifications(generation: Option<usize>) -> bool {
+    let change = NOTIFICATIONS.with(|slot| {
+        let mut state = slot.try_borrow_mut().ok()?;
+        let engine = state.as_mut()?;
+        let (revision, had_rows) = {
+            let old = engine.snapshot();
+            (old.revision, !old.rows.is_empty())
+        };
+        let fresh = match generation {
+            Some(id) => engine.drain(id),
+            None => { engine.check_access(); false }
+        };
+        let snapshot = engine.snapshot();
+        if revision == snapshot.revision { return None; }
+        let badge = if fresh && CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
+            && MAIN_HWND.get().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
+            && engine.session_unlocked()
+        {
+            snapshot.rows.first().map(render::island_badge)
+        } else { None };
+        Some((had_rows && snapshot.rows.is_empty(), badge))
+    });
+    let Some((revoked, badge)) = change else { return false };
+    let mut repaint = false;
+    if revoked {
+        repaint = frame::dismiss_notification();
+        release_module_pixels();
+    }
+    if let Some(text) = badge {
+        frame::show_notification(text, std::time::Instant::now());
+        repaint = true;
+    }
+    // Never invalidate a pressed todo/clipboard row for an unrelated toast.
+    if MODULE.get() == ActiveModule::Notifications {
+        interaction::list_changed(false);
+        repaint |= MORPH.get() > 0.0;
+    }
+    repaint && !FULLSCREEN_HIDDEN.get()
+}
+
 fn sync_lyrics(hwnd: HWND) {
     if !CONFIG.with(|slot| slot.borrow().enable_lyrics) { return; }
     let (_, media) = smtc::shared_snapshot();
@@ -348,19 +406,30 @@ fn stop_lyrics() {
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
 unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let (changed, closing, start_lyrics) = CONFIG.with(|slot| {
+    let (changed, closing, start_lyrics, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
             v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
-        let changed = flags(&shown) != flags(c);
-        let closing = (shown.enable_todo && !c.enable_todo)
+        let notification_options = |v: &config::Config|
+            (v.enable_notifications, v.notifications_show_body, v.notifications_db_fallback);
+        let reset_notifications = notification_options(&shown) != notification_options(c);
+        let changed = flags(&shown) != flags(c) || reset_notifications;
+        let closing = (shown.enable_notifications && reset_notifications)
+            || (shown.enable_todo && !c.enable_todo)
             || (shown.enable_clipboard && !c.enable_clipboard)
             || (shown.enable_quota && !c.enable_quota)
             || (shown.enable_lyrics && !c.enable_lyrics);
         let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
         shown.copy_modules_from(c);
-        (changed, closing, start_lyrics)
+        (changed, closing, start_lyrics, reset_notifications)
     });
+    if reset_notifications || !c.enable_notifications { stop_notifications(); }
+    if closing { release_module_pixels(); }
+    if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
+        // Consent is requested on this UI thread only after applying settings.
+        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_db_fallback);
+        NOTIFICATIONS.replace(Some(engine));
+    }
     if c.enable_quota {
         QUOTA.with(|slot| {
             // The initial CONFIG already contains the saved flags on startup.
@@ -378,13 +447,6 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
     if !c.enable_todo {
         if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
-    }
-    if closing {
-        RENDERER.with(|slot| {
-            if let Ok(mut state) = slot.try_borrow_mut() {
-                if let Some(renderer) = state.as_mut() { renderer.release_modules(); }
-            }
-        });
     }
     if changed {
         interaction::list_changed(true);
@@ -500,7 +562,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if frame::handle_timer(hwnd, wparam.0) => return LRESULT(0),
         WM_APP_SYNC_FOREGROUND => {
+            let changed = wparam.0 != 0 && update_notifications(None);
             warn("fullscreen visibility", sync_fullscreen(hwnd));
+            if changed { warn("notification access", redraw(hwnd)); }
             raise_above_taskbar(hwnd);
             return LRESULT(0);
         }
@@ -547,7 +611,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
+        WM_WTSSESSION_CHANGE => {
+            let dismissed = frame::dismiss_notification();
+            if update_notifications(None) || dismissed { warn("notification session", redraw(hwnd)); }
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            if message == WM_SETTINGCHANGE { update_notifications(None); }
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
@@ -567,6 +637,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             {
                 warn("spectrum wake", redraw(hwnd));
             }
+            return LRESULT(0);
+        }
+        notifications::WM_NOTIFICATIONS_READY => {
+            if update_notifications(Some(wparam.0)) { warn("notification ready", redraw(hwnd)); }
             return LRESULT(0);
         }
         quota::WM_QUOTA_READY => {
@@ -612,6 +686,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            stop_notifications();
             inline_edit::shutdown();
             stop_lyrics();
             stop_quota();
