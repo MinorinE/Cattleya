@@ -15,6 +15,7 @@ use crate::config::{self, DockMode, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_CARD_S
     MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_CARD_SCALE};
 use crate::frame::{modal, redraw, redraw_frame, refresh_hz, REFRESH_HZ};
 use crate::render::{self, ControlButton, ControlHit};
+use crate::toolbox::CONTROLLER;
 use crate::win32::{mouse_xy, track_mouse_leave, WM_MOUSELEAVE_MSG};
 use crate::{log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WORKER};
 
@@ -135,6 +136,14 @@ pub(crate) fn is_dragging() -> bool { DRAGGING.get() }
 pub(crate) unsafe fn advance_dock(
     hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
 ) -> (bool, Option<Instant>) {
+    // Moving from a dock into its popup must not collapse it underneath the
+    // pointer. A visibility message resumes normal hover on dismissal.
+    if config.toolbox_enabled() {
+        if let Some(expanded) = CONTROLLER.with(|t| t.dock_target()) {
+            HOVER.set(None);
+            return (expanded, None);
+        }
+    }
     if config.dock_mode.can_drag_folded() && is_dragging() { return (false, None); }
     if config.dock_mode == DockMode::Strip && DOCK_PRESS.get().is_some() && MORPH.get() < 0.90 {
         // A held strip must not spring out from under the pointer before the drag threshold.
@@ -153,6 +162,7 @@ pub(crate) unsafe fn advance_dock(
         {
             let scale = render::effective_scale(config, dpi);
             (contains(config, scale, cursor.x, cursor.y)
+                && !(MORPH.get() < 0.30 && render::over_toolbox(config, MORPH.get(), scale, cursor.x, cursor.y))
                 && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none()) || (config.dock_mode.can_drag_folded()
                 && DOCK.with(|slot| slot.borrow().inside)
                 && dock_frame_origin(hwnd, config, dpi, 0.0).is_ok_and(|base|
@@ -476,6 +486,24 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
 fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
     render::contains(c, MORPH.get(), s, x, y)
 }
+
+pub(crate) unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
+    let mut bounds = RECT::default();
+    GetWindowRect(main, &mut bounds)?;
+    let dpi = GetDpiForWindow(main);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let local = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        render::card_rect(&c, MORPH.get(), render::effective_scale(&c, dpi))
+    });
+    Ok(RECT {
+        left: bounds.left.saturating_add(local.left),
+        right: bounds.left.saturating_add(local.right),
+        top: bounds.top.saturating_add(local.top),
+        bottom: bounds.top.saturating_add(local.bottom),
+    })
+}
+
 pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
     let dpi = GetDpiForWindow(hwnd);
     let (x, y) = mouse_xy(l);
@@ -532,7 +560,9 @@ unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<
 fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<ResizeEdge> {
     if morph != 0.0 || c.click_through || matches!(c.dock_mode, DockMode::Floating | DockMode::Strip) { return None; }
     let scale = render::effective_scale(c, dpi);
-    if !render::contains(c, morph, scale, x, y) { return None; }
+    if !render::contains(c, morph, scale, x, y) || render::over_toolbox(c, morph, scale, x, y) {
+        return None;
+    }
     let bounds = render::card_rect(c, morph, scale);
     let zone = (7.0 * dpi as f32 / 96.0).round() as i32;
     if c.dock_mode != DockMode::MiniLeft && x - bounds.left < zone {
@@ -772,6 +802,15 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
     }
     match message {
+        // Keep the owned popup active until we know whether this is a
+        // toggle. Otherwise WA_INACTIVE could close it before button-down.
+        WM_MOUSEACTIVATE if CONTROLLER.with(|t| t.dock_target().is_some()) => {
+            Some(LRESULT(MA_NOACTIVATE as isize))
+        }
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN => {
+            CONTROLLER.with(|t| t.hide());
+            None
+        }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
             let mut point = POINT::default();
             let edge = RESIZING.get().map(|drag| drag.edge).or_else(|| {
@@ -812,6 +851,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_LBUTTONDOWN => {
             if !on_card(hwnd,lparam) {return Some(LRESULT(0));}
+            let hit = control_at(hwnd, lparam);
+            if matches!(hit, Some(ControlHit::Toolbox)) {
+                let result = card_screen_rect(hwnd).and_then(|card| CONTROLLER.with(|t| t.toggle(hwnd, card)));
+                warn("toggle toolbox", result);
+                return Some(LRESULT(0));
+            }
+            CONTROLLER.with(|t| t.hide());
             let mode=CONFIG.with(|slot|slot.borrow().dock_mode);
             let (x, y) = mouse_xy(lparam);
             if let Some(drag) = seek_at(hwnd, lparam, None) {
@@ -844,7 +890,6 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 warn("press folded dock", redraw(hwnd));
                 return Some(LRESULT(0));
             }
-            let hit = control_at(hwnd, lparam);
             if matches!(hit, Some(ControlHit::Favorite)) {
                 return Some(LRESULT(0));
             }

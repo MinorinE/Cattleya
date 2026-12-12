@@ -370,6 +370,11 @@ pub(super) unsafe fn row_draw(
             0.8 * (1. - 0.45 * dim)
         },
     );
+    if k == ClipboardLimit {
+        g.text(surf, layout::field_note(label, r),
+            "应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。",
+            1, LEFT, PALETTE.label, 1.);
+    }
     g.alpha *= 1. - 0.55 * dim;
     match row.kind {
         Text | Number => field_box(g, surf, u, k, Hit::Field(k), r),
@@ -416,6 +421,7 @@ pub(super) unsafe fn row_draw(
             );
             let read = match k {
                 DurationSec => format!("{val} ms"),
+                ClipboardLimit => format!("{val} 条"),
                 Alpha if val == 0. => "0 · 无框".into(),
                 Alpha => format!("{}% ({val})", (val * 100. / 255.).round()),
                 CardScale | IslandScale | MiniScale => format!("{}%", (val * 100.).round()),
@@ -424,7 +430,7 @@ pub(super) unsafe fn row_draw(
             if k == Alpha && val == 0. {
                 g.text(
                     surf,
-                    layout::alpha_note(label, r),
+                    layout::field_note(label, r),
                     "外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。",
                     1,
                     LEFT,

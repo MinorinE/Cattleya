@@ -1,6 +1,7 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod audio;
+mod clipboard;
 mod config;
 mod desktop;
 mod frame;
@@ -8,6 +9,8 @@ mod interaction;
 mod render;
 mod settings;
 mod smtc;
+mod todo;
+mod toolbox;
 mod win32;
 
 use std::cell::{Cell, RefCell};
@@ -51,6 +54,7 @@ pub(crate) unsafe fn trim_memory() {
 pub(crate) const WM_APP_MEDIA_UPDATE: u32 = WM_APP + 1;
 pub(crate) const WM_APP_AUDIO_ACTIVE: u32 = WM_APP + 6;
 const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
+const WM_APP_TOOLBOX_CHANGED: u32 = WM_APP + 7;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
@@ -142,10 +146,10 @@ unsafe fn run() -> Result<()> {
         config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
         let result = show_and_dispatch(hwnd, &config);
-        RENDERER.with(|slot| slot.borrow_mut().take());
         if IsWindow(hwnd).as_bool() {
             DestroyWindow(hwnd)?;
         }
+        RENDERER.with(|slot| slot.borrow_mut().take());
         result
     });
     UnregisterClassW(class_name, instance)?;
@@ -164,6 +168,7 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     position(hwnd,config,true)?;
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
+    warn("configure toolbox", apply_toolbox(hwnd, config));
     let _hooks = desktop::install_event_hooks();
     apply_topmost(hwnd, config.always_on_top)?;
     sync_fullscreen(hwnd)?;
@@ -237,8 +242,27 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
     c
 }
 
+// Called only for persisted settings. Drafts must never start listening, clear
+// pinned entries, trim the history, or open a user's todo file.
+unsafe fn apply_toolbox(hwnd: HWND, c: &config::Config) -> Result<()> {
+    let changed = CONFIG.with(|slot| {
+        let mut shown = slot.borrow_mut();
+        let changed = shown.toolbox_enabled() != c.toolbox_enabled();
+        shown.copy_toolbox_from(c);
+        changed
+    });
+    let result = toolbox::CONTROLLER.with(|t| {
+        t.configure(hwnd, c.enable_todo, c.enable_clipboard, c.clipboard_limit)
+    });
+    if changed {
+        warn("toolbox icon", redraw(hwnd));
+    }
+    result
+}
+
 unsafe fn reload(hwnd: HWND) -> Result<()> {
     let loaded = with_system_autostart(config::Config::load());
+    warn("reload toolbox", apply_toolbox(hwnd, &loaded));
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.
     settings::sync_external();
@@ -279,7 +303,12 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
             }
         });
     }
-    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    CONFIG.with(|slot| {
+        let mut shown = slot.borrow_mut();
+        let mut projected = c.clone();
+        projected.copy_toolbox_from(&shown);
+        *shown = projected;
+    });
     if c.click_through != old.click_through {
         set_click_through(hwnd, c.click_through)?;
     }
@@ -336,6 +365,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                 pos.flags &= !SWP_SHOWWINDOW;
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
+        WM_CLIPBOARDUPDATE => {
+            toolbox::CONTROLLER.with(|t| t.on_clipboard_update());
+            return LRESULT(0);
+        }
+        WM_APP_TOOLBOX_CHANGED => {
+            warn("toolbox dock", redraw(hwnd));
+            return LRESULT(0);
         }
         WM_APP_TRAY => {
             desktop::on_tray(hwnd, wparam, lparam);
@@ -394,6 +431,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => "Escape",
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
+            toolbox::CONTROLLER.with(|t| t.shutdown());
             finish_resize(hwnd);
             interaction::discard_pointer(hwnd);
             settings::shutdown();

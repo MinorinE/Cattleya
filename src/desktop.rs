@@ -2,10 +2,10 @@ use crate::{
     config::{self, CardStyle, DockMode},
     frame::{modal, redraw, sync_dock_timer, sync_window_timer, PACE},
     interaction::{
-        clear_dock_hover, clear_pointer, dock_pinned, monitor_bounds, position, save_position, toggle_dock_pin,
+        card_screen_rect, clear_dock_hover, clear_pointer, dock_pinned, monitor_bounds, position, save_position, toggle_dock_pin,
     },
     log, reload, render::{self, Pace}, reposition_dock, set_click_through, settings, smtc,
-    sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
+    sync_audio, toolbox::{Tab, CONTROLLER}, warn, CONFIG, MAIN_HWND, RENDERER,
 };
 use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path};
 use windows::{
@@ -283,6 +283,7 @@ pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
     sync_audio();
     if hidden {
+        CONTROLLER.with(|t| t.hide());
         PACE.set(Pace::Idle);
         sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
@@ -411,13 +412,14 @@ pub(crate) unsafe fn remove_tray(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
+    CONTROLLER.with(|t| t.hide());
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let (locked, topmost, hide) = CONFIG.with(|slot| {
+    let (locked, topmost, hide, todo, clipboard) = CONFIG.with(|slot| {
         let c = slot.borrow();
-        (c.click_through, c.always_on_top, c.hide_on_fullscreen)
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard)
     });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
@@ -425,6 +427,8 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        if todo { AppendMenuW(popup, MF_STRING, 8, w!("待办清单"))?; }
+        if clipboard { AppendMenuW(popup, MF_STRING, 9, w!("剪贴板历史"))?; }
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         let (mode, style) = CONFIG.with(|slot| {
             let c = slot.borrow();
@@ -464,6 +468,11 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
+        id @ (8 | 9) => {
+            let card = card_screen_rect(hwnd)?;
+            let tab = if id == 8 { Tab::Todo } else { Tab::Clipboard };
+            CONTROLLER.with(|t| t.open(hwnd, card, tab))?;
+        }
         id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             let previous = c.dock_mode;

@@ -21,7 +21,7 @@ use crate::{
         MIN_TITLE_SIZE,
     },
     render::{
-        card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
+        card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
         Spring, Surface,
     },
     win32::mouse_xy,
@@ -159,26 +159,6 @@ struct Page {
     programmatic: Cell<bool>,
     painting: Cell<bool>,
     shutting_down: Cell<bool>,
-}
-unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
-    let mut bounds = RECT::default();
-    GetWindowRect(main, &mut bounds)?;
-    let m = crate::interaction::MORPH.get();
-    let dpi = GetDpiForWindow(main);
-    if dpi == 0 {
-        return Err(Error::from_win32());
-    }
-    let local = crate::CONFIG.with(|c| {
-        let c = c.borrow();
-        card_rect(&c, m, crate::render::effective_scale(&c, dpi))
-    });
-    let screen = RECT {
-        left: bounds.left.saturating_add(local.left),
-        right: bounds.left.saturating_add(local.right),
-        top: bounds.top.saturating_add(local.top),
-        bottom: bounds.top.saturating_add(local.bottom),
-    };
-    Ok(screen)
 }
 fn settings_placement(config: &Config, card: RECT, work: RECT, dpi: u32) -> (POINT, SIZE) {
     let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.).round() as i32;
@@ -417,7 +397,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         }
         CLASS_INSTANCE.set(Some(instance));
     }
-    let screen = card_screen_rect(main)?;
+    let screen = crate::interaction::card_screen_rect(main)?;
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()

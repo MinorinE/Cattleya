@@ -128,7 +128,7 @@ pub(super) fn edit_text(r: Box2) -> Box2 {
     area(r.x + 10., r.y + (r.h - 20.) / 2., r.w - 20., 20.)
 }
 
-pub(super) fn alpha_note(label: Box2, r: Box2) -> Box2 {
+pub(super) fn field_note(label: Box2, r: Box2) -> Box2 {
     area(label.x, r.y + r.h + 6., r.x + r.w - label.x, 18.)
 }
 
@@ -148,8 +148,8 @@ impl Ui {
         if self.popup_open && self.popup == Some(k) {
             let p = preset_rect(r, 0);
             p.y + p.h
-        } else if k == Key::Alpha && self.draft.bg_alpha == 0 {
-            let note = alpha_note(r, r);
+        } else if k == Key::ClipboardLimit || (k == Key::Alpha && self.draft.bg_alpha == 0) {
+            let note = field_note(r, r);
             note.y + note.h
         } else {
             r.y + r.h
@@ -360,6 +360,27 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn clipboard_readout_and_track_only_accept_input_when_enabled() {
+        let mut u = Ui::new(crate::config::Config::default());
+        let k = Key::ClipboardLimit;
+        u.page = k.row().page;
+        u.reveal(k);
+        let r = u.edit_rect(k).physical(1.5);
+        let point = ((r.left + r.right) as i32 / 2, (r.top + r.bottom) as i32 / 2);
+        assert!(!u.keyboard_targets().contains(&Hit::Field(k)));
+        assert!(!u.keyboard_targets().contains(&Hit::Readout(k)));
+        assert_ne!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
+        u.set(Key::EnableClipboard, "true".into());
+        assert!(u.keyboard_targets().contains(&Hit::Field(k)));
+        assert_eq!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
+        let track = slider_rects(u.boxes(k).1).track.physical(1.5);
+        u.drag(Hit::Field(k), track.right as i32, 1.5);
+        assert_eq!(u.draft.clipboard_limit, 100);
+        u.drag(Hit::Field(k), track.left as i32, 1.5);
+        assert_eq!(u.draft.clipboard_limit, 10);
+    }
 
     #[test]
     fn grid_breakpoints_match_specification() {

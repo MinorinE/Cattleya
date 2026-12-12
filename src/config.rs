@@ -32,6 +32,8 @@ pub(crate) const MIN_EDGE_SNAP_DISTANCE: i32 = 0;
 pub(crate) const MAX_EDGE_SNAP_DISTANCE: i32 = 96;
 pub(crate) const MIN_PEEK_DURATION_SEC: f32 = 0.0;
 pub(crate) const MAX_PEEK_DURATION_SEC: f32 = 15.0;
+pub(crate) const MIN_CLIPBOARD_LIMIT: u32 = 10;
+pub(crate) const MAX_CLIPBOARD_LIMIT: u32 = 100;
 
 const TEMPLATE: &str = "\
 # 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）
@@ -86,6 +88,11 @@ click_through=false
 always_on_top=true
 autostart=false
 hide_on_fullscreen=true
+
+# 工具抽屉（剪贴板历史只保存在内存中，保留条数 10 至 100）
+enable_todo=false
+enable_clipboard=false
+clipboard_limit=30
 
 # 设置窗界面状态（坐标留空表示居中）
 settings_w=760
@@ -348,6 +355,9 @@ pub(crate) struct Config {
     pub always_on_top: bool,
     pub autostart: bool,
     pub hide_on_fullscreen: bool,
+    pub enable_todo: bool,
+    pub enable_clipboard: bool,
+    pub clipboard_limit: u32,
     pub settings_w: i32,
     pub settings_h: i32,
     pub settings_x: Option<i32>,
@@ -396,6 +406,9 @@ impl Default for Config {
             always_on_top: true,
             autostart: false,
             hide_on_fullscreen: true,
+            enable_todo: false,
+            enable_clipboard: false,
+            clipboard_limit: 30,
             settings_w: 760,
             settings_h: 500,
             settings_x: None,
@@ -405,15 +418,15 @@ impl Default for Config {
     }
 }
 
-fn config_path(appdata: &Path) -> PathBuf {
-    appdata.join("Cattleya").join("config.ini")
+pub(crate) fn app_data_dir() -> io::Result<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("Cattleya"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))
 }
 
 fn config_text() -> io::Result<(PathBuf, String)> {
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))?;
-    let path = config_path(&appdata);
+    let path = app_data_dir()?.join("config.ini");
     let text = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
     Ok((path, text))
 }
@@ -429,10 +442,7 @@ fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
         Err(err) => return Err(err),
     };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    match write_config(path, &text, false) {
+    match write_atomic(path, &text, false) {
         Ok(()) => Ok(text),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(path),
         Err(err) => Err(err),
@@ -440,8 +450,11 @@ fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
 }
 
 // Publish only complete files. Unlike an ordinary save, the first migration must never replace a winner.
-fn write_config(path: &Path, text: &str, replace: bool) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str, replace: bool) -> io::Result<()> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
     let (temp, mut file) = loop {
         let n = SERIAL.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), n));
@@ -476,6 +489,16 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 }
 
 impl Config {
+    pub(crate) fn toolbox_enabled(&self) -> bool {
+        self.enable_todo || self.enable_clipboard
+    }
+
+    pub(crate) fn copy_toolbox_from(&mut self, other: &Self) {
+        self.enable_todo = other.enable_todo;
+        self.enable_clipboard = other.enable_clipboard;
+        self.clipboard_limit = other.clipboard_limit;
+    }
+
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
         // Follow preset opacity unless the user moved the independent slider.
         if self.bg_alpha == self.theme.preset_alpha() {
@@ -520,6 +543,11 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<()> {
+        let (path, original) = config_text()?;
+        write_atomic(&path, &self.serialize(&original), true)
+    }
+
+    fn serialize(&self, original: &str) -> String {
         let values = [
             ("x", self.x.to_string()),
             ("y", self.y.to_string()),
@@ -558,6 +586,9 @@ impl Config {
             ("always_on_top", self.always_on_top.to_string()),
             ("autostart", self.autostart.to_string()),
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
+            ("enable_todo", self.enable_todo.to_string()),
+            ("enable_clipboard", self.enable_clipboard.to_string()),
+            ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
             ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
             ("settings_h", self.settings_h.clamp(MIN_SETTINGS_HEIGHT, 2160).to_string()),
@@ -565,7 +596,7 @@ impl Config {
             ("settings_y", self.settings_y.map_or_else(String::new, |y| y.to_string())),
             ("settings_advanced", self.settings_advanced.to_string()),
         ];
-        write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
+        replace_keys(original, &values.each_ref().map(|(key, value)| (*key, value.as_str())))
     }
 
     pub(crate) fn read_saved() -> io::Result<Self> {
@@ -696,6 +727,10 @@ impl Config {
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
                 "autostart" => field!(autostart, value.parse::<bool>().ok()),
                 "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
+                "enable_todo" => field!(enable_todo, value.parse::<bool>().ok()),
+                "enable_clipboard" => field!(enable_clipboard, value.parse::<bool>().ok()),
+                "clipboard_limit" => field!(clipboard_limit, value.parse::<u32>().ok()
+                    .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
                 "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_WIDTH, 3840))),
                 "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_HEIGHT, 2160))),
                 "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
@@ -748,30 +783,34 @@ impl FpsMode {
 }
 
 pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
-        let (path, original) = config_text()?;
-        let mut updated = String::new();
-        let mut seen = vec![false; pairs.len()];
-        for line in original.split_inclusive('\n') {
-            let body = line.trim_end_matches(['\r', '\n']);
-            if let Some((key, _)) = body.split_once('=') {
-                if let Some(i) = pairs.iter().position(|(k, _)| *k == key.trim_start_matches('\u{feff}').trim()) {
-                    updated.push_str(key);
-                    updated.push('=');
-                    updated.push_str(pairs[i].1);
-                    updated.push_str(&line[body.len()..]);
-                    seen[i] = true;
-                    continue;
-                }
+    let (path, original) = config_text()?;
+    write_atomic(&path, &replace_keys(&original, pairs), true)
+}
+
+fn replace_keys(original: &str, pairs: &[(&str, &str)]) -> String {
+    let mut updated = String::new();
+    let mut seen = vec![false; pairs.len()];
+    for line in original.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some((key, _)) = body.split_once('=') {
+            if let Some(i) = pairs.iter().position(|(k, _)| *k == key.trim_start_matches('\u{feff}').trim()) {
+                updated.push_str(key);
+                updated.push('=');
+                updated.push_str(pairs[i].1);
+                updated.push_str(&line[body.len()..]);
+                seen[i] = true;
+                continue;
             }
-            updated.push_str(line);
         }
-        let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
-        for ((key, value), found) in pairs.iter().zip(seen) {
-            if found { continue; }
-            if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
-            updated.push_str(&format!("{key}={value}{newline}"));
-        }
-        write_config(&path, &updated, true)
+        updated.push_str(line);
+    }
+    let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    for ((key, value), found) in pairs.iter().zip(seen) {
+        if found { continue; }
+        if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
+        updated.push_str(&format!("{key}={value}{newline}"));
+    }
+    updated
 }
 
 pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
@@ -781,6 +820,33 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn toolbox_defaults_and_limits() {
+        for text in ["", TEMPLATE, "enable_todo=on\nenable_clipboard=1\nclipboard_limit=no"] {
+            let (c, _) = Config::parse(text, |_| {});
+            assert!(!c.enable_todo && !c.enable_clipboard);
+            assert_eq!(c.clipboard_limit, 30);
+        }
+        for (limit, expected) in [(0, 10), (10, 10), (39, 39), (100, 100), (101, 100)] {
+            let (c, _) = Config::parse(&format!("clipboard_limit={limit}"), |w| panic!("{w}"));
+            assert_eq!(c.clipboard_limit, expected);
+        }
+    }
+
+    #[test]
+    fn toolbox_keys_round_trip_in_old_and_new_ini_files() {
+        for (enable_todo, enable_clipboard) in [(true, false), (false, true), (true, true)] {
+            let c = Config { enable_todo, enable_clipboard, clipboard_limit: 53, ..Config::default() };
+            for original in ["# old\r\nx=10", TEMPLATE] {
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!((saved.enable_todo, saved.enable_clipboard, saved.clipboard_limit),
+                    (enable_todo, enable_clipboard, 53));
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
 
     #[test]
     fn card_aliases_never_override_explicit_scales() {
@@ -806,8 +872,7 @@ mod tests {
             std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
         fs::create_dir(&root)?;
-        let target = config_path(&root.join("Roaming"));
-        assert_eq!(target, root.join("Roaming").join("Cattleya").join("config.ini"));
+        let target = root.join("Roaming").join("Cattleya").join("config.ini");
         let legacy = root.join("config.ini");
         let source = "\u{feff}; 旧设置\r\nui_scale=1.23\r\nunknown=x";
         fs::write(&legacy, source)?;
@@ -816,7 +881,7 @@ mod tests {
 
         fs::write(&target, "card_scale=0.95")?;
         // Simulate another instance publishing the new INI after the initial read.
-        assert_eq!(write_config(&target, source, false).err().map(|e| e.kind()),
+        assert_eq!(write_atomic(&target, source, false).err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists));
         assert_eq!(load_or_migrate(&target, &legacy)?, "card_scale=0.95");
         assert_eq!(fs::read_to_string(&legacy)?, source);

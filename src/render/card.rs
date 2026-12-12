@@ -1,8 +1,8 @@
 use super::animation::Animation;
 use super::layout::{
     buttons, card_rect, corner_inset, cover_radius, expanded_size, favorite_rect, geometry,
-    island_scale_ratio, island_text_width, lerp, mini_scale_ratio, progress_track, scaled_size,
-    smooth, ControlButton, Geometry, COVER_INSET, ISLAND_COVER, ISLAND_INSET, ISLAND_METER_INSET,
+    island_scale_ratio, island_text_width, island_tool_space, lerp, mini_scale_ratio, progress_track, scaled_size,
+    smooth, toolbox_rect, ControlButton, Geometry, COVER_INSET, ISLAND_COVER, ISLAND_INSET, ISLAND_METER_INSET,
     ISLAND_TEXT_GAP,
 };
 use super::surface::{lerp_rgb, rect, RectF, Surface};
@@ -20,6 +20,20 @@ use windows::Win32::Graphics::DirectWrite::{
 pub(super) const CONTROL_ORDER: [ControlButton; 4] = [
     ControlButton::Order, ControlButton::Previous, ControlButton::PlayPause, ControlButton::Next,
 ];
+
+fn draw_toolbox(surf: &mut Surface<'_>, area: RectF, tokens: &ThemePalette) {
+    let side = area.right - area.left;
+    surf.fill_rounded_rect(area, side * 0.32, tokens.card, 0.80);
+    surf.stroke_rounded_rect(area, side * 0.32, tokens.fg, 0.14);
+    for row in [0.25, 0.54] {
+        for col in [0.25, 0.54] {
+            let x = area.left + side * col;
+            let y = area.top + side * row;
+            let d = side * 0.21;
+            surf.fill_rounded_rect(rect(x, y, x + d, y + d), d * 0.28, tokens.fg, 0.94);
+        }
+    }
+}
 
 unsafe fn island_line(
     cached: &mut Option<(String, f32, f32, GlyphMask)>,
@@ -205,6 +219,11 @@ impl Cache {
         } else {
             Ok(())
         };
+        if let Some(area) = toolbox_rect(c, m, s) {
+            surf.set_transform(1.0, ox, oy);
+            surf.set_opacity(if m < 0.30 { ac } else { ae });
+            draw_toolbox(surf, area, tokens);
+        }
         surf.reset_transform();
         surf.set_opacity(1.0);
         if let Some(shape) = &mini_plate {
@@ -285,8 +304,9 @@ impl Cache {
         s: f32, a: &Animation, ac: f32, plate: RectF, (cover_right, cy): (f32, f32),
     ) {
         let tx = cover_right + ISLAND_TEXT_GAP * s;
-        let cx = plate.right - ISLAND_METER_INSET * s;
-        let text_end = if has_media { cx - 15.0 * s } else { plate.right - 14.0 * s };
+        let content_right = plate.right - island_tool_space(c) * s;
+        let cx = content_right - ISLAND_METER_INSET * s;
+        let text_end = if has_media { cx - 15.0 * s } else { content_right - 14.0 * s };
         if let Some((_, title_h, title_w, mask)) = &self.island_title {
             let artist_h = self.island_artist.as_ref().map_or(0.0, |(_, h, _, _)| *h);
             let ty = (cy - (*title_h + artist_h) * 0.5).round();

@@ -27,7 +27,7 @@ pub(super) unsafe fn create_edits(hwnd: HWND, instance: HINSTANCE) -> Result<Vec
         .filter(|r| matches!(r.kind, Color | Number | Text | Slider(..)))
         .map(|r| r.key);
     for (i, key) in fields.enumerate() {
-        let num = if matches!(key, Width | Height) {
+        let num = if matches!(key, Width | Height | ClipboardLimit) {
             ES_NUMBER
         } else {
             0
@@ -230,7 +230,13 @@ impl Page {
             self.request();
             return;
         }
+        let toolbox = crate::apply_toolbox(self.main, &draft);
         self.ui.borrow_mut().mark_saved(draft);
+        if let Err(err) = toolbox {
+            self.ui.borrow_mut().error = Some((EnableClipboard, format!("已保存，切换剪贴板监听失败：{err}")));
+            self.request();
+            return;
+        }
         if close {
             self.close();
         } else {

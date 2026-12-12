@@ -186,6 +186,9 @@ impl Ui {
                 }
             } else if k == FontKey {
                 self.raw.remove(&Family);
+            } else if k == EnableClipboard && !self.draft.enable_clipboard {
+                // An invalid, now disabled readout must not block opting out.
+                self.raw.remove(&ClipboardLimit);
             }
         } else {
             self.raw.insert(k, v);
@@ -224,6 +227,7 @@ impl Ui {
     pub(super) fn preview_candidate(&self, displayed: &Config, dpi: u32) -> Option<Config> {
         let mut candidate = self.draft.clone();
         candidate.autostart = displayed.autostart; // System settings take effect only on Apply/Save.
+        candidate.copy_toolbox_from(displayed);
         (candidate != *displayed && Self::fits(&candidate, dpi)).then_some(candidate)
     }
     pub(super) fn mark_saved(&mut self, draft: Config) {
@@ -372,6 +376,33 @@ mod tests {
         u.set(Autostart, "true".into());
         assert!(u.preview_candidate(&saved, 96).is_none());
         assert!(u.draft.autostart && !u.base.autostart);
+    }
+
+    #[test]
+    fn toolbox_drafts_neither_opt_in_nor_trim_the_live_history() {
+        let saved = Config::default();
+        let mut u = Ui::new(saved.clone());
+        u.set(EnableTodo, "true".into());
+        u.set(EnableClipboard, "true".into());
+        u.set(ClipboardLimit, "63".into());
+        assert_eq!(u.dirty(), 3);
+        assert!(u.preview_candidate(&saved, 96).is_none());
+        u.set(Alpha, "0".into());
+        let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };
+        assert_eq!(shown.bg_alpha, 0);
+        assert!(!shown.toolbox_enabled());
+        assert_eq!(shown.clipboard_limit, 30);
+
+        let active = u.draft.clone();
+        u.mark_saved(active.clone());
+        u.set(ClipboardLimit, "10".into());
+        assert!(u.preview_candidate(&active, 96).is_none());
+        u.set(ClipboardLimit, "101".into());
+        assert_eq!(u.invalid(96).map(|(k, _)| k), Some(ClipboardLimit));
+        u.set(EnableClipboard, "false".into());
+        assert!(u.invalid(96).is_none());
+        assert!(u.preview_candidate(&active, 96).is_none());
+        assert!(u.reset_to_saved() == active);
     }
 
     #[test]

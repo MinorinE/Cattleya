@@ -1,5 +1,6 @@
 //! The inventory order is also the tab order within each page.
 use super::*;
+use crate::config::{MAX_CLIPBOARD_LIMIT, MIN_CLIPBOARD_LIMIT};
 
 macro_rules! settings {
     ($(($key:ident, $label:literal, $page:literal, $kind:expr)),+ $(,)?) => {
@@ -52,6 +53,9 @@ settings![
     (HideOnFullscreen, "全屏时隐藏", 2, Switch),
     (Through, "鼠标穿透", 2, Switch),
     (Fps, "帧率档位", 2, Segments),
+    (EnableTodo, "待办清单", 2, Switch),
+    (EnableClipboard, "剪贴板历史", 2, Switch),
+    (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.)),
     (Width, "画布宽度", 3, Number),
     (Height, "画布高度", 3, Number),
     (Bg, "背景色", 3, Color),
@@ -113,6 +117,9 @@ impl Key {
             AlwaysOnTop => c.always_on_top.to_string(),
             Autostart => c.autostart.to_string(),
             HideOnFullscreen => c.hide_on_fullscreen.to_string(),
+            EnableTodo => c.enable_todo.to_string(),
+            EnableClipboard => c.enable_clipboard.to_string(),
+            ClipboardLimit => c.clipboard_limit.to_string(),
         }
     }
     pub(super) fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
@@ -287,6 +294,13 @@ impl Key {
             AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
             Autostart => c.autostart = v.parse().map_err(|_| bad())?,
             HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
+            EnableTodo => c.enable_todo = v.parse().map_err(|_| bad())?,
+            EnableClipboard => c.enable_clipboard = v.parse().map_err(|_| bad())?,
+            ClipboardLimit => {
+                c.clipboard_limit = v.parse::<u32>().ok()
+                    .filter(|n| (MIN_CLIPBOARD_LIMIT..=MAX_CLIPBOARD_LIMIT).contains(n))
+                    .ok_or_else(|| format!("剪贴板保留条数必须在 {MIN_CLIPBOARD_LIMIT} 到 {MAX_CLIPBOARD_LIMIT} 之间。"))?;
+            }
         }
         Ok(())
     }
@@ -298,6 +312,7 @@ impl Key {
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
+            ClipboardLimit => !c.enable_clipboard,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
             _ => false,
@@ -315,12 +330,37 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 38);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 22);
+        assert_eq!(ROWS.len(), 41);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 25);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn toolbox_controls_validate_and_copy_independently() {
+        let mut c = Config::default();
+        let mut saved = c.clone();
+        assert!(ClipboardLimit.dim(&c));
+        assert!(EnableTodo.assign(&mut c, "true").is_ok());
+        assert!(ClipboardLimit.dim(&c));
+        assert!(EnableClipboard.assign(&mut c, "true").is_ok());
+        assert!(!ClipboardLimit.dim(&c));
+        for limit in ["10", "73", "100"] {
+            assert!(ClipboardLimit.assign(&mut c, limit).is_ok());
+            assert_eq!(ClipboardLimit.value(&c), limit);
+        }
+        for invalid in ["9", "101", "-1", "10.1", ""] {
+            assert!(ClipboardLimit.assign(&mut c, invalid).is_err());
+            assert_eq!(c.clipboard_limit, 100);
+        }
+        for key in [EnableTodo, EnableClipboard, ClipboardLimit] {
+            copy_field(&mut saved, &c, key);
+            assert_eq!(key.value(&saved), key.value(&c));
+        }
+        assert!(saved.enable_todo && saved.enable_clipboard);
+        assert_eq!(saved.clipboard_limit, 100);
+    }
+
     #[test]
     fn strip_and_theme_segments_round_trip_without_resetting_custom_opacity() {
         let mut c = Config::default();
@@ -396,5 +436,8 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         AlwaysOnTop => dst.always_on_top = src.always_on_top,
         Autostart => dst.autostart = src.autostart,
         HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
+        EnableTodo => dst.enable_todo = src.enable_todo,
+        EnableClipboard => dst.enable_clipboard = src.enable_clipboard,
+        ClipboardLimit => dst.clipboard_limit = src.clipboard_limit,
     }
 }
