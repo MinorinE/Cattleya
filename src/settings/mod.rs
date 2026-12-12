@@ -9,15 +9,16 @@ use input::EditFont;
 pub(super) use input::{is_dialog_message, sync_external};
 use scene::{Canvas, Graphics, CENTER, LEFT};
 use state::{Fade, Hit, Motion, Ui};
+pub(crate) use state::media_for_card;
 
 use crate::{
     config::{
         color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, Theme,
         MAX_ARTIST_SIZE, MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
-        MAX_MINI_SCALE, MAX_TITLE_SIZE, MAX_UI_SCALE, MAX_WIDTH,
+        MAX_CARD_SCALE, MAX_ISLAND_SCALE, MAX_MINI_SCALE, MAX_TITLE_SIZE, MAX_WIDTH,
         MIN_ARTIST_SIZE, MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_ISLAND_WIDTH,
-        MIN_MINI_SCALE, MIN_SETTINGS_HEIGHT, MIN_SETTINGS_WIDTH,
-        MIN_TITLE_SIZE, MIN_UI_SCALE,
+        MIN_CARD_SCALE, MIN_ISLAND_SCALE, MIN_MINI_SCALE, MIN_SETTINGS_HEIGHT, MIN_SETTINGS_WIDTH,
+        MIN_TITLE_SIZE,
     },
     render::{
         card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
@@ -139,6 +140,10 @@ thread_local! {
     static CLASS_INSTANCE:Cell<Option<HINSTANCE>>=const{Cell::new(None)};
     static PAGE:RefCell<Option<Rc<Page>>>=const{RefCell::new(None)};
 }
+pub(super) fn preview_page() -> Option<usize> {
+    page().map(|p| p.ui.try_borrow().map_or(0, |ui| ui.page))
+}
+
 fn page() -> Option<Rc<Page>> {
     PAGE.with(|slot| slot.borrow().clone())
 }
@@ -399,7 +404,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         let _ = ShowWindow(p.hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(p.hwnd);
         let _ = SetFocus(p.hwnd);
-        p.push_draft();
+        sync_external();
         p.request();
         return Ok(());
     }
@@ -427,7 +432,8 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         monitor = crate::interaction::monitor_bounds(main)?;
     }
     let work = monitor.rcWork;
-    let config = Config::read_saved().unwrap_or_else(|_| crate::CONFIG.with(|slot| slot.borrow().clone()));
+    let config = crate::with_system_autostart(Config::read_saved()
+        .unwrap_or_else(|_| crate::CONFIG.with(|slot| slot.borrow().clone())));
     let dpi = GetDpiForWindow(main);
     if dpi == 0 {
         return Err(Error::from_win32());
@@ -484,6 +490,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
         p.new_font()?;
         p.frame(true)?;
+        crate::redraw(main)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = SetForegroundWindow(hwnd);
         let _ = SetFocus(hwnd);
@@ -720,6 +727,9 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_NCDESTROY => {
             PAGE.with(|slot| slot.borrow_mut().take());
+            if !p.shutting_down.get() && IsWindow(p.main).as_bool() {
+                crate::warn("end settings preview", crate::redraw(p.main));
+            }
             drop(p);
             crate::trim_memory();
             crate::log(format_args!("Settings closed"));

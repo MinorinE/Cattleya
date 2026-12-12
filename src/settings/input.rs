@@ -202,11 +202,31 @@ impl Page {
             return;
         }
         let draft = self.ui.borrow().draft.clone();
+        let previous = self.ui.borrow().base.autostart;
+        let toggled = draft.autostart != previous;
         let result = crate::preview_settings(self.main, &draft)
-            .map_err(|e| e.to_string())
-            .and_then(|_| draft.save().map_err(|e| e.to_string()));
+            .map_err(|err| (Width, err.to_string()))
+            .and_then(|_| {
+                if toggled {
+                    crate::desktop::set_autostart(draft.autostart)
+                        .map_err(|err| (Autostart, format!("无法更改开机自启：{err}")))?;
+                }
+                draft.save().map_err(|err| {
+                    if toggled {
+                        if let Err(rollback) = crate::desktop::set_autostart(previous) {
+                            return (Autostart, format!("配置保存失败：{err}；恢复开机自启失败：{rollback}"));
+                        }
+                    }
+                    (Width, format!("配置保存失败：{err}"))
+                })
+            });
         if let Err(err) = result {
-            self.ui.borrow_mut().error = Some((Width, err));
+            let actual = crate::desktop::autostart_enabled().unwrap_or(previous);
+            crate::CONFIG.with(|slot| slot.borrow_mut().autostart = actual);
+            let mut ui = self.ui.borrow_mut();
+            ui.base.autostart = actual;
+            ui.error = Some(err);
+            drop(ui);
             self.request();
             return;
         }
@@ -273,7 +293,10 @@ impl Page {
             }
             Hit::Readout(k) => crate::warn("edit slider value", self.show_edit(k)),
             Hit::ResetColor(k) => self.ui.borrow_mut().set(k, String::new()),
-            Hit::Nav(i) => self.ui.borrow_mut().change_page(i),
+            Hit::Nav(i) => {
+                self.ui.borrow_mut().change_page(i);
+                crate::warn("settings preview page", crate::redraw(self.main));
+            }
             Hit::Segment(k, i) => self.ui.borrow_mut().set(k, i.to_string()),
             Hit::Swatch(k) => self.ui.borrow_mut().open_color(k),
             Hit::Field(k) => match k.row().kind {
@@ -565,7 +588,7 @@ impl Ui {
 pub(crate) unsafe fn sync_external() {
     let Some(p) = page() else { return };
     let c = match Config::read_saved() {
-        Ok(c) => c,
+        Ok(c) => crate::with_system_autostart(c),
         Err(e) => {
             crate::log(format_args!("WARN reading saved settings: {e}"));
             p.push_draft();

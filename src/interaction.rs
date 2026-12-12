@@ -4,14 +4,15 @@ use std::time::{Duration, Instant};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MonitorFromWindow, ScreenToClient, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, ScreenToClient, HMONITOR, MONITORINFO,
+    MONITOR_DEFAULTTONEAREST,
 };
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
-use crate::config::{self, DockMode, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_UI_SCALE,
-    MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_UI_SCALE};
+use crate::config::{self, DockMode, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MAX_CARD_SCALE,
+    MIN_ISLAND_WIDTH, MIN_MINI_SCALE, MIN_CARD_SCALE};
 use crate::frame::{modal, redraw, redraw_frame, refresh_hz, REFRESH_HZ};
 use crate::render::{self, ControlButton, ControlHit};
 use crate::win32::{mouse_xy, track_mouse_leave, WM_MOUSELEAVE_MSG};
@@ -89,10 +90,17 @@ struct ResizeDrag {
     last_frame: Instant,
 }
 
+#[derive(Clone, Copy)]
+struct MiniPress {
+    origin: POINT,
+    // Relative grab point survives both a partially expanded card and a DPI change.
+    grip: (f32, f32),
+}
+
 thread_local! {
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
-    static MINI_PRESS: Cell<Option<POINT>> = const { Cell::new(None) };
+    static MINI_PRESS: Cell<Option<MiniPress>> = const { Cell::new(None) };
     static DRAGGING: Cell<bool> = const {Cell::new(false)};
     pub(crate) static MORPH: Cell<f32> = const {Cell::new(1.0)};
     pub(crate) static HOVER: Cell<Option<ControlButton>> = const { Cell::new(None) };
@@ -120,16 +128,20 @@ pub(crate) fn is_dragging() -> bool { DRAGGING.get() }
 pub(crate) unsafe fn advance_dock(
     hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
 ) -> (bool, Option<Instant>) {
-    let mut cursor=POINT::default();
+    if config.dock_mode.is_mini() && is_dragging() { return (false, None); }
+    let mut screen = POINT::default();
+    let have_cursor = !config.dock_mode.is_free() && !config.click_through && GetCursorPos(&mut screen).is_ok();
+    let mut cursor = screen;
     let resizing = RESIZING.get().is_some_and(|drag| drag.edge != ResizeEdge::Corner);
     let inside=!resizing && !config.dock_mode.is_free() && !config.click_through &&
-        GetCursorPos(&mut cursor).is_ok() && ScreenToClient(hwnd,&mut cursor).as_bool() &&
+        have_cursor && ScreenToClient(hwnd,&mut cursor).as_bool() &&
         {
             let scale = render::effective_scale(config, dpi);
             (contains(config, scale, cursor.x, cursor.y)
                 && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none()) || (config.dock_mode.is_mini()
                 && DOCK.with(|slot| slot.borrow().inside)
-                && render::contains(config, 0.0, scale, cursor.x, cursor.y))
+                && mini_frame_origin(hwnd, config, dpi, 0.0).is_ok_and(|base|
+                    render::contains(config, 0.0, scale, screen.x - base.x, screen.y - base.y)))
         };
     if inside && !DOCK.with(|slot| slot.borrow().inside) {
         track_mouse_leave(hwnd);
@@ -184,8 +196,12 @@ fn snap_mode(bounds: RECT, work: RECT, threshold: i32) -> DockMode {
 }
 
 pub(crate) unsafe fn monitor_bounds(hwnd:HWND)->Result<MONITORINFO> {
+    monitor_info(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST))
+}
+
+unsafe fn monitor_info(monitor: HMONITOR) -> Result<MONITORINFO> {
     let mut mi=MONITORINFO{cbSize:std::mem::size_of::<MONITORINFO>() as u32,..Default::default()};
-    if !GetMonitorInfoW(MonitorFromWindow(hwnd,MONITOR_DEFAULTTONEAREST),&mut mi).as_bool() {
+    if !GetMonitorInfoW(monitor,&mut mi).as_bool() {
         SystemParametersInfoW(SPI_GETWORKAREA,0,Some((&mut mi.rcWork as *mut RECT).cast()),SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0))?;
         mi.rcMonitor=mi.rcWork;
     }
@@ -226,6 +242,43 @@ pub(crate) fn settings_origin(card: RECT, work: RECT, size: SIZE, dpi: u32, pref
     point
 }
 
+// Clamp only the painted rectangle. Negative canvas origins are valid, including
+// above a top-docked Mini on the primary monitor.
+fn fit_visible(origin: POINT, r: RECT, work: RECT) -> POINT {
+    let fit = |value: i32, lo: i32, hi: i32| value.clamp(lo, hi.max(lo));
+    POINT {
+        x: fit(origin.x, work.left - r.left, work.right - r.right),
+        y: fit(origin.y, work.top - r.top, work.bottom - r.bottom),
+    }
+}
+
+fn mini_origin(c: &config::Config, s: f32, work: RECT, saved_y: i32, morph: f32) -> POINT {
+    let folded = render::card_rect(c, 0.0, s);
+    let x = if c.dock_mode == DockMode::MiniLeft { work.left - folded.left } else { work.right - folded.right };
+    let anchor = fit_visible(POINT { x, y: saved_y }, folded, work);
+    if morph == 0.0 { return anchor; }
+    // Each animation frame is relative to the same folded anchor; never persist the push.
+    fit_visible(anchor, render::card_rect(c, morph, s), work)
+}
+
+fn physical(logical: i32, dpi: u32) -> i32 {
+    (f64::from(logical) * f64::from(dpi) / 96.0).round() as i32
+}
+
+fn saved_mini_y(y: i32, folded: RECT, work: RECT, dpi: u32) -> i32 {
+    let dip = f64::from(y) * 96.0 / f64::from(dpi);
+    // Round outward at the two endpoints so restoring integer DIPs never loses
+    // the last physical pixel at fractional scaling.
+    (if y <= work.top - folded.top { dip.floor() }
+     else if y >= work.bottom - folded.bottom { dip.ceil() }
+     else { dip.round() }) as i32
+}
+
+pub(crate) unsafe fn mini_frame_origin(hwnd: HWND, c: &config::Config, dpi: u32, morph: f32) -> Result<POINT> {
+    let work = monitor_bounds(hwnd)?.rcWork;
+    Ok(mini_origin(c, render::effective_scale(c, dpi), work, physical(c.y, dpi), morph))
+}
+
 pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
     if c.dock_mode.is_free() && !move_floating {return Ok(());}
     let dpi=GetDpiForWindow(hwnd);
@@ -244,7 +297,7 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
             }
             let tb_h = (tb.bottom - tb.top).max(1);
             render::TASKBAR_HEIGHT.set(tb_h);
-            let pill_h = (render::PILL_HEIGHT * render::effective_scale(c, dpi)).round() as i32;
+            let pill_h = (render::PILL_HEIGHT * render::island_effective_scale(c, dpi)).round() as i32;
             let slack = tb_h - pill_h;
             // The legacy default of six logical pixels is the centered position.
             let offset = px(c.island_offset_y.saturating_sub(6));
@@ -257,10 +310,9 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
             mi.rcMonitor.top,
         ),
         DockMode::Floating=>(px(c.x),px(c.y)),
-        mode @ (DockMode::MiniLeft | DockMode::MiniRight) => {
-            let size = size();
-            (if mode == DockMode::MiniLeft { work.left } else { work.right.saturating_sub(size.cx) },
-                px(c.y).clamp(work.top, work.bottom.saturating_sub(size.cy).max(work.top)))
+        DockMode::MiniLeft | DockMode::MiniRight => {
+            let p = mini_origin(c, render::effective_scale(c, dpi), work, px(c.y), MORPH.get());
+            (p.x, p.y)
         }
     };
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
@@ -275,23 +327,58 @@ pub(crate) unsafe fn save_position(hwnd: HWND,snap:bool) -> Result<()> {
     if dpi == 0 { return Err(Error::from_win32()); }
     let logical = |p: i32| (p as f64 * 96.0 / dpi as f64).round() as i32;
     let mut c=CONFIG.with(|slot|slot.borrow().clone());
+    let old_mode = c.dock_mode;
+    let s = render::effective_scale(&c, dpi);
+    let mut visible = bounds;
+    let work = if snap && old_mode.is_mini() {
+        let local = render::card_rect(&c, 0.0, s);
+        visible = RECT { left: bounds.left + local.left, right: bounds.left + local.right,
+            top: bounds.top + local.top, bottom: bounds.top + local.bottom };
+        let mut cursor = POINT::default();
+        GetCursorPos(&mut cursor)?;
+        monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?.rcWork
+    } else {
+        monitor_bounds(hwnd)?.rcWork
+    };
     if snap {
-        let work=monitor_bounds(hwnd)?.rcWork;
-        let threshold = (c.edge_snap_distance as f32 * dpi as f32 / 96.0).round() as i32;
-        c.dock_mode = if c.edge_snap_enabled { snap_mode(bounds, work, threshold) } else { DockMode::Floating };
-        c.y=logical(bounds.top);
-        position(hwnd,&c,false)?;
-        GetWindowRect(hwnd,&mut bounds)?;
+        c.dock_mode = if c.edge_snap_enabled {
+            snap_mode(visible, work, physical(c.edge_snap_distance, dpi))
+        } else { DockMode::Floating };
     }
-    let mode = c.dock_mode;
-    let x = logical(bounds.left);
-    let y = logical(bounds.top);
-    CONFIG.with(|slot| {
-        let mut c = slot.borrow_mut();
-        c.dock_mode = mode;
-        if mode.is_free() { c.x = x; }
-        if !matches!(mode, DockMode::Island | DockMode::IslandTop) { c.y = y; }
-    });
+    if c.dock_mode != old_mode {
+        reset_dock();
+        let expanded = c.dock_mode.is_free() || old_mode.is_free();
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() { renderer.reset_morph(expanded); }
+            }
+        });
+        MORPH.set(if expanded { 1.0 } else { 0.0 });
+    }
+    if c.dock_mode.is_mini() {
+        let folded = render::card_rect(&c, 0.0, s);
+        let y = if !snap { physical(c.y, dpi) }
+            else if visible.top <= work.top { work.top - folded.top }
+            else if visible.bottom >= work.bottom { work.bottom - folded.bottom }
+            else if old_mode.is_mini() { visible.top - folded.top }
+            else { bounds.top };
+        let anchor = mini_origin(&c, s, work, y, 0.0);
+        c.y = saved_mini_y(anchor.y, folded, work, dpi);
+        let p = mini_origin(&c, s, work, physical(c.y, dpi), MORPH.get());
+        SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
+    } else if c.dock_mode.is_free() {
+        let mut p = POINT { x: bounds.left, y: bounds.top };
+        if old_mode.is_mini() {
+            let r = render::card_rect(&c, 1.0, s);
+            p.x = if old_mode == DockMode::MiniRight { visible.right - r.right } else { visible.left };
+            p = fit_visible(p, r, work);
+            SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
+        }
+        c.x = logical(p.x);
+        c.y = logical(p.y);
+    }
+    let (mode, x, y) = (c.dock_mode, c.x, c.y);
+    CONFIG.with(|slot| *slot.borrow_mut() = c);
     match mode {
         DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
@@ -313,7 +400,7 @@ pub(crate) unsafe fn discard_pointer(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
-    MINI_PRESS.set(None);
+    if MINI_PRESS.take().is_some() { DRAGGING.set(false); }
     HOVER.set(None);
     PRESS.set(None);
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -388,10 +475,10 @@ unsafe fn resize_origin(hwnd: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
         let target = match c.dock_mode {
             DockMode::Floating => {
                 let size = render::physical_size(&c, scale);
-                ResizeTarget::Main { scale: c.ui_scale, width: size.cx as f32 / c.ui_scale, height: size.cy as f32 / c.ui_scale }
+                ResizeTarget::Main { scale: c.card_scale, width: size.cx as f32 / c.card_scale, height: size.cy as f32 / c.card_scale }
             }
             DockMode::Island | DockMode::IslandTop => ResizeTarget::Island {
-                width: c.island_width, offset: c.island_offset_x, scale, dpi_scale,
+                width: c.island_width, offset: c.island_offset_x, scale: render::island_effective_scale(&c, dpi), dpi_scale,
                 centered: c.dock_mode == DockMode::IslandTop,
             },
             DockMode::MiniLeft | DockMode::MiniRight => ResizeTarget::Mini {
@@ -414,8 +501,8 @@ unsafe fn update_resize(hwnd: HWND, drag: ResizeDrag) -> Result<bool> {
         match drag.target {
             ResizeTarget::Main { scale, width, height } => {
                 let delta = (dx * width + dy * height) / (width * width + height * height);
-                let next = hundredths((scale + delta).clamp(MIN_UI_SCALE, MAX_UI_SCALE));
-                std::mem::replace(&mut c.ui_scale, next) != next
+                let next = hundredths((scale + delta).clamp(MIN_CARD_SCALE, MAX_CARD_SCALE));
+                std::mem::replace(&mut c.card_scale, next) != next
             }
             ResizeTarget::Island { width, offset, scale, dpi_scale, centered } => {
                 let multiplier = if centered { 2.0 } else { 1.0 };
@@ -463,7 +550,7 @@ pub(crate) unsafe fn finish_resize(hwnd: HWND) {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         match drag.target {
-            ResizeTarget::Main { .. } => config::update_keys(&[("ui_scale", &format!("{:.2}", c.ui_scale))]),
+            ResizeTarget::Main { .. } => config::update_keys(&[("card_scale", &format!("{:.2}", c.card_scale))]),
             ResizeTarget::Mini { .. } => config::update_keys(&[("mini_scale", &format!("{:.2}", c.mini_scale))]),
             ResizeTarget::Island { centered, .. } => {
                 let width = c.island_width.to_string();
@@ -477,6 +564,59 @@ pub(crate) unsafe fn finish_resize(hwnd: HWND) {
     });
     settings::sync_external();
     warn("resize complete", redraw(hwnd));
+}
+
+unsafe fn press_mini(hwnd: HWND, x: i32, y: i32) -> Result<()> {
+    let mut origin = POINT::default();
+    GetCursorPos(&mut origin)?;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let r = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        render::card_rect(&c, MORPH.get(), render::effective_scale(&c, dpi))
+    });
+    let grip = ((x - r.left) as f32 / (r.right - r.left) as f32,
+        (y - r.top) as f32 / (r.bottom - r.top) as f32);
+    SetCapture(hwnd);
+    MINI_PRESS.set(Some(MiniPress { origin, grip }));
+    Ok(())
+}
+
+fn drag_mini_origin(r: RECT, work: RECT, cursor: POINT, grip: (f32, f32)) -> POINT {
+    fit_visible(POINT {
+        x: cursor.x - r.left - (grip.0 * (r.right - r.left) as f32).round() as i32,
+        y: cursor.y - r.top - (grip.1 * (r.bottom - r.top) as f32).round() as i32,
+    }, r, work)
+}
+
+unsafe fn move_mini(hwnd: HWND, press: MiniPress) -> Result<()> {
+    let mut cursor = POINT::default();
+    GetCursorPos(&mut cursor)?;
+    if !is_dragging()
+        && cursor.x.abs_diff(press.origin.x) < GetSystemMetrics(SM_CXDRAG).max(1) as u32
+        && cursor.y.abs_diff(press.origin.y) < GetSystemMetrics(SM_CYDRAG).max(1) as u32 {
+        return Ok(());
+    }
+    let first = !DRAGGING.replace(true);
+    if first {
+        RENDERER.with(|slot| {
+            if let Ok(mut state) = slot.try_borrow_mut() {
+                if let Some(renderer) = state.as_mut() { renderer.reset_morph(false); }
+            }
+        });
+        MORPH.set(0.0);
+    }
+    let work = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?.rcWork;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let r = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        render::card_rect(&c, 0.0, render::effective_scale(&c, dpi))
+    });
+    let p = drag_mini_origin(r, work, cursor, press.grip);
+    SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)?;
+    if first { redraw(hwnd)?; }
+    Ok(())
 }
 
 unsafe fn drag_card(hwnd: HWND) {
@@ -518,14 +658,9 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 warn("resize", result);
                 return Some(LRESULT(0));
             }
-            if let Some(origin) = MINI_PRESS.get() {
-                let mut point = POINT::default();
-                if GetCursorPos(&mut point).is_ok() &&
-                    ((point.x-origin.x).abs() >= GetSystemMetrics(SM_CXDRAG).max(1) ||
-                     (point.y-origin.y).abs() >= GetSystemMetrics(SM_CYDRAG).max(1)) {
-                    drag_card(hwnd);
-                    return Some(LRESULT(0));
-                }
+            if let Some(press) = MINI_PRESS.get() {
+                warn("move Mini", move_mini(hwnd, press));
+                if is_dragging() { return Some(LRESULT(0)); }
             }
             track_mouse_leave(hwnd);
             let button = button_at(hwnd, lparam);
@@ -557,13 +692,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             }
             if !mode.is_free() && MORPH.get()<0.90 {
                 DOCK.with(|slot|{let mut d=slot.borrow_mut();d.hover_expanded=true;d.transition=None;});
-                if matches!(mode, DockMode::MiniLeft | DockMode::MiniRight) {
-                    let mut point = POINT::default();
-                    if GetCursorPos(&mut point).is_ok() {
-                        SetCapture(hwnd);
-                        MINI_PRESS.set(Some(point));
-                    }
-                }
+                if mode.is_mini() { warn("press Mini", press_mini(hwnd, x, y)); }
                 warn("expand",redraw(hwnd));return Some(LRESULT(0));
             }
             let hit = control_at(hwnd, lparam);
@@ -578,7 +707,9 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 HOVER.set(Some(button));
                 PRESS.set(Some(button));
                 warn("button down", redraw(hwnd));
-            } else if matches!(mode, DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight) {
+            } else if mode.is_mini() {
+                warn("press Mini", press_mini(hwnd, x, y));
+            } else if mode.is_free() {
                 drag_card(hwnd);
             }
             Some(LRESULT(0))
@@ -589,9 +720,15 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 finish_resize(hwnd);
                 return Some(LRESULT(0));
             }
-            if MINI_PRESS.take().is_some() {
+            if let Some(press) = MINI_PRESS.take() {
+                if is_dragging() {
+                    warn("final Mini drag", move_mini(hwnd, press));
+                    DRAGGING.set(false);
+                    warn("save Mini dock", save_position(hwnd, true));
+                }
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-                if PRESS.get().is_none() { warn("mini release", redraw(hwnd)); }
+                warn("mini release", redraw(hwnd));
+                return Some(LRESULT(0));
             }
             if let Some(pressed) = PRESS.take() {
                 if GetCapture() == hwnd { let _ = ReleaseCapture(); }
@@ -623,7 +760,10 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_CAPTURECHANGED => {
             finish_resize(hwnd);
-            MINI_PRESS.set(None);
+            if MINI_PRESS.take().is_some() && DRAGGING.replace(false) {
+                let c = CONFIG.with(|slot| slot.borrow().clone());
+                warn("restore cancelled Mini drag", position(hwnd, &c, false).and_then(|_| redraw(hwnd)));
+            }
             if PRESS.take().is_some() { HOVER.set(None); warn("capture changed", redraw(hwnd)); }
             Some(LRESULT(0))
         }
@@ -695,6 +835,52 @@ mod peek_tests {
             }
             dock.pinned = false;
             assert_eq!(dock.advance(&c, false, 1.0, end), (false, None));
+        }
+    }
+
+    #[test]
+    fn maximum_card_scale_mini_can_drag_to_all_four_corners_and_return_after_expansion() {
+        use config::{CardStyle, MiniStyle, MAX_CARD_SCALE};
+        let work = RECT { left: -1920, top: -233, right: 0, bottom: 847 };
+        for dpi in [96, 120, 144] {
+            for dock_mode in [DockMode::MiniLeft, DockMode::MiniRight] {
+                for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
+                    for mini_style in [MiniStyle::Capsule, MiniStyle::Tab, MiniStyle::HalfDisc, MiniStyle::Vinyl] {
+                        let c = config::Config { dock_mode, card_style, mini_style,
+                            card_scale: MAX_CARD_SCALE, ..Default::default() };
+                        let s = render::effective_scale(&c, dpi);
+                        let r = render::card_rect(&c, 0.0, s);
+                        let canvas = render::physical_size(&c, s);
+                        let left = dock_mode == DockMode::MiniLeft;
+                        for top in [true, false] {
+                            let cursor = POINT { x: if left { work.left } else { work.right - 1 },
+                                y: if top { work.top } else { work.bottom - 1 } };
+                            let drag = drag_mini_origin(r, work, cursor, (0.5, 0.5));
+                            let saved = physical(saved_mini_y(drag.y, r, work, dpi), dpi);
+                            let anchor = mini_origin(&c, s, work, saved, 0.0);
+                            assert_eq!((drag.x, drag.y), (anchor.x, anchor.y));
+                            assert_eq!(if left { anchor.x + r.left } else { anchor.x + r.right },
+                                if left { work.left } else { work.right });
+                            assert_eq!(if top { anchor.y + r.top } else { anchor.y + r.bottom },
+                                if top { work.top } else { work.bottom });
+                            assert!(if top { anchor.y < work.top } else { anchor.y + canvas.cy > work.bottom });
+
+                            let mut previous = anchor;
+                            for frame in 1..=20 {
+                                let m = frame as f32 / 20.0;
+                                let p = mini_origin(&c, s, work, saved, m);
+                                let visible = render::card_rect(&c, m, s);
+                                assert!(p.x + visible.left >= work.left && p.x + visible.right <= work.right);
+                                assert!(p.y + visible.top >= work.top && p.y + visible.bottom <= work.bottom);
+                                assert!(p.y.abs_diff(previous.y) <= (canvas.cy / 20 + 2) as u32);
+                                previous = p;
+                            }
+                            let closed = mini_origin(&c, s, work, saved, 0.0);
+                            assert_eq!((closed.x, closed.y), (anchor.x, anchor.y));
+                        }
+                    }
+                }
+            }
         }
     }
 

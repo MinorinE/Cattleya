@@ -1,5 +1,20 @@
 //! Draft values, interaction state, and the animations that change them.
 use super::*;
+use crate::smtc::MediaSnapshot;
+
+// The sample is display-only. Never publish it to SMTC, transport, audio or the tray.
+pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Option<&MediaSnapshot> {
+    if !editing || live.is_some_and(|m| !m.title.trim().is_empty() || !m.artist.trim().is_empty()
+        || !m.album.trim().is_empty() || !m.cover_bytes.is_empty() || m.timeline.is_some()) {
+        return live;
+    }
+    static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
+    Some(SAMPLE.get_or_init(|| MediaSnapshot {
+        order: Default::default(), timeline: None, app: String::new(), status: "Paused",
+        title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
+        cover_bytes: [].as_slice().into(), cover_hash: 0,
+    }))
+}
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Hit {
@@ -207,7 +222,9 @@ impl Ui {
     // An invalid EDIT string lives in raw, not in the typed draft. It cannot
     // disturb the main card or prevent other valid fields from previewing.
     pub(super) fn preview_candidate(&self, displayed: &Config, dpi: u32) -> Option<Config> {
-        (&self.draft != displayed && Self::fits(&self.draft, dpi)).then(|| self.draft.clone())
+        let mut candidate = self.draft.clone();
+        candidate.autostart = displayed.autostart; // System settings take effect only on Apply/Save.
+        (candidate != *displayed && Self::fits(&candidate, dpi)).then_some(candidate)
     }
     pub(super) fn mark_saved(&mut self, draft: Config) {
         self.base = draft;
@@ -326,6 +343,35 @@ mod tests {
     }
 
     #[test]
+    fn preview_uses_the_live_snapshot_even_when_paused_or_without_art() {
+        let Some(sample) = media_for_card(None, true) else { panic!("missing sample") };
+        assert!(media_for_card(None, false).is_none());
+        let mut real = MediaSnapshot {
+            order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
+            title: "Live title".into(), artist: "Live artist".into(), album: String::new(),
+            cover_bytes: [1u8, 2, 3].as_slice().into(), cover_hash: 7,
+        };
+        for status in ["Playing", "Paused"] {
+            real.status = status;
+            assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, &real)));
+        }
+        real.cover_bytes = [].as_slice().into();
+        assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, &real) && m.cover_bytes.is_empty()));
+        real.title.clear();
+        real.artist.clear();
+        assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, sample)));
+    }
+
+    #[test]
+    fn autostart_is_not_applied_by_live_preview() {
+        let saved = Config::default();
+        let mut u = Ui::new(saved.clone());
+        u.set(Autostart, "true".into());
+        assert!(u.preview_candidate(&saved, 96).is_none());
+        assert!(u.draft.autostart && !u.base.autostart);
+    }
+
+    #[test]
     fn successful_apply_becomes_the_next_cancel_baseline() {
         let mut u = Ui::new(Config::default());
         u.set(Alpha, "0".into());
@@ -342,14 +388,14 @@ mod tests {
     #[test]
     fn actual_drag_uses_the_painted_track_at_each_dpi() {
         let mut u = Ui::new(Config::default());
-        let id = Hit::Field(UiScale);
+        let id = Hit::Field(CardScale);
         u.scroll = 7.25;
         for scale in [1., 1.25, 1.5] {
-            let track = layout::slider_rects(u.boxes(UiScale).1).track.physical(scale);
-            for (x, expected) in [(track.left, MIN_UI_SCALE), (track.right, MAX_UI_SCALE)] {
+            let track = layout::slider_rects(u.boxes(CardScale).1).track.physical(scale);
+            for (x, expected) in [(track.left, MIN_CARD_SCALE), (track.right, MAX_CARD_SCALE)] {
                 assert_eq!(u.hit(x as i32, track.top as i32, scale), Some(id));
                 u.drag(id, x as i32, scale);
-                assert_eq!(u.draft.ui_scale, expected);
+                assert_eq!(u.draft.card_scale, expected);
             }
         }
     }

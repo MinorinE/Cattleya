@@ -495,8 +495,8 @@ mod tests {
 
     #[test]
     fn folded_mini_uses_its_own_scale() {
-        for ui_scale in [0.75, 1.0, 1.60] {
-            let c = Config { dock_mode: DockMode::MiniRight, mini_scale: 1.5, ui_scale, ..Default::default() };
+        for card_scale in [0.75, 1.0, 1.60] {
+            let c = Config { dock_mode: DockMode::MiniRight, mini_scale: 1.5, card_scale, ..Default::default() };
             let s = super::super::layout::effective_scale(&c, 120);
             let folded = card_rect(&c, 0.0, s);
             let expanded = card_rect(&c, 1.0, s);

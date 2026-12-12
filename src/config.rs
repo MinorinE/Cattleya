@@ -1,4 +1,8 @@
-use std::{fs, io::{self, Write}};
+use std::{
+    fs, io::{self, Write}, path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+};
+use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
 
 const LEGACY_DEFAULT_COLORS: (u32, u32, u32, u32) = (0x141416, 0xFFFFFF, 0x8A8A93, 0xF2F2F4);
 const LEGACY_DEFAULT_FONT_FAMILY: &str = "Microsoft YaHei UI";
@@ -10,14 +14,16 @@ pub(crate) const MIN_HEIGHT: i32 = 96;
 pub(crate) const MAX_HEIGHT: i32 = 800;
 pub(crate) const MIN_SETTINGS_WIDTH: i32 = 640;
 pub(crate) const MIN_SETTINGS_HEIGHT: i32 = 420;
-pub(crate) const MIN_UI_SCALE: f32 = 0.75;
-pub(crate) const MAX_UI_SCALE: f32 = 1.60;
+pub(crate) const MIN_CARD_SCALE: f32 = 0.75;
+pub(crate) const MAX_CARD_SCALE: f32 = 1.60;
+pub(crate) const MIN_ISLAND_SCALE: f32 = 0.75;
+pub(crate) const MAX_ISLAND_SCALE: f32 = 1.25;
 pub(crate) const MIN_MINI_SCALE: f32 = 0.75;
 pub(crate) const MAX_MINI_SCALE: f32 = 1.60;
 pub(crate) const MIN_ISLAND_WIDTH: i32 = 176;
 pub(crate) const MAX_ISLAND_WIDTH: i32 = 300;
 pub(crate) const MIN_CORNER_RADIUS: f32 = 0.0;
-pub(crate) const MAX_CORNER_RADIUS: f32 = 48.0;
+pub(crate) const MAX_CORNER_RADIUS: f32 = 28.0;
 pub(crate) const MIN_TITLE_SIZE: f32 = 10.0;
 pub(crate) const MAX_TITLE_SIZE: f32 = 32.0;
 pub(crate) const MIN_ARTIST_SIZE: f32 = 8.0;
@@ -33,7 +39,8 @@ x=100
 y=100
 width=336
 height=96
-ui_scale=1.0
+card_scale=1.0
+island_scale=1.0
 island_width=176
 corner_radius=18
 
@@ -77,6 +84,7 @@ preferred_app=
 fallback_any_player=true
 click_through=false
 always_on_top=true
+autostart=false
 hide_on_fullscreen=true
 
 # 设置窗界面状态（坐标留空表示居中）
@@ -266,7 +274,8 @@ pub(crate) struct Config {
     pub y: i32,
     pub width: i32,
     pub height: i32,
-    pub ui_scale: f32,
+    pub card_scale: f32,
+    pub island_scale: f32,
     pub island_width: i32,
     pub corner_radius: f32,
     pub theme: Theme,
@@ -296,6 +305,7 @@ pub(crate) struct Config {
     pub fallback_any_player: bool,
     pub click_through: bool,
     pub always_on_top: bool,
+    pub autostart: bool,
     pub hide_on_fullscreen: bool,
     pub settings_w: i32,
     pub settings_h: i32,
@@ -312,7 +322,8 @@ impl Default for Config {
             y: 100,
             width: 336,
             height: 96,
-            ui_scale: 1.0,
+            card_scale: 1.0,
+            island_scale: 1.0,
             island_width: 176,
             corner_radius: 18.0,
             theme: Theme::Graphite,
@@ -342,6 +353,7 @@ impl Default for Config {
             fallback_any_player: true,
             click_through: false,
             always_on_top: true,
+            autostart: false,
             hide_on_fullscreen: true,
             settings_w: 760,
             settings_h: 500,
@@ -352,16 +364,68 @@ impl Default for Config {
     }
 }
 
-fn config_text() -> io::Result<String> {
-    let path = std::env::current_exe()?.with_file_name("config.ini");
-    match fs::OpenOptions::new().write(true).create_new(true).open(&path) {
-        Ok(mut file) => {
-            file.write_all(TEMPLATE.as_bytes())?;
-            Ok(TEMPLATE.into())
-        }
+fn config_path(appdata: &Path) -> PathBuf {
+    appdata.join("Cattleya").join("config.ini")
+}
+
+fn config_text() -> io::Result<(PathBuf, String)> {
+    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))?;
+    let path = config_path(&appdata);
+    let text = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
+    Ok((path, text))
+}
+
+fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
+    match fs::read_to_string(path) {
+        Ok(text) => return Ok(text),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+        Err(err) => return Err(err),
+    }
+    let text = match fs::read_to_string(legacy) {
+        Ok(text) => text, // Preserve comments, unknown keys, BOM and line endings; leave the original intact.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
+        Err(err) => return Err(err),
+    };
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
+    match write_config(path, &text, false) {
+        Ok(()) => Ok(text),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(path),
         Err(err) => Err(err),
     }
+}
+
+// Publish only complete files. Unlike an ordinary save, the first migration must never replace a winner.
+fn write_config(path: &Path, text: &str, replace: bool) -> io::Result<()> {
+    static SERIAL: AtomicU64 = AtomicU64::new(0);
+    let (temp, mut file) = loop {
+        let n = SERIAL.fetch_add(1, Ordering::Relaxed);
+        let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), n));
+        match fs::OpenOptions::new().write(true).create_new(true).open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let written = file.write_all(text.as_bytes()).and_then(|()| file.sync_all());
+    drop(file);
+    let result = written.and_then(|()| {
+        if replace {
+            fs::rename(&temp, path)
+        } else {
+            let from = HSTRING::from(temp.as_os_str());
+            let to = HSTRING::from(path.as_os_str());
+            unsafe { MoveFileW(&from, &to) }
+                .map_err(|err| io::Error::from_raw_os_error(err.code().0 & 0xffff))
+        }
+    });
+    if result.is_err() {
+        let _ = fs::remove_file(temp);
+    }
+    result
 }
 
 pub(crate) fn color(value: &str) -> Option<u32> {
@@ -416,7 +480,8 @@ impl Config {
             ("y", self.y.to_string()),
             ("width", self.width.to_string()),
             ("height", self.height.to_string()),
-            ("ui_scale", self.ui_scale.to_string()),
+            ("card_scale", self.card_scale.to_string()),
+            ("island_scale", self.island_scale.to_string()),
             ("island_width", self.island_width.to_string()),
             ("corner_radius", self.corner_radius.to_string()),
             ("theme", self.theme.as_str().to_owned()),
@@ -446,6 +511,7 @@ impl Config {
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
             ("always_on_top", self.always_on_top.to_string()),
+            ("autostart", self.autostart.to_string()),
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
             ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
@@ -458,13 +524,12 @@ impl Config {
     }
 
     pub(crate) fn read_saved() -> io::Result<Self> {
-        let path = std::env::current_exe()?.with_file_name("config.ini");
-        let text = fs::read_to_string(path)?;
+        let (_, text) = config_text()?;
         Ok(Self::parse(&text, crate::log).0)
     }
 
     pub fn load() -> Self {
-        let text = match config_text() {
+        let (_, text) = match config_text() {
             Ok(text) => text,
             Err(err) => {
                 crate::log(format_args!("WARN config.ini: {err}; using defaults"));
@@ -483,6 +548,7 @@ impl Config {
         let defaults = Self::default();
         let mut legacy_portrait = false;
         let mut has_card_style = false;
+        let mut has_card_scale = false;
         let mut loaded_bg = None;
         let mut loaded_title = None;
         let mut loaded_artist = None;
@@ -517,9 +583,16 @@ impl Config {
                 "y" => field!(y, value.parse::<i32>().ok()),
                 "width" => field!(width, value.parse::<i32>().ok().filter(|n| (MIN_WIDTH..=MAX_WIDTH).contains(n))),
                 "height" => field!(height, value.parse::<i32>().ok().filter(|n| (MIN_HEIGHT..=MAX_HEIGHT).contains(n))),
-                "ui_scale" => field!(ui_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_UI_SCALE, MAX_UI_SCALE))),
+                "scale" | "ui_scale" | "card_scale" => {
+                    let explicit = key.trim() == "card_scale";
+                    if explicit || !has_card_scale {
+                        field!(card_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_CARD_SCALE, MAX_CARD_SCALE)));
+                    }
+                    has_card_scale |= explicit;
+                }
+                "island_scale" => field!(island_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_ISLAND_SCALE, MAX_ISLAND_SCALE))),
                 "island_width" => field!(island_width, value.parse::<i32>().ok().map(|v| v.clamp(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH))),
-                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n))),
+                "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS))),
                 "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
                 "bg_color" => loaded_bg = read_color(),
                 "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
@@ -571,6 +644,7 @@ impl Config {
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
+                "autostart" => field!(autostart, value.parse::<bool>().ok()),
                 "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
                 "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_WIDTH, 3840))),
                 "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_HEIGHT, 2160))),
@@ -623,12 +697,7 @@ impl FpsMode {
 }
 
 pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
-        let path = std::env::current_exe()?.with_file_name("config.ini");
-        let original = match fs::read_to_string(&path) {
-            Ok(text) => text,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
-            Err(err) => return Err(err),
-        };
+        let (path, original) = config_text()?;
         let mut updated = String::new();
         let mut seen = vec![false; pairs.len()];
         for line in original.split_inclusive('\n') {
@@ -651,7 +720,7 @@ pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
             if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
             updated.push_str(&format!("{key}={value}{newline}"));
         }
-        fs::write(path, updated)
+        write_config(&path, &updated, true)
 }
 
 pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
@@ -661,6 +730,51 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn card_aliases_never_override_explicit_scales() {
+        for (text, card, island) in [
+            ("scale=1.33", 1.33, 1.0),
+            ("ui_scale=1.18", 1.18, 1.0),
+            ("scale=1.5\ncard_scale=0.8\nisland_scale=1.2\nui_scale=1.1", 0.8, 1.2),
+            ("island_scale=9\ncard_scale=0", MIN_CARD_SCALE, MAX_ISLAND_SCALE),
+            ("card_scale=NaN\nisland_scale=inf", 1.0, 1.0),
+        ] {
+            let (c, _) = Config::parse(text, |_| {});
+            assert_eq!((c.card_scale, c.island_scale, c.mini_scale), (card, island, 1.0));
+        }
+        let (c, _) = Config::parse("corner_radius=48\nautostart=true", |_| {});
+        assert_eq!(c.corner_radius, MAX_CORNER_RADIUS);
+        assert!(c.autostart);
+        assert!(!Config::default().autostart);
+    }
+
+    #[test]
+    fn appdata_migration_does_not_replace_either_copy() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("cattleya-migration-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        fs::create_dir(&root)?;
+        let target = config_path(&root.join("Roaming"));
+        assert_eq!(target, root.join("Roaming").join("Cattleya").join("config.ini"));
+        let legacy = root.join("config.ini");
+        let source = "\u{feff}; 旧设置\r\nui_scale=1.23\r\nunknown=x";
+        fs::write(&legacy, source)?;
+        assert_eq!(load_or_migrate(&target, &legacy)?, source);
+        assert_eq!(fs::read_to_string(&target)?, source);
+
+        fs::write(&target, "card_scale=0.95")?;
+        // Simulate another instance publishing the new INI after the initial read.
+        assert_eq!(write_config(&target, source, false).err().map(|e| e.kind()),
+            Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(load_or_migrate(&target, &legacy)?, "card_scale=0.95");
+        assert_eq!(fs::read_to_string(&legacy)?, source);
+
+        fs::remove_file(&legacy)?;
+        fs::remove_file(&target)?;
+        assert_eq!(load_or_migrate(&target, &legacy)?, TEMPLATE);
+        fs::remove_dir_all(root)
+    }
 
     #[test]
     fn ini_preserves_line_numbers_and_last_assignment() {

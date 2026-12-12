@@ -72,6 +72,49 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rendered_theme_disk_and_ring_have_partial_alpha() -> Result<()> {
+        for scale in [1., 1.25, 1.5] {
+            let mut dib = unsafe { Dib::new(SIZE { cx: 48, cy: 48 })? };
+            let mut surf = unsafe { Surface::new(&mut dib) };
+            surf.clear();
+            let center = (16., 16.);
+            theme_swatch(&mut surf, center, scale, 1., Theme::Graphite, 1.);
+            let (mut disk_aa, mut ring_aa) = (false, false);
+            for (i, pixel) in unsafe { dib.as_slice_mut() }.iter().copied().enumerate() {
+                let alpha = pixel >> 24;
+                if alpha == 0 || alpha == 255 {
+                    continue;
+                }
+                let dx = (i % 48) as f32 + 0.5 - center.0 * scale;
+                let dy = (i / 48) as f32 + 0.5 - center.1 * scale;
+                let r = (dx * dx + dy * dy).sqrt();
+                disk_aa |= (r - 9. * scale).abs() < 0.5;
+                ring_aa |= (r - 12. * scale).abs() < 0.5;
+                for shift in [0, 8, 16] {
+                    assert!(((pixel >> shift) & 255) <= alpha);
+                }
+            }
+            assert!(disk_aa && ring_aa, "missing edge alpha at {scale}x");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn swatch_edges_are_one_physical_pixel_at_all_settings_scales() {
+        for scale in [1., 1.25, 1.5] {
+            let radius = 9. * scale;
+            assert_eq!(sdf_coverage((radius - 0.5) - radius), 1.);
+            assert_eq!(sdf_coverage((radius + 0.25) - radius), 0.15625);
+            assert_eq!(sdf_coverage((radius + 0.5) - radius), 0.);
+            assert_eq!(split_color(0, 0xffffff, scale, 0., scale), 0x808080);
+            assert_eq!(split_color(0, 0xffffff, scale - 1., 0., scale), 0);
+            assert_eq!(split_color(0, 0xffffff, scale + 1., 0., scale), 0xffffff);
+        }
+        assert_eq!(ambient_color(5., 3.), 0xc98588);
+        assert_eq!(ambient_color(5., 0.), 0xc78899);
+    }
+
+    #[test]
     fn status_uses_the_six_design_priorities() {
         assert_eq!(
             status_priority(true, true, true, true, true),
@@ -211,6 +254,73 @@ pub(super) fn toggle(g: &Canvas, surf: &mut Surface<'_>, r: Box2, t: f32, focus:
     g.fill(surf, dot, 4., WIN, t);
     g.stroke(surf, r.inset(-2.), 9., WHITE, focus * 0.55);
 }
+// Signed distance is measured in physical pixels, negative inside the shape.
+fn sdf_coverage(distance: f32) -> f32 {
+    let t = (0.5 - distance).clamp(0., 1.);
+    t * t * (3. - 2. * t)
+}
+
+fn split_color(bg: u32, accent: u32, dx: f32, dy: f32, scale: f32) -> u32 {
+    let t = sdf_coverage((scale - dx - dy) * std::f32::consts::FRAC_1_SQRT_2);
+    let channel = |shift: u32| {
+        let a = ((bg >> shift) & 255) as f32;
+        let b = ((accent >> shift) & 255) as f32;
+        (a + (b - a) * t).round() as u32
+    };
+    (channel(16) << 16) | (channel(8) << 8) | channel(0)
+}
+
+fn ambient_color(dx: f32, dy: f32) -> u32 {
+    const HUES: [u32; 6] = [0xc98588, 0xcbac78, 0x8eb69b, 0x73a3b7, 0x958abf, 0xc48ba9];
+    // Signed perpendicular distances to the six radial dividers.
+    let a = dy;
+    let b = 0.5 * dy - 0.866_025_4 * dx;
+    let c = -0.5 * dy - 0.866_025_4 * dx;
+    let lines = [a, b, c, -a, -b, -c, a];
+    let mut rgb = [0.; 3];
+    let mut total = 0.;
+    for (i, hue) in HUES.into_iter().enumerate() {
+        let weight = sdf_coverage((-lines[i]).max(lines[i + 1]));
+        total += weight;
+        for (channel, shift) in rgb.iter_mut().zip([16, 8, 0]) {
+            *channel += ((hue >> shift) & 255u32) as f32 * weight;
+        }
+    }
+    rgb.into_iter().fold(0, |packed, v| (packed << 8) | (v / total).round() as u32)
+}
+
+fn theme_swatch(surf: &mut Surface<'_>, center: (f32, f32), scale: f32, opacity: f32, theme: Theme, ring: f32) {
+    let (cx, cy) = (center.0 * scale, center.1 * scale);
+    let radius = 9. * scale;
+    let outer = 12. * scale;
+    let (bg, _, _, accent) = theme.preset_colors();
+    let extent = if ring > 0. { outer } else { radius } + 0.5;
+    for y in (cy - extent).floor() as i32..(cy + extent).ceil() as i32 {
+        for x in (cx - extent).floor() as i32..(cx + extent).ceil() as i32 {
+            let dx = x as f32 + 0.5 - cx;
+            let dy = y as f32 + 0.5 - cy;
+            let r = (dx * dx + dy * dy).sqrt();
+            let disk = sdf_coverage(r - radius);
+            let (rgb, alpha) = if disk > 0. {
+                let color = if theme == Theme::Ambient {
+                    ambient_color(dx, dy)
+                } else {
+                    split_color(bg, accent, dx, dy, scale)
+                };
+                (color, disk)
+            } else {
+                // Preserve the original one-physical-pixel selection stroke.
+                (WHITE, ring * sdf_coverage((r - outer + 0.5).abs() - 0.5))
+            };
+            if alpha > 0. {
+                let (x, y) = (x as f32, y as f32);
+                let pixel = crate::render::rect(x, y, x + 1., y + 1.);
+                surf.fill_rounded_rect(pixel, 0., rgb, opacity * alpha);
+            }
+        }
+    }
+}
+
 pub(super) unsafe fn row_draw(
     g: &mut Canvas,
     surf: &mut Surface<'_>,
@@ -284,7 +394,7 @@ pub(super) unsafe fn row_draw(
                 DurationSec => format!("{val} ms"),
                 Alpha if val == 0. => "0 · 无框".into(),
                 Alpha => format!("{}% ({val})", (val * 100. / 255.).round()),
-                UiScale | MiniScale => format!("{}%", (val * 100.).round()),
+                CardScale | IslandScale | MiniScale => format!("{}%", (val * 100.).round()),
                 _ => v,
             };
             if k == Alpha && val == 0. {
@@ -331,50 +441,9 @@ pub(super) unsafe fn row_draw(
             for (i, (&seg, &name)) in boxes.iter().zip(k.segment_names()).enumerate() {
                 let (h, _, f) = effects(u, Hit::Segment(k, i));
                 if k == ThemeKey {
-                    let (bg, _, _, accent) = Theme::ALL[i].preset_colors();
-                    let cx = seg.x + seg.w / 2.;
-                    let dot = area(cx - 9., seg.y, 18., 18.);
-                    g.fill(surf, dot, 9., bg, 1.);
-                    if Theme::ALL[i] == Theme::Ambient {
-                        let hues = [0xc98588, 0xcbac78, 0x8eb69b, 0x73a3b7, 0x958abf, 0xc48ba9];
-                        for y in 0..18 {
-                            for x in 0..18 {
-                                let dx = x as f32 - 8.5;
-                                let dy = y as f32 - 8.5;
-                                if dx * dx + dy * dy <= 81. {
-                                    let angle = dy.atan2(dx).rem_euclid(std::f32::consts::TAU) * 6.
-                                        / std::f32::consts::TAU;
-                                    g.fill(
-                                        surf,
-                                        area(dot.x + x as f32, dot.y + y as f32, 1., 1.),
-                                        0.,
-                                        hues[angle as usize % 6],
-                                        1.,
-                                    );
-                                }
-                            }
-                        }
-                    } else {
-                        for line in 0..18 {
-                            let dy = line as f32 + 0.5 - 9.;
-                            let dx = (81. - dy * dy).sqrt();
-                            let start = (-dy + 1.).clamp(-dx, dx);
-                            g.fill(
-                                surf,
-                                area(cx + start, seg.y + line as f32, dx - start, 1.),
-                                0.,
-                                accent,
-                                1.,
-                            );
-                        }
-                    }
-                    g.stroke(
-                        surf,
-                        dot.inset(-3.),
-                        12.,
-                        WHITE,
-                        if i == idx { 0.86 } else { h * 0.4 },
-                    );
+                    let center = (seg.x + seg.w * 0.5, seg.y + 9.);
+                    let ring = if i == idx { 0.86 } else { h * 0.4 };
+                    theme_swatch(surf, center, g.s, g.alpha, Theme::ALL[i], ring);
                     g.text(
                         surf,
                         area(seg.x, seg.y + 18., seg.w, 16.),

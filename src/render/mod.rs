@@ -27,7 +27,7 @@ use self::theme::ThemeAnimator;
 pub(crate) use self::animation::{shape_ease, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
-    card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip,
+    card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip, island_effective_scale,
     mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
@@ -203,6 +203,7 @@ impl Renderer {
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
         let now = Instant::now();
+        let old_morph = self.morph.value;
         self.cache.update_cover(media, c.cover_transition, !self.suspended, now);
         self.suspended = false;
         let cover_moving = self.cache.advance_cover(now);
@@ -326,7 +327,12 @@ impl Renderer {
                 )?;
             }
         }
-        dib.present_alpha(hwnd, 255)?;
+        let origin = if c.dock_mode.is_mini() && self.morph.value != old_morph
+            && !crate::interaction::is_dragging() {
+            Some(crate::interaction::mini_frame_origin(hwnd, c, dpi, self.morph.value)?)
+        } else { None };
+        // Move and publish the matching pixels in one layered-window update.
+        dib.present_at(hwnd, 255, origin.as_ref())?;
         self.mini_stamp = stamp;
         Ok(pace)
     }

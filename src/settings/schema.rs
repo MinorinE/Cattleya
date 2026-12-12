@@ -29,8 +29,8 @@ settings![
     (Style, "主卡样式", 0, Segments),
     (Transition, "封面转场", 0, Segments),
     (FontKey, "字体预设", 0, Segments),
-    (UiScale, "整体缩放", 0, Slider(0.75, 1.60, 0.01)),
-    (Radius, "圆角", 0, Slider(0., 48., 1.)),
+    (CardScale, "主卡缩放", 0, Slider(MIN_CARD_SCALE, MAX_CARD_SCALE, 0.01)),
+    (Radius, "圆角", 0, Slider(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS, 1.)),
     (Alpha, "不透明度", 0, Slider(0., 255., 1.)),
     (Dock, "停靠形态", 1, Segments),
     (Mini, "Mini 形态", 1, Segments),
@@ -40,12 +40,14 @@ settings![
         1,
         Slider(MIN_MINI_SCALE, MAX_MINI_SCALE, 0.01)
     ),
+    (IslandScale, "灵动岛缩放", 1, Slider(MIN_ISLAND_SCALE, MAX_ISLAND_SCALE, 0.01)),
     (IslandWidth, "灵动岛宽度", 1, Slider(176., 300., 1.)),
     (Snap, "边缘吸附", 1, Switch),
     (Peek, "切歌自动弹出", 2, Switch),
     (DurationSec, "停留时长", 2, Slider(600., 6000., 100.)),
     (Spectrum, "显示频谱", 2, Switch),
     (Progress, "显示进度条", 2, Switch),
+    (Autostart, "开机自启", 2, Switch),
     (AlwaysOnTop, "窗口置顶", 2, Switch),
     (HideOnFullscreen, "全屏时隐藏", 2, Switch),
     (Through, "鼠标穿透", 2, Switch),
@@ -85,7 +87,8 @@ impl Key {
             Accent => format!("#{:06X}", c.accent_color),
             FontKey => (c.font as usize).to_string(),
             Style => (c.card_style as usize).to_string(),
-            UiScale => format!("{:.2}", c.ui_scale),
+            CardScale => format!("{:.2}", c.card_scale),
+            IslandScale => format!("{:.2}", c.island_scale),
             MiniScale => format!("{:.2}", c.mini_scale),
             Family => c.font_family.to_string(),
             TitleSize => c.title_size.to_string(),
@@ -108,6 +111,7 @@ impl Key {
             Progress => c.progress_enabled.to_string(),
             Through => c.click_through.to_string(),
             AlwaysOnTop => c.always_on_top.to_string(),
+            Autostart => c.autostart.to_string(),
             HideOnFullscreen => c.hide_on_fullscreen.to_string(),
         }
     }
@@ -202,23 +206,14 @@ impl Key {
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?
             }
-            UiScale => {
-                c.ui_scale = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| n.is_finite() && (MIN_UI_SCALE..=MAX_UI_SCALE).contains(n))
-                    .ok_or_else(|| {
-                        format!("整体缩放必须在 {MIN_UI_SCALE:.2} 到 {MAX_UI_SCALE:.2} 之间。")
-                    })?;
-            }
-            MiniScale => {
-                c.mini_scale = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| (MIN_MINI_SCALE..=MAX_MINI_SCALE).contains(n))
-                    .ok_or_else(|| {
-                        format!("Mini 缩放必须在 {MIN_MINI_SCALE:.2} 到 {MAX_MINI_SCALE:.2} 之间。")
-                    })?;
+            CardScale | IslandScale | MiniScale => {
+                let (scale, min, max) = match self {
+                    CardScale => (&mut c.card_scale, MIN_CARD_SCALE, MAX_CARD_SCALE),
+                    IslandScale => (&mut c.island_scale, MIN_ISLAND_SCALE, MAX_ISLAND_SCALE),
+                    _ => (&mut c.mini_scale, MIN_MINI_SCALE, MAX_MINI_SCALE),
+                };
+                *scale = v.parse::<f32>().ok().filter(|n| (min..=max).contains(n))
+                    .ok_or_else(|| format!("{}必须在 {min:.2} 到 {max:.2} 之间。", self.row().label))?;
             }
             Family => {
                 if v.is_empty() || v.contains('\0') {
@@ -290,6 +285,7 @@ impl Key {
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
             Through => c.click_through = v.parse().map_err(|_| bad())?,
             AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
+            Autostart => c.autostart = v.parse().map_err(|_| bad())?,
             HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
         }
         Ok(())
@@ -298,7 +294,7 @@ impl Key {
         match self {
             Mini | MiniScale => !c.dock_mode.is_mini(),
             Snap => matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
-            IslandWidth => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
+            IslandWidth | IslandScale => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
@@ -319,8 +315,8 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 36);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 20);
+        assert_eq!(ROWS.len(), 38);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 22);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
@@ -354,7 +350,8 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         FontKey => dst.font = src.font,
         Transition => dst.cover_transition = src.cover_transition,
         Style => dst.card_style = src.card_style,
-        UiScale => dst.ui_scale = src.ui_scale,
+        CardScale => dst.card_scale = src.card_scale,
+        IslandScale => dst.island_scale = src.island_scale,
         Family => dst.font_family = src.font_family.clone(),
         TitleSize => dst.title_size = src.title_size,
         ArtistSize => dst.artist_size = src.artist_size,
@@ -377,6 +374,7 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         Progress => dst.progress_enabled = src.progress_enabled,
         Through => dst.click_through = src.click_through,
         AlwaysOnTop => dst.always_on_top = src.always_on_top,
+        Autostart => dst.autostart = src.autostart,
         HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
     }
 }
