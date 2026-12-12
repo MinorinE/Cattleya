@@ -44,7 +44,7 @@ island_scale=1.0
 island_width=176
 corner_radius=18
 
-# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient）
+# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient | mist | sage | dusk | frost）
 theme=graphite
 bg_color=#18191B
 bg_alpha=240
@@ -70,7 +70,7 @@ mini_style=capsule
 mini_scale=1.00
 cover_transition=lens
 
-# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top | strip）
 dock_mode=floating
 edge_snap_enabled=true
 edge_snap_distance=24
@@ -96,9 +96,13 @@ settings_advanced=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop, Strip }
 
 impl DockMode {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Floating, Self::Island, Self::MiniLeft, Self::MiniRight, Self::IslandTop, Self::Strip,
+    ];
+
     pub(crate) fn is_free(self) -> bool {
         self == Self::Floating
     }
@@ -107,8 +111,19 @@ impl DockMode {
         matches!(self, Self::MiniLeft | Self::MiniRight)
     }
 
-    pub(crate) fn as_str(self)->&'static str {
-        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
+    pub(crate) fn can_drag_folded(self) -> bool {
+        self.is_mini() || self == Self::Strip
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Island => "island",
+            Self::MiniLeft => "mini_left",
+            Self::MiniRight => "mini_right",
+            Self::IslandTop => "island_top",
+            Self::Strip => "strip",
+        }
     }
 }
 
@@ -174,16 +189,24 @@ pub(crate) enum Theme {
     Paper,
     Amber,
     Ambient,
+    Mist,
+    Sage,
+    Dusk,
+    Frost,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Graphite,
         Self::Vinyl,
         Self::Studio,
         Self::Paper,
         Self::Amber,
         Self::Ambient,
+        Self::Mist,
+        Self::Sage,
+        Self::Dusk,
+        Self::Frost,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -194,17 +217,35 @@ impl Theme {
             Self::Paper => "paper",
             Self::Amber => "amber",
             Self::Ambient => "ambient",
+            Self::Mist => "mist",
+            Self::Sage => "sage",
+            Self::Dusk => "dusk",
+            Self::Frost => "frost",
         }
     }
 
-    pub(crate) const LABELS: [&'static str; 6] = [
+    pub(crate) const LABELS: [&'static str; 10] = [
         "深邃石墨",
         "黑胶炭",
         "监听室",
         "宣纸白",
         "琥珀 Hi-Fi",
         "封面氛围",
+        "水雾蓝",
+        "鼠尾草",
+        "暮色紫",
+        "霜白",
     ];
+
+    pub(crate) const fn preset_alpha(self) -> u8 {
+        match self {
+            Self::Mist => 210,
+            Self::Sage => 218,
+            Self::Dusk => 212,
+            Self::Frost => 226,
+            _ => 240,
+        }
+    }
 
     pub(crate) const fn preset_colors(self) -> (u32, u32, u32, u32) {
         let palette = crate::render::ThemePalette::preset(self);
@@ -328,7 +369,7 @@ impl Default for Config {
             corner_radius: 18.0,
             theme: Theme::Graphite,
             bg_color: 0x18191B,
-            bg_alpha: 240,
+            bg_alpha: Theme::Graphite.preset_alpha(),
             title_color: 0xE6E6E3,
             artist_color: 0x7D7F83,
             accent_color: 0xD8D8D4,
@@ -436,6 +477,10 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 
 impl Config {
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
+        // Follow preset opacity unless the user moved the independent slider.
+        if self.bg_alpha == self.theme.preset_alpha() {
+            self.bg_alpha = theme.preset_alpha();
+        }
         self.theme = theme;
         let (bg, title, artist, accent) = theme.preset_colors();
         self.bg_color = bg;
@@ -550,6 +595,7 @@ impl Config {
         let mut has_card_style = false;
         let mut has_card_scale = false;
         let mut loaded_bg = None;
+        let mut loaded_alpha = None;
         let mut loaded_title = None;
         let mut loaded_artist = None;
         let mut loaded_accent = None;
@@ -595,7 +641,10 @@ impl Config {
                 "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS))),
                 "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
                 "bg_color" => loaded_bg = read_color(),
-                "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
+                "bg_alpha" => {
+                    loaded_alpha = value.parse::<u8>().ok();
+                    if loaded_alpha.is_none() { invalid(); }
+                }
                 "title_color" => loaded_title = read_color(),
                 "artist_color" => loaded_artist = read_color(),
                 "accent_color" => loaded_accent = read_color(),
@@ -625,7 +674,8 @@ impl Config {
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
                 "dock_mode" => {
                     legacy_portrait = value == "portrait";
-                    field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
+                    let mode = if legacy_portrait { "floating" } else { value };
+                    field!(dock_mode, DockMode::ALL.into_iter().find(|m| m.as_str() == mode));
                 }
                 "mini_scale" => field!(mini_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_MINI_SCALE, MAX_MINI_SCALE))),
                 "mini_style" => field!(mini_style, MiniStyle::ALL.into_iter().find(|style| style.as_str() == value)),
@@ -672,6 +722,7 @@ impl Config {
             config.artist_color = loaded_artist.unwrap_or(preset.2);
             config.accent_color = loaded_accent.unwrap_or(preset.3);
         }
+        config.bg_alpha = loaded_alpha.unwrap_or_else(|| config.theme.preset_alpha());
         let custom_family = has_font_family
             && font_valid
             && !config.font_family.eq_ignore_ascii_case(LEGACY_DEFAULT_FONT_FAMILY)
@@ -787,6 +838,39 @@ mod tests {
             "WARN config.ini line 5: unknown key unknown",
             "WARN config.ini line 7: invalid width; using default",
         ]);
+    }
+
+    #[test]
+    fn strip_and_existing_modes_keep_independent_style_choices() {
+        for mode in DockMode::ALL {
+            let ini = format!("dock_mode={}\ncard_style=portrait\nmini_style=vinyl", mode.as_str());
+            let (c, migrate) = Config::parse(&ini, |w| panic!("{w}"));
+            assert!(!migrate);
+            assert_eq!(c.dock_mode, mode);
+            assert_eq!(c.card_style, CardStyle::Portrait);
+            assert_eq!(c.mini_style, MiniStyle::Vinyl);
+        }
+        assert_eq!(DockMode::Strip.as_str(), "strip");
+        assert!(!DockMode::Strip.is_free() && !DockMode::Strip.is_mini());
+    }
+
+    #[test]
+    fn old_and_glass_themes_parse_with_or_without_explicit_opacity() {
+        for (key, theme, alpha) in [
+            ("graphite", Theme::Graphite, 240), ("vinyl", Theme::Vinyl, 240),
+            ("studio", Theme::Studio, 240), ("paper", Theme::Paper, 240),
+            ("amber", Theme::Amber, 240), ("ambient", Theme::Ambient, 240),
+            ("mist", Theme::Mist, 210), ("sage", Theme::Sage, 218),
+            ("dusk", Theme::Dusk, 212), ("frost", Theme::Frost, 226),
+        ] {
+            let (c, _) = Config::parse(&format!("theme={key}"), |w| panic!("{w}"));
+            assert_eq!((c.theme, c.bg_alpha), (theme, alpha));
+            assert_eq!(theme.as_str(), key);
+            assert!(!c.has_custom_colors());
+            let ini = format!("bg_alpha=0\ntheme={key}\nbg_color=#010203");
+            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
+            assert_eq!((c.bg_alpha, c.bg_color), (0, 0x010203));
+        }
     }
 
     #[test]

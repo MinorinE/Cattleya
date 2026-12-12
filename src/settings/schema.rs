@@ -240,7 +240,7 @@ impl Key {
                     })?;
             }
             Dock => {
-                c.dock_mode = *MODES
+                c.dock_mode = *DockMode::ALL
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?
             }
@@ -321,6 +321,26 @@ mod tests {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn strip_and_theme_segments_round_trip_without_resetting_custom_opacity() {
+        let mut c = Config::default();
+        for mode in DockMode::ALL {
+            let value = (mode as usize).to_string();
+            assert!(Dock.assign(&mut c, &value).is_ok());
+            assert_eq!(Dock.value(&c), value);
+        }
+        assert_eq!(c.dock_mode, DockMode::Strip);
+        for theme in Theme::ALL {
+            let value = (theme as usize).to_string();
+            assert!(ThemeKey.assign(&mut c, &value).is_ok());
+            assert_eq!(ThemeKey.value(&c), value);
+            assert_eq!(c.bg_alpha, theme.preset_alpha());
+        }
+        assert!(Alpha.assign(&mut c, "0").is_ok());
+        assert!(ThemeKey.assign(&mut c, "0").is_ok());
+        assert_eq!(c.bg_alpha, 0);
+    }
+
     #[test]
     fn advanced_count_and_validation() {
         let defaults = Config::default();

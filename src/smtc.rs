@@ -26,6 +26,7 @@ const MANAGER_TIMEOUT: Duration = Duration::from_millis(2500);
 const PROPS_TIMEOUT: Duration = Duration::from_millis(1500);
 const COVER_TIMEOUT: Duration = Duration::from_millis(1500);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(1000);
+const TICKS_PER_MS: i64 = 10_000;
 
 #[derive(Default)]
 struct CancelState {
@@ -154,6 +155,7 @@ fn wait_op<T: RuntimeType + 'static>(
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct TimelineSnapshot {
+    pub(crate) track_id: u64,
     pub start_ms: i64,
     pub end_ms: i64,
     pub position_ms: i64,
@@ -167,19 +169,36 @@ impl TimelineSnapshot {
         Some(((self.position_ms as f64 - self.start_ms as f64 + elapsed)
             / (self.end_ms as f64 - self.start_ms as f64)).clamp(0.0, 1.0) as f32)
     }
+
+    fn seek_ticks(&self, progress: f32, min_seek: i64, max_seek: i64) -> Option<i64> {
+        if !progress.is_finite() || self.end_ms <= self.start_ms { return None; }
+        let start = self.start_ms.saturating_mul(TICKS_PER_MS);
+        let end = self.end_ms.saturating_mul(TICKS_PER_MS);
+        // A player may leave both seek limits at zero. Otherwise the available
+        // range can be narrower than the full duration drawn on the card.
+        let (min, max) = if (min_seek, max_seek) == (0, 0) {
+            (start.max(0), end)
+        } else {
+            (start.max(0).max(min_seek), end.min(max_seek))
+        };
+        if max <= min { return None; }
+        let fraction = f64::from(progress.clamp(0.0, 1.0));
+        let target = start as f64 + (end as f64 - start as f64) * fraction;
+        Some((target.round() as i64).clamp(min, max))
+    }
 }
 
-fn timeline(session: &Session, playing: bool) -> Result<TimelineSnapshot> {
+fn timeline(session: &Session, playing: bool, track_id: u64) -> Result<TimelineSnapshot> {
     let props = session.GetTimelineProperties()?;
-    let start_ms = props.StartTime()?.Duration / 10_000;
-    let end_ms = props.EndTime()?.Duration / 10_000;
-    let mut position_ms = props.Position()?.Duration / 10_000;
+    let start_ms = props.StartTime()?.Duration / TICKS_PER_MS;
+    let end_ms = props.EndTime()?.Duration / TICKS_PER_MS;
+    let mut position_ms = props.Position()?.Duration / TICKS_PER_MS;
     if playing {
         if let Ok(updated) = props.LastUpdatedTime() {
             if updated.UniversalTime > 0 {
                 if let Ok(unix) = SystemTime::now().duration_since(UNIX_EPOCH) {
                     let windows_ms = unix.as_millis() as i64 + 11_644_473_600_000;
-                    let delta = windows_ms - updated.UniversalTime / 10_000;
+                    let delta = windows_ms - updated.UniversalTime / TICKS_PER_MS;
                     if delta > 0 && end_ms > start_ms && delta <= end_ms - start_ms {
                         position_ms = position_ms.saturating_add(delta);
                     }
@@ -187,7 +206,7 @@ fn timeline(session: &Session, playing: bool) -> Result<TimelineSnapshot> {
             }
         }
     }
-    Ok(TimelineSnapshot { start_ms, end_ms, position_ms, captured_at: Instant::now() })
+    Ok(TimelineSnapshot { track_id, start_ms, end_ms, position_ms, captured_at: Instant::now() })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -273,6 +292,9 @@ type Shared = Arc<Mutex<Option<Arc<MediaSnapshot>>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
 // Guarded by the snapshot mutex, including updates that clear the snapshot.
 static GENERATION: AtomicU64 = AtomicU64::new(0);
+// The active track survives position and playback updates, unlike GENERATION.
+// Invalidate queued seeks in the callback, before the worker can process Refresh.
+static TRACK_ID: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
@@ -306,7 +328,11 @@ pub(crate) fn log_update(generation: u64) {
 }
 
 #[derive(Clone, Copy, Debug)]
-pub(crate) enum MediaCommand { CycleOrder, Previous, PlayPause, Next }
+pub(crate) enum MediaCommand {
+    CycleOrder, Previous, PlayPause, Next,
+    /// Use the track_id captured at pointer-down, not the one at release.
+    Seek { track_id: u64, progress: f32 },
+}
 
 enum Signal {
     Select, Refresh, Playback, Timeline, Shutdown,
@@ -314,8 +340,32 @@ enum Signal {
     SetFilter(Option<String>, bool),
 }
 
-fn execute(session: &Session, cmd: MediaCommand, cancel: &Arc<Cancel>) -> Result<bool> {
+fn execute(binding: &Binding, cmd: MediaCommand, cancel: &Arc<Cancel>) -> Result<bool> {
+    let session = &binding.session;
     match cmd {
+        MediaCommand::Seek { track_id, progress } => {
+            let Some(snapshot) = binding.cached.as_ref().and_then(|s| s.timeline) else {
+                return Ok(false);
+            };
+            if snapshot.track_id != track_id
+                || !session.GetPlaybackInfo()?.Controls()?.IsPlaybackPositionEnabled()?
+            {
+                return Ok(false);
+            }
+            let props = session.GetTimelineProperties()?;
+            // Some players expose the new duration before their media-change event.
+            if props.StartTime()?.Duration / TICKS_PER_MS != snapshot.start_ms
+                || props.EndTime()?.Duration / TICKS_PER_MS != snapshot.end_ms
+            {
+                return Ok(false);
+            }
+            let min = props.MinSeekTime()?.Duration;
+            let max = props.MaxSeekTime()?.Duration;
+            let Some(ticks) = snapshot.seek_ticks(progress, min, max) else { return Ok(false) };
+            if track_id != TRACK_ID.load(Ordering::Relaxed) || cancel.is_shutdown() { return Ok(false); }
+            let op = session.TryChangePlaybackPositionAsync(ticks)?;
+            wait_op(&op, cancel, COMMAND_TIMEOUT)
+        }
         MediaCommand::CycleOrder => PlaybackOrder::advance(session, cancel),
         MediaCommand::Previous => {
             let op = session.TrySkipPreviousAsync()?;
@@ -410,6 +460,7 @@ impl Binding {
     fn new(session: Session, app: String, tx: &mpsc::Sender<Signal>) -> Result<Self> {
         let sender = tx.clone();
         let media = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
+            TRACK_ID.fetch_add(1, Ordering::Relaxed);
             let _ = sender.send(Signal::Refresh);
             Ok(())
         }))?;
@@ -479,10 +530,11 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     select = true;
                 }
                 Signal::Command(cmd) => {
-                    let result = binding.as_ref().map(|b| execute(&b.session, cmd, &cancel));
+                    let result = binding.as_ref().map(|b| execute(b, cmd, &cancel));
                     if cancel.is_shutdown() { break; }
                     refresh = matches!(cmd, MediaCommand::Next | MediaCommand::Previous);
-                    playback = !refresh;
+                    timeline_changed = matches!(cmd, MediaCommand::Seek { .. });
+                    playback = !(refresh || timeline_changed);
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
                 Signal::Select | Signal::Refresh | Signal::Playback | Signal::Timeline => {
@@ -535,7 +587,8 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                             });
                         }
                         if timeline_changed || playback || old_status != cached.status {
-                            cached.timeline = timeline(&b.session, cached.status == "Playing").ok();
+                            let track_id = cached.timeline.map_or_else(|| TRACK_ID.load(Ordering::Relaxed), |t| t.track_id);
+                            cached.timeline = timeline(&b.session, cached.status == "Playing", track_id).ok();
                         }
                     } else if !timeline_only {
                         b.cached = Some(read_snapshot(&b.session, &cancel)?);
@@ -620,6 +673,7 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
 }
 
 fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapshot> {
+    let track_id = TRACK_ID.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
     let props_op = session.TryGetMediaPropertiesAsync()?;
     let props = wait_op(&props_op, cancel, PROPS_TIMEOUT)?;
     let cover_bytes = match read_cover(&props, cancel) {
@@ -633,7 +687,7 @@ fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapsho
     let state = status(session)?;
     Ok(MediaSnapshot {
         order: PlaybackOrder::read(session).unwrap_or_default(),
-        timeline: timeline(session, state == Status::Playing).ok(),
+        timeline: timeline(session, state == Status::Playing, track_id).ok(),
         app: session.SourceAppUserModelId()?.to_string_lossy(),
         status: status_name(state),
         title: props.Title()?.to_string_lossy(),
@@ -699,6 +753,34 @@ fn format_of(bytes: &[u8]) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn track(start_ms: i64, end_ms: i64) -> TimelineSnapshot {
+        TimelineSnapshot { track_id: 1, start_ms, end_ms, position_ms: start_ms, captured_at: Instant::now() }
+    }
+
+    #[test]
+    fn seek_uses_absolute_100ns_ticks_and_clamps_to_player_limits() {
+        let t = track(1_000, 5_000);
+        assert_eq!(t.seek_ticks(-0.25, 0, 0), Some(10_000_000));
+        assert_eq!(t.seek_ticks(0.25, 0, 0), Some(20_000_000));
+        assert_eq!(t.seek_ticks(1.25, 0, 0), Some(50_000_000));
+        assert_eq!(t.seek_ticks(0.0, 15_000_001, 40_000_000), Some(15_000_001));
+        assert_eq!(t.seek_ticks(1.0, 0, 40_000_000), Some(40_000_000));
+        assert_eq!(track(0, 1).seek_ticks(0.5, 0, 0), Some(5_000));
+        assert_eq!(track(-1, 1).seek_ticks(0.0, 0, 0), Some(0));
+        assert_eq!(track(0, i64::MAX).seek_ticks(1.0, 0, 0), Some(i64::MAX));
+    }
+
+    #[test]
+    fn seek_rejects_invalid_timelines_and_nonfinite_input() {
+        for progress in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
+            assert_eq!(track(0, 100).seek_ticks(progress, 0, 0), None);
+        }
+        assert_eq!(track(100, 100).seek_ticks(0.5, 0, 0), None);
+        assert_eq!(track(100, 50).seek_ticks(0.5, 0, 0), None);
+        assert_eq!(track(100, 200).seek_ticks(0.5, 0, 999_999), None);
+        assert_eq!(track(100, 200).seek_ticks(0.5, 2_000_000, 1_000_000), None);
+    }
 
     #[test]
     fn readers_share_a_publication_and_keep_it_after_clear() {

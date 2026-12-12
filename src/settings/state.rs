@@ -181,7 +181,7 @@ impl Ui {
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
             if k == ThemeKey {
-                for ck in [Bg, TitleColor, ArtistColor, Accent] {
+                for ck in [Bg, TitleColor, ArtistColor, Accent, Alpha] {
                     self.raw.remove(&ck);
                 }
             } else if k == FontKey {
@@ -254,6 +254,9 @@ impl Ui {
             && [Bg, TitleColor, ArtistColor, Accent]
                 .into_iter()
                 .all(|k| !self.raw.contains_key(&k));
+        let preset_alpha = theme_changed && !self.raw.contains_key(&Alpha)
+            && self.base.bg_alpha == self.base.theme.preset_alpha()
+            && self.draft.bg_alpha == self.draft.theme.preset_alpha();
         let font_changed = self.value(FontKey) != FontKey.value(&self.base);
         let font_preset_only = font_changed
             && !self.raw.contains_key(&Family)
@@ -263,7 +266,7 @@ impl Ui {
                 if theme_preset_only && matches!(r.key, Bg | TitleColor | ArtistColor | Accent) {
                     return false;
                 }
-                if font_preset_only && r.key == Family {
+                if (font_preset_only && r.key == Family) || (preset_alpha && r.key == Alpha) {
                     return false;
                 }
                 self.value(r.key) != r.key.value(&self.base)
@@ -423,6 +426,23 @@ mod tests {
         }
         u.set(Alpha, alpha);
         assert_eq!(u.dirty(), 0);
+    }
+
+    #[test]
+    fn glass_theme_previews_as_one_change_and_respects_manual_opacity() {
+        let mut u = Ui::new(Config::default());
+        u.set(Alpha, "256".into());
+        u.set(ThemeKey, (Theme::Mist as usize).to_string());
+        assert_eq!(u.value(Alpha), "210");
+        assert_eq!(u.dirty(), 1);
+        assert!(u.invalid(120).is_none());
+        u.set(Alpha, "137".into());
+        u.set(ThemeKey, (Theme::Frost as usize).to_string());
+        assert_eq!(u.dirty(), 2);
+        assert_eq!(u.value(Alpha), "137");
+        u.reset_to_saved();
+        assert_eq!(u.dirty(), 0);
+        assert_eq!(u.value(Alpha), "240");
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use super::animation::Animation;
-use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic, horizontal_progress_bounds};
+use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
 use super::cover::CoverId;
-use super::layout::{buttons, expanded_size, geometry, scaled_size};
+use super::layout::{buttons, expanded_size, geometry, progress_track, scaled_size};
 use super::surface;
 use super::text::Fonts;
 use super::{card_rect, portrait, rect, Cache, RectF, Surface, ThemePalette};
@@ -137,20 +137,15 @@ fn dynamic_clears_corners(
     transform: (f32, f32, f32),
     controls_dynamic: bool,
 ) -> bool {
+    let track = progress_track(c, size, s);
+    let bar_ok = !c.progress_enabled || track.right <= track.left
+        || rect_clears_card_corners(track, bounds, radius, island_top, transform);
     match c.card_style {
         CardStyle::Portrait => {
             let area = |l: f32, t: f32, r: f32, b: f32| rect(l * s, t * s, r * s, b * s);
             let spectrum_ok = !c.spectrum_enabled
                 || rect_clears_card_corners(
                     area(62.0, 150.0, 131.0, 172.0),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            let bar_ok = !c.progress_enabled
-                || rect_clears_card_corners(
-                    area(12.0, 242.0, 180.0, 244.0),
                     bounds,
                     radius,
                     island_top,
@@ -163,17 +158,7 @@ fn dynamic_clears_corners(
             let left = 98.0 * s;
             let spectrum_ok = !c.spectrum_enabled
                 || rect_clears_card_corners(
-                    rect(left, h - 34.0 * s, left + 69.0 * s, h - 12.0 * s),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            let (bar_left, bar_right) = horizontal_progress_bounds(c, size, s);
-            let bar_ok = !c.progress_enabled
-                || bar_right <= bar_left
-                || rect_clears_card_corners(
-                    rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
+                    rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s),
                     bounds,
                     radius,
                     island_top,

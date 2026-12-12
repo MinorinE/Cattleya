@@ -6,6 +6,7 @@ pub(super) use crate::render::contrast_ratio as contrast;
 pub(super) struct Palette {
     pub(super) bg: u32,
     pub(super) panel: u32,
+    pub(super) card: u32,
     pub(super) line: u32,
     pub(super) track: u32,
     pub(super) label: u32,
@@ -20,16 +21,17 @@ pub(super) struct Palette {
 }
 
 pub(super) const PALETTE: Palette = Palette {
-    bg: 0x111112,
-    panel: 0x161618,
-    line: 0x232325,
-    track: 0x333335,
-    label: 0x777777,
-    dim: 0x666666,
-    fg: 0xEEEEEE,
+    bg: 0x121419,
+    panel: 0x191C22,
+    card: 0x20232A,
+    line: 0x343841,
+    track: 0x6B7482,
+    label: 0xB3BAC6,
+    dim: 0x9099A8,
+    fg: 0xF1F3F7,
     hi: 0xFFFFFF,
-    knob: 0xE8E4DC,
-    focus: 0xE8E4DC,
+    knob: 0xF5F7FC,
+    focus: 0xB7D6F6,
     warn: 0xC9A46A,
     err: 0xD27A6E,
     ok: 0x8FB596,
@@ -70,6 +72,14 @@ pub(super) fn status_priority(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn settings_contrast_on_dark_surfaces() {
+        assert!(contrast(PALETTE.label, PALETTE.card) >= 4.5);
+        assert!(contrast(PALETTE.dim, PALETTE.panel) >= 4.5);
+        assert!(contrast(PALETTE.track, PALETTE.card) >= 3.);
+        assert!(contrast(PALETTE.knob, PALETTE.track) >= 3.);
+    }
 
     #[test]
     fn rendered_theme_disk_and_ring_have_partial_alpha() -> Result<()> {
@@ -200,13 +210,15 @@ pub(super) unsafe fn button(
             (if secondary { 0.05 } else { 0. }) + 0.06 * h + 0.10 * p
         },
     );
-    if !primary && (!close || f > 0.) {
+    if primary {
+        g.stroke(surf, r.inset(-2.), 10., PALETTE.focus, 0.8 * f);
+    } else if !close || f > 0. {
         g.stroke(
             surf,
             r,
             8.,
             WHITE,
-            if close { 0.55 * f } else { 0.1 + 0.45 * f },
+            if close { 0.55 * f } else { 0.12 + 0.1 * h + 0.45 * f },
         );
     }
     g.text(
@@ -231,8 +243,8 @@ unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, 
         surf,
         r,
         6.,
-        WHITE,
-        if invalid { 0.55 } else { 0.10 + 0.45 * f },
+        if invalid { PALETTE.err } else { PALETTE.focus },
+        if invalid { 0.9 } else { 0.14 + 0.14 * h + 0.52 * f },
     );
     if u.editing != Some(k) {
         g.text(
@@ -246,13 +258,20 @@ unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, 
         );
     }
 }
-pub(super) fn toggle(g: &Canvas, surf: &mut Surface<'_>, r: Box2, t: f32, focus: f32) {
+pub(super) fn toggle(
+    g: &Canvas,
+    surf: &mut Surface<'_>,
+    r: Box2,
+    t: f32,
+    (hover, press, focus): (f32, f32, f32),
+) {
     g.fill(surf, r, 7., PALETTE.track, 1.);
-    g.fill(surf, r, 7., PALETTE.knob, t);
+    g.fill(surf, r, 7., PALETTE.focus, t);
+    g.fill(surf, r, 7., WHITE, 0.18 * hover + 0.12 * press);
     let dot = area(r.x + 3. + 14. * t, r.y + 3., 8., 8.);
     g.fill(surf, dot, 4., WHITE, 1.);
     g.fill(surf, dot, 4., WIN, t);
-    g.stroke(surf, r.inset(-2.), 9., WHITE, focus * 0.55);
+    g.stroke(surf, r.inset(-2.), 9., PALETTE.focus, focus * 0.75);
 }
 // Signed distance is measured in physical pixels, negative inside the shape.
 fn sdf_coverage(distance: f32) -> f32 {
@@ -348,7 +367,7 @@ pub(super) unsafe fn row_draw(
         if u.error.as_ref().is_some_and(|e| e.0 == k) {
             1.
         } else {
-            0.62 * (1. - 0.45 * dim)
+            0.8 * (1. - 0.45 * dim)
         },
     );
     g.alpha *= 1. - 0.55 * dim;
@@ -379,16 +398,21 @@ pub(super) unsafe fn row_draw(
             let slider = layout::slider_rects(r);
             let fraction = |n: f32| (n - min) / (max - min);
             let default = k.value(&u.defaults).parse::<f32>().unwrap_or(min);
-            g.fill(surf, slider.track, 0., PALETTE.track, 1.);
-            g.fill(surf, slider.tick(fraction(default)), 0., 0x444444, 1.);
             let radius = 4.5 + h.max(p);
-            g.fill(surf, slider.knob(fraction(val), radius), radius, PALETTE.knob, 1.);
+            let knob = slider.knob(fraction(val), radius);
+            let mut filled = slider.track;
+            filled.w = knob.x + radius - filled.x;
+            g.fill(surf, slider.track, 0., PALETTE.track, 1.);
+            g.fill(surf, filled, 0., PALETTE.focus, 1.);
+            g.fill(surf, slider.tick(fraction(default)), 0., PALETTE.label, 1.);
+            g.stroke(surf, knob.inset(-1.), radius + 1., WIN, 0.85);
+            g.fill(surf, knob, radius, PALETTE.knob, 1.);
             g.stroke(
                 surf,
                 slider.knob(fraction(val), 8.5),
                 8.5,
                 PALETTE.focus,
-                (0.25 * p).max(f * 0.4),
+                (0.3 * h + 0.25 * p).max(f * 0.75),
             );
             let read = match k {
                 DurationSec => format!("{val} ms"),
@@ -408,8 +432,9 @@ pub(super) unsafe fn row_draw(
                     1.,
                 );
             }
-            let (_, _, focus) = effects(u, Hit::Readout(k));
-            g.stroke(surf, slider.readout, 4., WHITE, 0.4 * focus);
+            let (hover, press, focus) = effects(u, Hit::Readout(k));
+            g.fill(surf, slider.readout, 5., WHITE, 0.06 * hover + 0.04 * press);
+            g.stroke(surf, slider.readout, 5., PALETTE.focus, 0.65 * focus);
             if u.editing != Some(k) {
                 g.text(
                     surf,
@@ -429,8 +454,7 @@ pub(super) unsafe fn row_draw(
         Switch => {
             let to = flag(v == "true");
             let t = u.tween(Motion::Value(k), to, 160., 0.);
-            let (_, _, f) = effects(u, Hit::Field(k));
-            toggle(g, surf, layout::switch_rect(r), t, f);
+            toggle(g, surf, layout::switch_rect(r), t, effects(u, Hit::Field(k)));
         }
         Segments => {
             let idx = v.parse::<usize>().unwrap_or(0);
@@ -439,10 +463,10 @@ pub(super) unsafe fn row_draw(
                 .tween(Motion::Value(k), idx as f32, 180., 0.)
                 .clamp(0., (boxes.len() - 1) as f32);
             for (i, (&seg, &name)) in boxes.iter().zip(k.segment_names()).enumerate() {
-                let (h, _, f) = effects(u, Hit::Segment(k, i));
+                let (h, p, f) = effects(u, Hit::Segment(k, i));
                 if k == ThemeKey {
                     let center = (seg.x + seg.w * 0.5, seg.y + 9.);
-                    let ring = if i == idx { 0.86 } else { h * 0.4 };
+                    let ring = if i == idx { 1. } else { 0.45 * h + 0.25 * p };
                     theme_swatch(surf, center, g.s, g.alpha, Theme::ALL[i], ring);
                     g.text(
                         surf,
@@ -451,9 +475,10 @@ pub(super) unsafe fn row_draw(
                         1,
                         CENTER,
                         WHITE,
-                        if i == idx { 1. } else { 0.55 },
+                        if i == idx { 1. } else { 0.65 + 0.3 * h },
                     );
                 } else {
+                    g.fill(surf, seg, 5., PALETTE.focus, 0.08 * h + 0.06 * p);
                     let font = if k == FontKey { 7 + i } else { 0 };
                     g.text(
                         surf,
@@ -462,7 +487,7 @@ pub(super) unsafe fn row_draw(
                         font,
                         CENTER,
                         WHITE,
-                        if i == idx { 1. } else { 0.55 + h * 0.4 },
+                        if i == idx { 1. } else { 0.65 + h * 0.3 },
                     );
                     if k == FontKey && g.font_fallbacks[i] {
                         g.text(
@@ -476,7 +501,7 @@ pub(super) unsafe fn row_draw(
                         );
                     }
                 }
-                g.stroke(surf, seg, 3., WHITE, f * 0.5);
+                g.stroke(surf, seg, 5., PALETTE.focus, f * 0.65);
             }
             if k != ThemeKey {
                 let lo = t.floor() as usize;
@@ -484,9 +509,9 @@ pub(super) unsafe fn row_draw(
                 let b = boxes[lo].lerp(boxes[hi], t.fract());
                 g.fill(
                     surf,
-                    area(b.x, b.y + b.h - 1., b.w, 1.),
-                    0.,
-                    PALETTE.knob,
+                    area(b.x, b.y + b.h - 2., b.w, 2.),
+                    1.,
+                    PALETTE.focus,
                     1.,
                 );
             }

@@ -421,7 +421,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
-        (DockMode::IslandTop,w!("顶部灵动岛"))];
+        (DockMode::IslandTop,w!("顶部灵动岛")),(DockMode::Strip,w!("极简条"))];
     let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
@@ -464,11 +464,14 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
-        id @ 10..=14=>{
+        id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            let previous = c.dock_mode;
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
-            if floating && c.edge_snap_enabled {
+            if floating && previous == DockMode::Strip {
+                crate::interaction::float_from_strip(hwnd, &mut c)?;
+            } else if floating && c.edge_snap_enabled {
                 let dpi = GetDpiForWindow(hwnd);
                 if dpi == 0 { return Err(Error::from_win32()); }
                 let scale = dpi as f32 / 96.0;
@@ -485,6 +488,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let logical = (f64::from(x) / scale).round();
                 c.x = if first <= last { logical.clamp(first, last) } else { logical } as i32;
             }
+            clear_pointer(hwnd);
             clear_dock_hover();
             position(hwnd, &c, c.dock_mode.is_free())?;
             CONFIG.with(|slot| *slot.borrow_mut() = c);

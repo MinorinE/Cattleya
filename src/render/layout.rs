@@ -1,4 +1,4 @@
-use super::card::CONTROL_ORDER;
+use super::card::{horizontal_progress_bounds, CONTROL_ORDER};
 use super::{mini, portrait};
 use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES};
 use crate::config::{
@@ -17,6 +17,17 @@ pub(crate) enum ControlButton {
 }
 
 pub(crate) const PILL_HEIGHT: f32 = 36.0;
+pub(super) const ISLAND_COVER: f32 = 26.0;
+pub(super) const ISLAND_INSET: f32 = (PILL_HEIGHT - ISLAND_COVER) * 0.5;
+pub(super) const ISLAND_TEXT_GAP: f32 = 9.0;
+pub(super) const ISLAND_METER_INSET: f32 = 20.0;
+const STRIP_SIZE: (f32, f32) = (144.0, 8.0);
+
+pub(super) fn island_text_width(c: &Config, has_media: bool) -> f32 {
+    let left = ISLAND_INSET + ISLAND_COVER + ISLAND_TEXT_GAP;
+    let right = if has_media { ISLAND_METER_INSET + 7.0 + 8.0 } else { 14.0 };
+    island_width(c) - left - right
+}
 
 // Refreshed when the dock is positioned, including display and taskbar changes.
 thread_local! {
@@ -82,7 +93,7 @@ pub(super) fn canvas_size(c: &Config, s: f32) -> (f32, f32) {
     match c.dock_mode {
         DockMode::Island | DockMode::IslandTop => (w.max(island_width(c) * island_scale_ratio(c, s)), h),
         DockMode::MiniLeft | DockMode::MiniRight => (w + 24.0, h.max(mini_size(c).1)),
-        DockMode::Floating => (w, h),
+        DockMode::Floating | DockMode::Strip => (w, h),
     }
 }
 
@@ -154,6 +165,10 @@ pub(super) fn geometry(c: &Config, m: f32, s: f32) -> Geometry {
         IslandTop => rect((canvas_w - pill_w) * 0.5, 0.0, (canvas_w + pill_w) * 0.5, pill_h),
         MiniLeft => rect(0.0, mini_top, mini_w, mini_top + mini_h),
         MiniRight => rect(canvas_w - mini_w, mini_top, canvas_w, mini_top + mini_h),
+        Strip => {
+            let (sw, sh) = STRIP_SIZE;
+            rect((w - sw) * 0.5, (h - sh) * 0.5, (w + sw) * 0.5, (h + sh) * 0.5)
+        }
         Floating => rect(0.0, 0.0, w, h),
     };
     let card = rect(
@@ -165,17 +180,18 @@ pub(super) fn geometry(c: &Config, m: f32, s: f32) -> Geometry {
     let (cw, ch) = (card.right - card.left, card.bottom - card.top);
     let k = (cw / w).min(ch / h);
     let ox = match c.dock_mode {
-        IslandTop => card.left + (cw - w * k) * 0.5,
+        IslandTop | Strip => card.left + (cw - w * k) * 0.5,
         MiniRight => card.right - w * k,
         Floating | Island | MiniLeft => card.left,
     };
     let oy = match c.dock_mode {
         Island => card.bottom - h * k,
         IslandTop => 0.0,
-        Floating | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
+        Floating | Strip | MiniLeft | MiniRight => (card.top + card.bottom - h * k) * 0.5,
     };
     let outer = match c.dock_mode {
         Island | IslandTop => lerp(pill_h * 0.5, c.corner_radius, m),
+        Strip => lerp(STRIP_SIZE.1 * 0.5, c.corner_radius, m),
         _ => c.corner_radius,
     };
     let radius = outer.min(cw * 0.5).min(ch * 0.5);
@@ -191,6 +207,14 @@ pub(super) fn geometry(c: &Config, m: f32, s: f32) -> Geometry {
 pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
     let r = geometry(c, m, s).card;
     let px = |v: f32| (v * s).round() as i32;
+    if c.dock_mode == DockMode::Strip && m == 0.0 {
+        // Round the extent once; the transparent canvas must not affect docking.
+        let canvas = physical_size(c, s);
+        let size = scaled_size(STRIP_SIZE, s);
+        let left = (canvas.cx - size.cx) / 2;
+        let top = (canvas.cy - size.cy) / 2;
+        return RECT { left, top, right: left + size.cx, bottom: top + size.cy };
+    }
     if c.dock_mode.is_mini() && m == 0.0 {
         let (w, h) = mini_size(c);
         let left = if c.dock_mode == DockMode::MiniRight { px(r.right) - px(w) } else { 0 };
@@ -219,8 +243,12 @@ pub(crate) fn card_rect(c: &Config, m: f32, s: f32) -> RECT {
 pub(crate) fn contains(c: &Config, m: f32, s: f32, x: i32, y: i32) -> bool {
     let r = card_rect(c, m, s);
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
-    let radius = (geometry(c, m, s).r_bottom * s)
-        .min((r.right - r.left).min(r.bottom - r.top) as f32 * 0.5);
+    let max_radius = (r.right - r.left).min(r.bottom - r.top) as f32 * 0.5;
+    let radius = if c.dock_mode == DockMode::Strip && m == 0.0 {
+        max_radius
+    } else {
+        (geometry(c, m, s).r_bottom * s).min(max_radius)
+    };
     if c.dock_mode.is_mini() && m < 1.0 {
         let bounds = rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
         return mini::Shape::new(c, bounds, s * mini_scale_ratio(c)).contains(x as f32 + 0.5, y as f32 + 0.5, radius, m);
@@ -242,15 +270,19 @@ pub(super) fn corner_inset(radius: f32, depth: f32) -> f32 {
 pub(super) fn buttons(size: SIZE, s: f32, outer: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
     let (w, h) = (size.cx as f32, size.cy as f32);
     let right = w - (12.0 * s).max(corner_inset(outer * s, 12.0 * s) + 2.0 * s);
+    // Keep all three transport targets clear of the cover on narrow custom cards.
+    let pitch = (38.0 * s).min((right - 88.0 * s) / 3.0);
+    let side = (32.0 * s).min(pitch - 4.0 * s);
+    let cy = h - 29.0 * s;
     let area = move |i: f32| {
-        let x = right + (36.0 * i - 104.0) * s;
-        rect(x, h - 44.0 * s, x + 32.0 * s, h - 12.0 * s)
+        let x = right - side - (3.0 - i) * pitch;
+        rect(x, cy - side * 0.5, x + side, cy + side * 0.5)
     };
     CONTROL_ORDER.into_iter().enumerate()
-        .map(move |(i, button)| (i, (button, area(i as f32 - 1.0))))
+        .map(move |(i, button)| (i, (button, area(i as f32))))
         .filter(move |(_, (button, area))| {
             // Reserve the spectrum and its clearance on custom narrow cards.
-            *button != ControlButton::Order || area.left + 0.5 >= 184.0 * s
+            *button != ControlButton::Order || area.left + 0.5 >= 178.0 * s
         })
 }
 
@@ -267,6 +299,41 @@ pub(super) fn favorite_rect(size: SIZE, s: f32, outer: f32) -> Option<RectF> {
 pub(crate) enum ControlHit {
     Playback(ControlButton),
     Favorite,
+}
+
+pub(super) fn progress_track(c: &Config, size: SIZE, s: f32) -> RectF {
+    match c.card_style {
+        CardStyle::Horizontal => {
+            let (left, right) = horizontal_progress_bounds(c, size, s);
+            let h = size.cy as f32;
+            rect(left, h - 8.0 * s, right, h - 6.0 * s)
+        }
+        // Matches portrait::draw_progress, between artist and transport controls.
+        CardStyle::Portrait => rect(12.0 * s, 242.0 * s, 180.0 * s, 244.0 * s),
+    }
+}
+
+// Client pixels, right/bottom exclusive. Only pad vertically: seeking must use
+// the actual painted endpoints, including the inset for a large corner radius.
+pub(crate) fn progress_rect(c: &Config, dpi: u32, m: f32) -> Option<RECT> {
+    if !c.progress_enabled || m < 0.90 {
+        return None;
+    }
+    let s = effective_scale(c, dpi);
+    let g = geometry(c, if c.dock_mode.is_mini() { 1.0 } else { m }, s);
+    let track = progress_track(c, scaled_size(expanded_size(c), s), s);
+    let (above, below) = match c.card_style {
+        CardStyle::Horizontal => (2.0, 4.0), // clear the buttons' 2 DIP hit slop
+        CardStyle::Portrait => (5.0, 5.0),
+    };
+    let x = |v: f32| (g.ox * s + v * g.k).ceil() as i32;
+    let y = |v: f32| (g.oy * s + v * g.k).ceil() as i32;
+    Some(RECT {
+        left: x(track.left),
+        right: x(track.right),
+        top: y(track.top - above * s),
+        bottom: y(track.bottom + below * s),
+    })
 }
 
 pub(crate) fn hit_test(c: &Config, dpi: u32, m: f32, x: i32, y: i32) -> Option<ControlHit> {
@@ -311,6 +378,73 @@ fn hit_horizontal(size: SIZE, scale: f32, outer: f32, x: f32, y: f32) -> Option<
 mod tests {
     use super::*;
     use crate::config::MAX_CORNER_RADIUS;
+
+    #[test]
+    fn strip_centers_its_visible_capsule_independently_of_the_clear_canvas() {
+        for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
+            let c = Config { dock_mode: DockMode::Strip, card_style, corner_radius: 0.0, ..Default::default() };
+            for s in [0.75, 1.0, 1.125, 1.6, 2.4] {
+                let r = card_rect(&c, 0.0, s);
+                let canvas = physical_size(&c, s);
+                assert_eq!(r.right - r.left, (144.0 * s).round() as i32);
+                assert_eq!(r.bottom - r.top, (8.0 * s).round() as i32);
+                assert!((r.left + r.right - canvas.cx).abs() <= 1);
+                assert!((r.top + r.bottom - canvas.cy).abs() <= 1);
+                let cy = (r.top + r.bottom) / 2;
+                assert!(contains(&c, 0.0, s, r.left, cy));
+                assert!(contains(&c, 0.0, s, r.right - 1, cy));
+                assert!(!contains(&c, 0.0, s, r.left, r.top));
+                assert!(!contains(&c, 0.0, s, r.right, cy));
+                let full = card_rect(&c, 1.0, s);
+                assert_eq!((full.left, full.top, full.right, full.bottom), (0, 0, canvas.cx, canvas.cy));
+            }
+        }
+    }
+
+    #[test]
+    fn seek_tracks_painted_endpoints_without_stealing_transport_hits() {
+        for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
+            for dock_mode in [DockMode::Floating, DockMode::MiniLeft, DockMode::IslandTop, DockMode::Strip] {
+                let mut c = Config { card_style, dock_mode, island_width: 300, corner_radius: MAX_CORNER_RADIUS,
+                    progress_enabled: true, ..Default::default() };
+                for dpi in [96, 120, 144] {
+                    let s = effective_scale(&c, dpi);
+                    let g = geometry(&c, 1.0, s);
+                    let size = scaled_size(expanded_size(&c), s);
+                    let (left, right) = match card_style {
+                        CardStyle::Horizontal => horizontal_progress_bounds(&c, size, s),
+                        CardStyle::Portrait => (12.0 * s, 180.0 * s),
+                    };
+                    let Some(r) = progress_rect(&c, dpi, 1.0) else { panic!("missing seek target") };
+                    assert_eq!(r.left, (g.ox * s + left).ceil() as i32);
+                    assert_eq!(r.right, (g.ox * s + right).ceil() as i32);
+                    for x in r.left..r.right {
+                        assert!(hit_test(&c, dpi, 1.0, x, r.top).is_none());
+                        assert!(hit_test(&c, dpi, 1.0, x, r.bottom - 1).is_none());
+                    }
+                    assert!(progress_rect(&c, dpi, 0.0).is_none());
+                }
+                c.progress_enabled = false;
+                assert!(progress_rect(&c, 96, 1.0).is_none());
+            }
+        }
+    }
+
+    #[test]
+    fn narrow_transport_controls_are_separate_and_clear_the_cover() {
+        for width in [MIN_WIDTH, 208, 280, 336] {
+            let c = Config { width, ..Default::default() };
+            let size = physical_size(&c, 1.0);
+            let mut previous_right = 84.0;
+            for (_, (button, r)) in buttons(size, 1.0, c.corner_radius) {
+                assert!(r.left >= previous_right + 3.99);
+                previous_right = r.right;
+                let x = ((r.left + r.right) * 0.5) as i32;
+                let y = ((r.top + r.bottom) * 0.5) as i32;
+                assert!(matches!(hit_test(&c, 96, 1.0, x, y), Some(ControlHit::Playback(b)) if b == button));
+            }
+        }
+    }
 
     #[test]
     fn both_card_styles_use_concentric_scaled_cover_corners() {

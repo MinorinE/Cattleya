@@ -55,19 +55,13 @@ const PAGES: [&str; 7] = ["外观", "停靠", "交互", "画布", "文字", "位
 const TITLE_HEIGHT: f32 = 44.;
 const SIDEBAR_WIDTH: f32 = 176.;
 const FOOTER_HEIGHT: f32 = 56.;
-const MODES: [DockMode; 5] = [
-    DockMode::Floating,
-    DockMode::Island,
-    DockMode::MiniLeft,
-    DockMode::MiniRight,
-    DockMode::IslandTop,
-];
-const DOCK_NAMES: &[&str] = &[
+const DOCK_NAMES: [&str; DockMode::ALL.len()] = [
     "自由悬浮",
     "任务栏灵动岛",
     "左吸边 Mini",
     "右吸边 Mini",
     "顶部灵动岛",
+    "极简条",
 ];
 const STYLE_NAMES: &[&str] = &["横向卡片", "大封面主卡"];
 const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
@@ -127,7 +121,7 @@ impl Key {
         match self {
             ThemeKey => &Theme::LABELS,
             FontKey => &FontPreset::LABELS,
-            Dock => DOCK_NAMES,
+            Dock => &DOCK_NAMES,
             Mini => &MiniStyle::LABELS,
             Transition => &CoverTransition::LABELS,
             Style => STYLE_NAMES,

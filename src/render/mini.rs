@@ -20,6 +20,35 @@ pub(super) fn size(style: MiniStyle) -> (f32, f32) {
 pub(crate) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
 pub(crate) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
 
+// The strip is itself a progress display, even when the expanded card's bar
+// is disabled. It needs neither a spectrum clock nor a spinning cover.
+pub(super) fn strip_sample(media: Option<&MediaSnapshot>, now: Instant) -> (f32, Pace) {
+    let playing = media.is_some_and(|m| m.status == "Playing");
+    match media.and_then(|m| m.timeline?.progress_at(now, playing)) {
+        Some(p) if playing && p < 1.0 => (p, Pace::Progress),
+        Some(p) => (p, Pace::Idle),
+        None => (0.0, Pace::Idle),
+    }
+}
+
+// The card plate supplies the one-pixel outline. Keep subpixel precision at
+// the moving cap instead of rounding a slow track to whole-pixel jumps.
+pub(super) fn draw_strip(
+    surf: &mut Surface<'_>, bounds: RectF, tokens: &ThemePalette, progress: f32, alpha: f32,
+) {
+    let inset = (bounds.bottom - bounds.top) * 0.25;
+    let track = rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
+    let radius = (track.bottom - track.top) * 0.5;
+    surf.fill_rounded_rect(track, radius, tokens.ac, 0.18 * alpha);
+    let width = (track.right - track.left) * progress.clamp(0.0, 1.0);
+    if width > 0.0 {
+        let cy = (track.top + track.bottom) * 0.5;
+        let r = radius.min(width * 0.5);
+        let played = rect(track.left, cy - r, track.left + width, cy + r);
+        surf.fill_rounded_rect(played, r, tokens.ac, 0.94 * alpha);
+    }
+}
+
 #[derive(Clone, Copy)]
 struct Tween {
     from: f32,
@@ -444,6 +473,31 @@ impl Shape {
 mod tests {
     use super::*;
     use crate::render::layout::{card_rect, contains, physical_size};
+
+    #[test]
+    fn strip_follows_timeline_and_sleeps_when_not_advancing() {
+        let now = Instant::now();
+        let mut media = MediaSnapshot {
+            timeline: Some(crate::smtc::TimelineSnapshot {
+                track_id: 1, start_ms: 500, position_ms: 1000, end_ms: 2500, captured_at: now,
+            }),
+            status: "Playing", order: Default::default(), cover_hash: 0, cover_bytes: Default::default(),
+            title: String::new(), artist: String::new(), album: String::new(), app: String::new(),
+        };
+        let sample = |m: &MediaSnapshot, ms, progress, pace| {
+            let (p, rate) = strip_sample(Some(m), now + Duration::from_millis(ms));
+            assert_eq!(p, progress);
+            assert!(rate == pace);
+        };
+        sample(&media, 0, 0.25, Pace::Progress);
+        sample(&media, 500, 0.50, Pace::Progress);
+        sample(&media, 2000, 1.0, Pace::Idle);
+        media.status = "Paused";
+        sample(&media, 500, 0.25, Pace::Idle);
+        media.status = "Playing";
+        media.timeline = None;
+        sample(&media, 500, 0.0, Pace::Idle);
+    }
 
     #[test]
     fn folded_dimensions_and_hit_regions_are_mirrored_at_fractional_scales() {

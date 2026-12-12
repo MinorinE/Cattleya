@@ -183,6 +183,8 @@ impl Graphics {
             &[(WHITE, 0.03), (WHITE, 0.)],
             1.,
         );
+        // Box2 rounds each edge separately, so a logical 1 / scale spans one pixel.
+        let hairline = 1. / g.s;
         let footer = bounds.h - FOOTER_HEIGHT;
         g.fill(
             surf,
@@ -193,7 +195,7 @@ impl Graphics {
         );
         g.fill(
             surf,
-            area(SIDEBAR_WIDTH, TITLE_HEIGHT, 1., footer - TITLE_HEIGHT),
+            area(SIDEBAR_WIDTH, TITLE_HEIGHT, hairline, footer - TITLE_HEIGHT),
             0.,
             palette.line,
             1.,
@@ -211,11 +213,10 @@ impl Graphics {
         let enabled = flag(u.draft.settings_advanced);
         let t = u.tween(Motion::Advanced, enabled, 160., 0.);
         g.text(surf, adv, "高级模式", 1, LEFT, palette.label, 1.);
-        let focus = effects(u, Hit::Advanced).2;
-        widgets::toggle(g, surf, switch_rect(adv), t, focus);
+        widgets::toggle(g, surf, switch_rect(adv), t, effects(u, Hit::Advanced));
         let close = u.chrome(Hit::Close);
         button(g, surf, u, Hit::Close, close, "\u{E711}", false);
-        g.fill(surf, area(20., 168., 136., 1.), 0., palette.line, 1.);
+        g.fill(surf, area(20., 168., 136., hairline), 0., palette.line, 1.);
         for (i, title) in PAGES.iter().enumerate() {
             let alpha = if i >= 3 {
                 u.tween(
@@ -233,19 +234,27 @@ impl Graphics {
             g.alpha = alpha;
             let id = Hit::Nav(i);
             let r = u.chrome(id);
-            let (hover, _, focus) = effects(u, id);
+            let (hover, press, focus) = effects(u, id);
+            let selected = i == u.page;
+            g.fill(
+                surf,
+                r,
+                8.,
+                palette.focus,
+                0.12 * flag(selected) + 0.06 * hover + 0.04 * press,
+            );
             g.text(
                 surf,
                 r.offset(12., 0.),
                 title,
                 0,
                 LEFT,
-                if i == u.page { WHITE } else { palette.label },
-                1.,
+                WHITE,
+                if selected { 1. } else { 0.68 + 0.26 * hover },
             );
-            g.stroke(surf, r, 4., WHITE, focus * 0.5 + hover * 0.1);
-            if i == u.page {
-                g.fill(surf, area(r.x, r.y + 9., 2., 14.), 1., palette.knob, 1.);
+            g.stroke(surf, r, 8., palette.focus, focus * 0.6);
+            if selected {
+                g.fill(surf, area(r.x + 3., r.y + 9., 2., 14.), 1., palette.focus, 1.);
             }
         }
         g.alpha = 1.;
@@ -290,18 +299,27 @@ impl Graphics {
             .anim(Motion::Scroll, u.scroll_goal, 55., u.scroll)
             .clamp(0., limit);
         surf.set_clip(view.physical(g.s));
-        g.text(
-            surf,
-            u.page_heading(),
-            PAGES[u.page],
-            2,
-            LEFT,
-            WHITE,
-            1.,
-        );
-        for (row, label, field) in u.rows(u.page) {
+        let heading = u.page_heading();
+        g.text(surf, heading, PAGES[u.page], 2, LEFT, WHITE, 1.);
+        let rows = u.rows(u.page);
+        // Follow the actual grid, including wrapped segments and expanded colour presets.
+        if let Some((_, first, _)) = rows.first() {
+            let bottom = rows
+                .iter()
+                .map(|(row, _, field)| u.row_bottom(row.key, *field))
+                .fold(first.y, f32::max);
+            let card = area(heading.x - 12., first.y - 5., heading.w + 24., bottom - first.y + 14.);
+            g.fill(surf, card, 12., palette.card, 1.);
+            g.stroke(surf, card, 12., palette.line, 1.);
+        }
+        for (i, (row, label, field)) in rows.into_iter().enumerate() {
             if u.row_bottom(row.key, field) <= view.y || label.y >= view.y + view.h {
                 continue;
+            }
+            // Only the leading cell draws a divider across a multi-column band.
+            if i != 0 && label.x == heading.x {
+                let rule = area(heading.x, label.y - 2., heading.w, hairline);
+                g.fill(surf, rule, 0., palette.line, 0.75);
             }
             row_draw(g, surf, u, row, label, field);
             if fallback && matches!(row.key, FontKey | Family) {
@@ -316,10 +334,10 @@ impl Graphics {
             if u.popup_open && u.popup == Some(row.key) {
                 for (i, color) in u.tokens().into_iter().enumerate() {
                     let r = preset_rect(field, i);
-                    let focus = effects(u, Hit::Preset(i)).2;
+                    let (hover, press, focus) = effects(u, Hit::Preset(i));
                     g.fill(surf, r, 7., color, 1.);
                     g.stroke(surf, r, 7., palette.label, 0.7);
-                    g.stroke(surf, r.inset(-2.), 9., WHITE, focus * 0.55);
+                    g.stroke(surf, r.inset(-2.), 9., palette.focus, focus * 0.55 + hover * 0.3 + press * 0.15);
                 }
             }
         }
@@ -341,7 +359,7 @@ impl Graphics {
             );
         }
         surf.set_clip(bounds.physical(g.s));
-        g.fill(surf, area(0., footer, bounds.w, 1.), 0., palette.line, 1.);
+        g.fill(surf, area(0., footer, bounds.w, hairline), 0., palette.line, 1.);
         for (i, title) in ["恢复默认", "应用", "保存", "取消"].into_iter().enumerate() {
             let r = u.chrome(Hit::Button(i));
             let text = if i == 0 && u.reset_armed.is_some_and(|end| end > u.now) {

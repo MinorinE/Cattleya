@@ -459,6 +459,27 @@ mod tests {
     }
 
     #[test]
+    fn all_themes_and_docks_have_matching_wrapped_pointer_and_keyboard_targets() {
+        use crate::config::{DockMode, Theme};
+        let mut u = Ui::new(Config::default());
+        u.bounds = area(0., 0., 640., 420.);
+        for (key, count) in [(Key::ThemeKey, Theme::ALL.len()), (Key::Dock, DockMode::ALL.len())] {
+            u.change_page(key.row().page);
+            let parts = segments(key, u.boxes(key).1);
+            assert_eq!(parts.len(), count);
+            let keys = u.keyboard_targets();
+            for (i, r) in parts.into_iter().enumerate() {
+                let hit = Hit::Segment(key, i);
+                assert!(keys.contains(&hit));
+                for scale in [1., 1.25, 1.5] {
+                    let p = r.physical(scale);
+                    assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(hit));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn every_control_stays_in_its_page_at_each_breakpoint() {
         for width in [560., 640., 760., 780., 816., 817., 860., 1136., 1137., 1600.] {
             let mut u = Ui::new(crate::config::Config::default());

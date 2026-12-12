@@ -58,7 +58,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         if let Some(renderer) = state.as_mut() {
             let preview = settings::preview_page();
-            // On the docking page leave the island/Mini folded for its own live preview.
+            // On the docking page leave the chosen dock folded for its own live preview.
             let show_main = expanded || (!crate::interaction::is_dragging() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
             let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, HOVER.get(), PRESS.get());
@@ -67,7 +67,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
                 if end.is_some() { sync_dock_timer(hwnd, end)?; }
             }
             let previous_morph = MORPH.replace(renderer.morph());
-            if config.dock_mode.is_mini() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
+            if config.dock_mode.can_drag_folded() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
                 sync_audio();
             }
             let pace = match &frame {

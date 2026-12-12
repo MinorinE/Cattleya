@@ -9,7 +9,7 @@ mod surface;
 mod text;
 mod theme;
 
-use crate::config::{CardStyle, Config};
+use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
 use std::time::Instant;
 use windows::core::{w, Error, Result, PCWSTR};
@@ -28,7 +28,7 @@ pub(crate) use self::animation::{shape_ease, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::layout::{
     card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip, island_effective_scale,
-    mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+    mini_base_width, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
@@ -73,6 +73,7 @@ struct ArtistMask {
 #[derive(Default)]
 struct Cache {
     island_title: Option<(String, f32, f32, GlyphMask)>,
+    island_artist: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
     cover_id: Option<CoverId>,
@@ -88,6 +89,7 @@ impl Cache {
     fn clear_text(&mut self) {
         self.title = None;
         self.island_title = None;
+        self.island_artist = None;
         self.artist = None;
     }
 
@@ -227,13 +229,22 @@ impl Renderer {
             )
         };
         let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
-        let pace = if folded {
+        let pace = if c.dock_mode == DockMode::Strip && self.morph.value == 0.0 && !moving {
+            self.animation.reset_text();
+            self.mini.stop(now);
+            let (progress, pace) = mini::strip_sample(media, now);
+            self.animation.progress = progress;
+            if theme_moving { Pace::High } else { pace }
+        } else if folded {
             self.animation.reset_text();
             let pace = self.mini.update(c, media, now);
             if theme_moving || cover_moving { Pace::Mini } else { pace }
         } else {
             self.mini.stop(now);
             let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
+            if let Some(progress) = crate::interaction::seek_preview(media) {
+                self.animation.progress = progress;
+            }
             if moving || tween || theme_moving || cover_moving {
                 Pace::High
             } else if steady {
@@ -327,9 +338,9 @@ impl Renderer {
                 )?;
             }
         }
-        let origin = if c.dock_mode.is_mini() && self.morph.value != old_morph
+        let origin = if c.dock_mode.can_drag_folded() && self.morph.value != old_morph
             && !crate::interaction::is_dragging() {
-            Some(crate::interaction::mini_frame_origin(hwnd, c, dpi, self.morph.value)?)
+            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;

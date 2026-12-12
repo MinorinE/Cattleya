@@ -297,7 +297,14 @@ impl Page {
                 self.ui.borrow_mut().change_page(i);
                 crate::warn("settings preview page", crate::redraw(self.main));
             }
-            Hit::Segment(k, i) => self.ui.borrow_mut().set(k, i.to_string()),
+            Hit::Segment(k, i) => {
+                let mut u = self.ui.borrow_mut();
+                let previous = u.draft.dock_mode;
+                u.set(k, i.to_string());
+                if k == Dock && previous == DockMode::Strip && u.draft.dock_mode.is_free() {
+                    crate::warn("expand strip", crate::interaction::float_from_strip(self.main, &mut u.draft));
+                }
+            }
             Hit::Swatch(k) => self.ui.borrow_mut().open_color(k),
             Hit::Field(k) => match k.row().kind {
                 Color | Text | Number => crate::warn("edit field", self.show_edit(k)),
@@ -488,14 +495,20 @@ impl Page {
                 self.ui.borrow_mut().focus = Some(Hit::Nav(next));
                 self.activate(Hit::Nav(next));
             }
-            (37 | 39, Some(Hit::Segment(k, i))) => {
-                let n = if v == 37 {
-                    i.saturating_sub(1)
-                } else {
-                    (i + 1).min(k.segment_names().len() - 1)
+            (35 | 36 | 37 | 39, Some(Hit::Segment(k, i))) => {
+                let last = k.segment_names().len() - 1;
+                let n = match v {
+                    35 => last,
+                    36 => 0,
+                    37 => i.saturating_sub(1),
+                    _ => (i + 1).min(last),
                 };
                 let id = Hit::Segment(k, n);
-                self.ui.borrow_mut().focus = Some(id);
+                {
+                    let mut u = self.ui.borrow_mut();
+                    u.focus = Some(id);
+                    u.reveal(k);
+                }
                 self.activate(id);
             }
             (35 | 36 | 37 | 39, Some(Hit::Field(k))) => {

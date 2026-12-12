@@ -17,7 +17,7 @@ use std::process::ExitCode;
 use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use config::MiniStyle;
+use config::{DockMode, MiniStyle};
 use desktop::{apply_topmost, install_tray, menu, raise_above_taskbar, sync_fullscreen,
     FULLSCREEN_HIDDEN, WM_APP_SYNC_FOREGROUND, WM_APP_TRAY};
 use frame::{dispatch_messages, redraw, refresh_hz, FrameTimer, PACE, REFRESH_HZ};
@@ -202,7 +202,11 @@ pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
         && CONFIG.with(|slot| {
             let c = slot.borrow();
-            c.spectrum_enabled && (!c.dock_mode.is_mini() || MORPH.get() > 0.0 || c.mini_style == MiniStyle::Capsule)
+            c.spectrum_enabled && (MORPH.get() > 0.0 || match c.dock_mode {
+                DockMode::Strip => false,
+                DockMode::MiniLeft | DockMode::MiniRight => c.mini_style == MiniStyle::Capsule,
+                _ => true,
+            })
         })
         && smtc::shared_snapshot().1.is_some_and(|media| media.status == "Playing");
     AUDIO.with(|slot| {
@@ -260,7 +264,8 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || (c.mini_style, c.mini_scale) != (old.mini_style, old.mini_scale)
         || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
-    if geometry || c.click_through != old.click_through {
+    let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player;
+    if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
         interaction::discard_pointer(hwnd);
     }
     if dock_changed {
@@ -287,7 +292,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         for _ in 0..2 {
             let dpi = GetDpiForWindow(hwnd);
             if dpi == 0 { return Err(Error::from_win32()); }
-            if moved && c.dock_mode.is_mini() {
+            if moved && c.dock_mode.can_drag_folded() {
                 let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.0).round() as i32;
                 SetWindowPos(hwnd, None, px(c.x), px(c.y), 0, 0, SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOZORDER)?;
             }
@@ -298,7 +303,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     if c.hide_on_fullscreen != old.hide_on_fullscreen || geometry {
         sync_fullscreen(hwnd)?;
     }
-    if c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player {
+    if player_changed {
         WORKER.with(|slot| {
             if let Some(worker) = slot.borrow().as_ref() {
                 worker.set_filter(c.preferred_app.clone(), c.fallback_any_player);
@@ -390,6 +395,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_CLOSE => "WM_CLOSE",
         WM_DESTROY => {
             finish_resize(hwnd);
+            interaction::discard_pointer(hwnd);
             settings::shutdown();
             frame::stop_timers(hwnd);
             desktop::remove_tray(hwnd);
