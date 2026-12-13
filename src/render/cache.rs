@@ -1,7 +1,8 @@
 use super::animation::Animation;
 use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
 use super::cover::CoverId;
-use super::layout::{buttons, card_rect_at, content_rect, expanded_size, geometry_at, progress_track, scaled_size};
+use super::layout::{content_rect, CompactMusic};
+use super::{modules::Body, CardManifest};
 use super::surface;
 use super::text::Fonts;
 use super::{modules, portrait, rect, ActiveModule, Cache, ModuleHit, ModuleView, RectF, Surface, ThemePalette};
@@ -12,7 +13,6 @@ use crate::config::{
 use crate::smtc::{MediaSnapshot, Order};
 use std::rc::Rc;
 use windows::core::Result;
-use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 // Key the base pixels on the effective appearance, including the animated palette.
@@ -181,15 +181,15 @@ fn rect_clears_card_corners(
 #[allow(clippy::too_many_arguments)]
 fn dynamic_clears_corners(
     c: &Config,
-    size: SIZE,
+    music: &CompactMusic,
     s: f32,
     bounds: RectF,
     radius: f32,
     island_top: bool,
-    transform: (f32, f32, f32),
     controls_dynamic: bool,
 ) -> bool {
-    let track = progress_track(c, size, s);
+    let transform = music.transform;
+    let track = music.track;
     let bar_ok = !c.progress_enabled || track.right <= track.left
         || rect_clears_card_corners(track, bounds, radius, island_top, transform);
     match c.card_style {
@@ -206,7 +206,7 @@ fn dynamic_clears_corners(
             spectrum_ok && bar_ok
         }
         CardStyle::Horizontal => {
-            let h = size.cy as f32;
+            let h = music.size.cy as f32;
             let left = 98.0 * s;
             let spectrum_ok = !c.spectrum_enabled
                 || rect_clears_card_corners(
@@ -217,7 +217,7 @@ fn dynamic_clears_corners(
                     transform,
                 );
             let controls_ok = !controls_dynamic
-                || (c.bg_alpha > 0 && buttons(size, s, c.corner_radius).all(|(_, (_, area))| {
+                || (c.bg_alpha > 0 && music.buttons().all(|(_, (_, area))| {
                     rect_clears_card_corners(area, bounds, radius, island_top, transform)
                 }));
             spectrum_ok && bar_ok && controls_ok
@@ -234,16 +234,16 @@ impl Cache {
         tokens: &ThemePalette,
         media: &MediaSnapshot,
         fonts: &Fonts,
-        dib_size: SIZE,
-        s: f32,
+        plan: &CardManifest,
         a: &Animation,
         write: &IDWriteFactory2,
     ) -> Result<()> {
-        let deep = a.deep_t >= 0.5;
+        let s = plan.pose.scale;
+        let deep = matches!(plan.body, Body::DeepMusic(_));
         let key = StaticKey {
             cjk_font_family: fonts.cjk_font_family.clone(),
             appearance: AppearanceKey::new(c, *tokens),
-            dib_size: (dib_size.cx, dib_size.cy),
+            dib_size: plan.pose.size,
             scale_bits: s.to_bits(),
             deep_bits: a.deep_t.to_bits(),
             playing: a.playing,
@@ -256,18 +256,15 @@ impl Cache {
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
 
-        let g = geometry_at(c, 1.0, a.deep_t, s);
         let island_top = c.dock_mode == DockMode::IslandTop;
-        let radius = g.r_bottom * s;
-        let card = card_rect_at(c, 1.0, a.deep_t, s);
+        let radius = plan.geometry.r_bottom * s;
+        let card = plan.bounds;
         let bounds = rect(
             card.left as f32,
             card.top as f32,
             card.right as f32,
             card.bottom as f32,
         );
-        let transform = (g.k, g.ox * s, g.oy * s);
-        let expanded = scaled_size(expanded_size(c), s);
 
         let hit = self
             .static_base
@@ -281,34 +278,14 @@ impl Cache {
         let (controls_dynamic, masked) = if let Some(flags) = hit {
             flags
         } else {
-            let controls_dynamic = !deep && c.card_style == CardStyle::Horizontal
-                && horizontal_controls_dynamic(c, expanded, s);
-            // Deep dynamic pixels stay on the cover and the padded center track.
-            let masked = deep || dynamic_clears_corners(
-                c,
-                expanded,
-                s,
-                bounds,
-                radius,
-                island_top,
-                transform,
-                controls_dynamic,
-            );
-            self.draw_inner(
-                surf,
-                c,
-                tokens,
-                Some(media),
-                fonts,
-                s,
-                a,
-                1.0,
-                write,
-                ModuleView::default(),
-                false,
-                !controls_dynamic,
-                masked,
-            )?;
+            let (controls_dynamic, masked) = if let Body::Music(music) = &plan.body {
+                let dynamic = c.card_style == CardStyle::Horizontal && horizontal_controls_dynamic(c, music, s);
+                (dynamic, dynamic_clears_corners(c, music, s, bounds, radius, island_top, dynamic))
+            } else {
+                (false, true) // Deep dynamic pixels stay on the cover and padded center track.
+            };
+            self.draw_inner(surf, c, tokens, Some(media), fonts, a, write, ModuleView::default(),
+                plan, false, !controls_dynamic, masked)?;
             let src = surf.pixels();
             let mut pixels = self
                 .static_base
@@ -341,29 +318,18 @@ impl Cache {
         };
 
         surf.set_opacity(1.0);
-        if deep {
-            modules::MusicLayout::new(c, 1.0, a.deep_t, s).draw_dynamic(surf, c, tokens, a);
+        if let Body::DeepMusic(g) = &plan.body {
+            g.draw_dynamic(surf, c, tokens, a);
             return Ok(());
         }
-        surf.set_clip(content_rect(c, card, s));
-        surf.set_transform(transform.0, transform.1, transform.2);
-        match c.card_style {
-            CardStyle::Horizontal => {
-                draw_horizontal_dynamic(
-                    surf,
-                    c,
-                    tokens,
-                    Some(media),
-                    fonts,
-                    expanded,
-                    s,
-                    a,
-                    transform,
-                    controls_dynamic,
-                );
-            }
-            CardStyle::Portrait => {
-                portrait::draw_dynamic(surf, c, tokens, s, a);
+        if let Body::Music(g) = &plan.body {
+            surf.set_clip(content_rect(c, card, s));
+            let (k, ox, oy) = g.transform;
+            surf.set_transform(k, ox, oy);
+            match c.card_style {
+                CardStyle::Horizontal => draw_horizontal_dynamic(surf, c, tokens, Some(media), fonts,
+                    s, a, g, controls_dynamic),
+                CardStyle::Portrait => portrait::draw_dynamic(surf, c, tokens, s, a, g.track),
             }
         }
         surf.reset_transform();

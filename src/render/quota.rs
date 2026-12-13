@@ -109,7 +109,7 @@ pub(super) struct QuotaMasks(Vec<Label>);
 impl super::Renderer {
     pub(crate) fn invalidate_quota(&mut self) {
         self.cache.quota_masks = QuotaMasks::default();
-        if self.presented.as_ref().is_some_and(|card| card.quota().is_some()) {
+        if self.presented.as_ref().is_some_and(|card| card.pose.module == super::ActiveModule::Quota) {
             self.presented = None;
         }
         self.cache.list_key = None;
@@ -184,11 +184,10 @@ impl Cache {
     pub(super) unsafe fn draw_quota(
         &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
         fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
-        view: ModuleView<'_>, opacity: f32,
+        view: ModuleView<'_>, g: &QuotaLayout, opacity: f32,
     ) -> Result<()> {
         use QuotaHit::*;
         let q = view.quota;
-        let g = view.card.and_then(super::CardManifest::quota).ok_or(windows::Win32::Foundation::E_FAIL)?;
         let loading = q.is_some_and(|q| q.loading);
         let error = q.and_then(|q| q.error);
         let mut index = 0;
@@ -392,14 +391,10 @@ mod tests {
             let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             surf.clear();
             let view = ModuleView { quota: Some(q), ..Default::default() };
-            let card = crate::render::CardManifest::prepare(&c, crate::render::CardPose {
-                hwnd: Default::default(), dpi: 96, module: crate::render::ActiveModule::Quota,
-                revision: 0, quota_epoch: q.epoch, morph: 1.0, depth: 0.0, scale: 1.0, size: (1, 1),
-            }, view);
-            let view = ModuleView { card: Some(&card), ..view };
+            let card = QuotaLayout::new(&c, 1.0, 1.0, 0.0, view);
             unsafe {
                 r.cache.draw_quota(&mut surf, &c, &ThemePalette::preset(c.theme),
-                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, view, 1.0)?;
+                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, view, &card, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
         };

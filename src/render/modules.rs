@@ -2,7 +2,9 @@
 //! overlay and pointer handling all consume these same rectangles.
 use super::animation::{ActiveModule, Animation};
 use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
-use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
+#[cfg(test)]
+use super::layout::card_rect_at;
+use super::layout::{content_rect, deep_content_size, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
 use super::{Cache, Caption, LabelMask, ThemePalette};
@@ -14,7 +16,8 @@ use windows::Win32::Graphics::DirectWrite::{
 };
 
 mod manifest;
-pub(crate) use manifest::{CardAction, CardManifest, CardPose, RowAnchor};
+pub(crate) use manifest::{CardAction, CardManifest, CardPose, RowAnchor, WheelRegion};
+pub(super) use manifest::Body;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleHit {
@@ -40,7 +43,6 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
     pub(crate) revision: u64,
     pub(crate) anchor: Option<RowAnchor>,
-    pub(crate) card: Option<&'a CardManifest>,
     pub(crate) save_failed: bool,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
@@ -244,11 +246,9 @@ pub(super) fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_list(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
-    s: f32, a: &Animation, view: ModuleView<'_>, opacity: f32,
+    s: f32, a: &Animation, view: ModuleView<'_>, g: &ModuleLayout, opacity: f32,
 ) -> Result<()> {
     use ModuleHit::*;
-    let card = view.card.ok_or(windows::Win32::Foundation::E_FAIL)?;
-    let g = card.list().ok_or(windows::Win32::Foundation::E_FAIL)?;
     let shadow = c.bg_alpha == 0;
     let hot = |hit| view.hovered == Some(hit);
     let label = |surf: &mut Surface<'_>, text: &str, r: RectF, em: f32, centered, rgb, alpha| -> Result<f32> {
@@ -258,7 +258,7 @@ pub(super) unsafe fn draw_list(
     };
     surf.set_clip(g.body);
     surf.set_opacity(opacity * detail_alpha(a.deep_t));
-    if let (Some(r), Some((field, _))) = (g.input, card.editor()) {
+    if let (Some(r), Some(field)) = (g.input, g.input_rect()) {
         let (bg, fg) = ModuleLayout::input_colors(tokens);
         surf.fill_rounded_rect(r, 10.0 * s, bg, 1.0);
         surf.stroke_rounded_rect_width(r, 10.0 * s, tokens.ac, if hot(TodoInput) { 0.52 } else { 0.12 }, s);
@@ -383,20 +383,26 @@ pub(super) struct MusicLayout {
     track: RectF,
     buttons: [RectF; 4],
     favorite: RectF,
+    text_size: (f32, f32),
     s: f32,
 }
 
 impl MusicLayout {
-    pub(super) fn new(c: &Config, morph: f32, deep_t: f32, s: f32) -> Self {
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+    fn for_card(c: &Config, card: RECT, s: f32) -> Self {
+        let body = content_rect(c, card, s);
         let (cx, cy) = center(body);
-        // Compress only while entering L3, and keep all controls together on
-        // especially tall portraits or wide custom cards.
-        let available = (body.bottom - body.top).min(490.0 * s);
-        let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
-        let height = available - extra;
-        let u = s.min(height / 300.0).min((body.right - body.left) / 212.0);
-        let half = ((body.right - body.left) * 0.5 - 22.0 * u).min(230.0 * u);
+        let measure = |(w, h): (f32, f32)| {
+            let available = h.min(490.0 * s);
+            let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
+            let height = available - extra;
+            let u = s.min(height / 300.0).min(w / 212.0);
+            let half = (w * 0.5 - 22.0 * u).min(230.0 * u);
+            (height, extra, u, half)
+        };
+        let (height, extra, u, half) = measure((body.right - body.left, body.bottom - body.top));
+        // Shape masks at the destination size; moving labels only change their clip.
+        let (_, _, em, width) = measure(deep_content_size(c, s));
+        let text_size = (2.0 * width, em);
         let side = (height - 162.0 * u).min(2.0 * half);
         let top = cy - (side + 162.0 * u + extra) * 0.5 + 12.0 * u;
         let y = top + side;
@@ -416,7 +422,7 @@ impl MusicLayout {
             rect(x - 16.0 * s, top, x + 16.0 * s, top + 32.0 * s)
         };
         let buttons = std::array::from_fn(slot);
-        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), s }
+        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), text_size, s }
     }
 
     pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
@@ -471,9 +477,8 @@ impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_deep_music(
         &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, media: Option<&MediaSnapshot>,
-        fonts: &Fonts, s: f32, a: &Animation, morph: f32, write: &IDWriteFactory2, include_dynamic: bool,
+        fonts: &Fonts, s: f32, a: &Animation, g: &MusicLayout, write: &IDWriteFactory2, include_dynamic: bool,
     ) -> Result<()> {
-        let g = MusicLayout::new(c, morph, a.deep_t, s);
         let art = g.cover;
         let radius = c.corner_radius.clamp(4.0, 18.0) * s;
         surf.reset_transform();
@@ -502,19 +507,16 @@ impl Cache {
         let lines = self.caption.as_ref().filter(|_| space >= 24.0 * s);
         let shift = if lines.is_some() { 0.0 } else { space * 0.5 };
         let move_text = |r: RectF| RectF { top: r.top + shift, bottom: r.bottom + shift, ..r };
-        // Shape at the destination size just once. During the spring the
-        // mask follows the live band center and clips to its current bounds.
-        let full = MusicLayout::new(c, 1.0, 1.0, s);
+        let (width, u) = g.text_size;
         let labels = [
-            (move_text(g.title), full.title, title, &fonts.title, 18.0, t.fg),
-            (move_text(g.artist), full.artist, artist, &fonts.artist, 13.0, t.mut_fg),
-            (g.time, full.time, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
+            (move_text(g.title), 27.0 * u, title, &fonts.title, 18.0, t.fg),
+            (move_text(g.artist), 21.0 * u, artist, &fonts.artist, 13.0, t.mut_fg),
+            (g.time, 20.0 * u, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
         ];
-        for (slot, (r, band, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
-            let (width, height) = (band.right - band.left, band.bottom - band.top);
+        for (slot, (r, height, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
             let text = preview(text);
             if !slot.as_ref().is_some_and(|v| v.text == text && v.width == width && v.height == height) {
-                let mask = mask(write, fmt, &text, band, size * s, true)?;
+                let mask = mask(write, fmt, &text, rect(0.0, 0.0, width, height), size * s, true)?;
                 *slot = Some(LabelMask { text, width, height, mask });
             }
             if let Some(label) = slot {
@@ -536,7 +538,6 @@ impl Cache {
             let next = next.filter(|_| space >= height + 18.0 * s);
             let height = height + if next.is_some() { 18.0 * s } else { 0.0 };
             let mut top = g.lyrics.top + (space - height) * 0.5;
-            let width = full.lyrics.right - full.lyrics.left;
             let rows = [
                 primary,
                 (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
@@ -573,7 +574,6 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::config::{CardStyle, DockMode, MIN_WIDTH};
-    use super::super::layout::{hit_test, progress_rect};
 
     fn sample() -> Config {
         Config { enable_todo: true, enable_clipboard: true, width: MIN_WIDTH, ..Default::default() }
@@ -614,18 +614,21 @@ mod tests {
         for d in [0.41, 0.50, 0.59] { assert!(!details_visible(d)); }
         for dock_mode in [DockMode::Floating, DockMode::Island, DockMode::MiniLeft] {
             let mut c = Config { dock_mode, card_style: CardStyle::Portrait, enable_lyrics: true, ..sample() };
-            let g = MusicLayout::new(&c, 1.0, 1.0, 1.25);
+            let plan = |module| CardManifest::sample(&c, module, 1.25, 1.0, 1.0, ModuleView::default());
+            let music = plan(ActiveModule::Music);
+            let todo = plan(ActiveModule::Todo);
+            let Body::DeepMusic(g) = &music.body else { panic!("deep player") };
             assert!(g.lyrics.bottom - g.lyrics.top >= 62.0 * 1.25 && g.cover.bottom < g.title.top);
-            assert_eq!(progress_rect(&c, 120, 1.0, 1.0, ActiveModule::Music), Some(g.progress_rect()));
+            assert_eq!(music.progress, Some(g.progress_rect()));
             let (fx, fy) = point(g.favorite);
-            assert_eq!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Music, fx, fy), Some(ControlHit::Favorite));
+            assert_eq!(music.control(fx, fy), Some(ControlHit::Favorite));
             for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
                 let (x, y) = point(r);
-                assert_eq!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)));
-                assert!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Todo, x, y).is_none());
+                assert_eq!(music.control(x, y), Some(ControlHit::Playback(b)));
+                assert!(todo.control(x, y).is_none());
             }
             c.enable_lyrics = false;
-            let no_lyrics = MusicLayout::new(&c, 1.0, 1.0, 1.0);
+            let no_lyrics = MusicLayout::for_card(&c, card_rect_at(&c, 1.0, 1.0, 1.0), 1.0);
             assert_eq!(no_lyrics.lyrics.bottom, no_lyrics.lyrics.top);
         }
         assert_eq!(clock_text((63, 241)), "01:03 / 04:01");

@@ -15,7 +15,7 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::FULLSCREEN_HIDDEN;
 use crate::interaction::{self, advance_dock, arm_mini_peek, resize_frame_due, DEEP, DEEP_T,
-    HOVER, MODULE, MORPH, PRESS};
+    HOVER, MODULE, MORPH};
 use crate::render::{self, Pace};
 use crate::{config, log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WM_APP_DPI_REDRAW};
 
@@ -89,7 +89,7 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             }).unwrap_or_default()
     });
     // All discrete UI events share the earliest deadline.
-    let list = if notice.is_none() { interaction::list_deadline(&config, dpi) } else { None };
+    let list = if notice.is_none() { interaction::list_deadline() } else { None };
     let deadline = deadline.into_iter().chain(list).chain(change).min();
     sync_dock_timer(hwnd, deadline)?;
     RENDERER.with(|slot| -> Result<()> {
@@ -108,7 +108,7 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
                     false, render::ActiveModule::Notifications, a.view(snapshot, *index), None, None)
             } else {
                 interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi, shown, caption,
-                    show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()))
+                    show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), interaction::pressed_button()))
             };
             if PAINT_AGAIN.get() || interaction::is_dragging() || interaction::settling() {
                 renderer.presented = None;
@@ -499,7 +499,7 @@ mod tests {
             assert!(crate::NOTIFICATIONS.with(|slot| slot.borrow().is_none()));
             assert!(interaction::with_module_view(|v| v.notifications.is_none()));
             assert!(render::physical_size(&c, 1.0).cy < large.cy);
-            assert_eq!(interaction::list_deadline(&c, 96), None);
+            assert_eq!(interaction::list_deadline(), None);
         }
     }
 
@@ -520,7 +520,7 @@ mod tests {
         crate::select_module(Quota);
         assert_eq!(MODULE.get(), Quota);
         assert!(interaction::with_module_view(|v| v.quota.is_some()));
-        assert_eq!(interaction::list_deadline(&c, 96), None);
+        assert_eq!(interaction::list_deadline(), None);
         assert_eq!(lyric_target(&c, 1.0, 1.0, Quota), None);
         let expanded = render::physical_size(&c, 1.0);
 

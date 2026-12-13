@@ -2,7 +2,7 @@
 use std::time::{Duration, Instant};
 use windows::core::Result;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
-use windows::Win32::Graphics::Gdi::ScreenToClient;
+use windows::Win32::Graphics::Gdi::{ClientToScreen, ScreenToClient};
 use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
@@ -12,10 +12,11 @@ use crate::config::{
     MIN_ISLAND_WIDTH, MIN_MINI_SCALE,
 };
 use crate::frame::redraw;
-use crate::render::{self, ControlButton, ControlHit};
+use crate::render::{self, ControlHit};
 use crate::win32::mouse_xy;
 use crate::{settings, smtc, warn, CONFIG, RENDERER};
-use super::{position, DEEP_T, MODULE, MORPH, RESIZING, SEEK};
+use super::{position, DEEP_T, MORPH, RESIZING, SEEK};
+use super::list::{presented, target_at, CardTarget};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum ResizeEdge {
@@ -43,6 +44,8 @@ pub(super) struct ResizeDrag {
 pub(super) struct SeekDrag {
     pub(super) track_id: u64,
     pub(super) progress: f32,
+    // The layered window may move while the spring settles. Freeze screen pixels.
+    axis: RECT,
 }
 
 pub(super) fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
@@ -58,24 +61,10 @@ pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
     })
 }
 
-pub(super) unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit> {
-    if crate::notice::active() { return None; }
-    if render::CardManifest::supports(MODULE.get()) {
-        return super::list::presented(hwnd, |card| card.tab_at(x, y)).flatten().map(ControlHit::Module);
-    }
-    let dpi = GetDpiForWindow(hwnd);
-    CONFIG.with(|slot| {
-        let c = slot.borrow();
-        if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
-        render::hit_test(&c, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), x, y)
-            .filter(|hit| matches!(hit, ControlHit::Module(_)) || render::details_visible(DEEP_T.get()))
-    })
-}
-
 pub(crate) unsafe fn over_favorite(hwnd: HWND) -> bool {
     let mut p = POINT::default();
     GetCursorPos(&mut p).is_ok() && ScreenToClient(hwnd, &mut p).as_bool()
-        && control_at(hwnd, p.x, p.y) == Some(ControlHit::Favorite)
+        && matches!(target_at(hwnd, p.x, p.y), Some(CardTarget::Control(_, ControlHit::Favorite)))
 }
 
 pub(super) fn music_tap(hit: Option<ControlHit>) {
@@ -84,14 +73,6 @@ pub(super) fn music_tap(hit: Option<ControlHit>) {
             if let Some(renderer) = state.as_mut() { renderer.music_tap(hit, Instant::now()); }
         }
     });
-}
-
-pub(super) unsafe fn button_at(hwnd: HWND, lparam: LPARAM) -> Option<ControlButton> {
-    let (x, y) = mouse_xy(lparam);
-    match control_at(hwnd, x, y) {
-        Some(ControlHit::Playback(button)) if smtc::shared_snapshot().1.is_some() => Some(button),
-        _ => None,
-    }
 }
 
 fn seek_track(timeline: Option<smtc::TimelineSnapshot>) -> Option<u64> {
@@ -103,31 +84,39 @@ pub(crate) fn seek_preview(media: Option<&smtc::MediaSnapshot>) -> Option<f32> {
     (seek_track(media?.timeline)? == drag.track_id).then_some(drag.progress)
 }
 
-fn seek_target(r: RECT, (x, y): (i32, i32), track_id: u64, held: Option<SeekDrag>) -> Option<SeekDrag> {
-    if let Some(drag) = held {
-        if drag.track_id != track_id { return None; }
-    } else if x < r.left || x >= r.right || y < r.top || y >= r.bottom {
-        return None;
+impl SeekDrag {
+    fn start(r: RECT, (x, y): (i32, i32), track_id: u64) -> Option<Self> {
+        if x < r.left || x >= r.right || y < r.top || y >= r.bottom || r.right - r.left < 2 {
+            return None;
+        }
+        Self { track_id, progress: 0.0, axis: r }.moved(x, track_id)
     }
-    let progress = (x - r.left) as f32 / (r.right - r.left - 1) as f32;
-    Some(SeekDrag { track_id, progress: progress.clamp(0.0, 1.0) })
-}
 
-unsafe fn progress_area(hwnd: HWND) -> Option<RECT> {
-    if SEEK.get().is_none() && !render::details_visible(DEEP_T.get()) { return None; }
-    let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 { return None; }
-    CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get(), DEEP_T.get(), MODULE.get()))
-}
+    fn moved(mut self, x: i32, track_id: u64) -> Option<Self> {
+        if self.track_id != track_id { return None; }
+        let span = self.axis.right - self.axis.left - 1;
+        self.progress = ((x - self.axis.left) as f32 / span as f32).clamp(0.0, 1.0);
+        Some(self)
+    }
 
-pub(super) unsafe fn on_progress(hwnd: HWND, x: i32, y: i32) -> bool {
-    progress_area(hwnd).is_some_and(|r| x >= r.left && x < r.right && y >= r.top && y < r.bottom)
-}
+    pub(super) unsafe fn begin(hwnd: HWND, r: RECT, p: (i32, i32), epoch: u64) -> Option<Self> {
+        let mut origin = POINT::default();
+        ClientToScreen(hwnd, &mut origin).ok()?;
+        let track = seek_track(smtc::shared_snapshot().1?.timeline)?;
+        if track != epoch { return None; }
+        let mut drag = Self::start(r, p, track)?;
+        drag.axis.left += origin.x;
+        drag.axis.right += origin.x;
+        Some(drag)
+    }
 
-pub(super) unsafe fn seek_at(hwnd: HWND, lparam: LPARAM, held: Option<SeekDrag>) -> Option<SeekDrag> {
-    let r = progress_area(hwnd)?;
-    let track = seek_track(smtc::shared_snapshot().1?.timeline)?;
-    seek_target(r, mouse_xy(lparam), track, held)
+    pub(super) unsafe fn update(self, hwnd: HWND, lparam: LPARAM) -> Option<Self> {
+        if GetCapture() != hwnd { return None; }
+        let (x, y) = mouse_xy(lparam);
+        let mut p = POINT { x, y };
+        ClientToScreen(hwnd, &mut p).ok()?;
+        self.moved(p.x, seek_track(smtc::shared_snapshot().1?.timeline)?)
+    }
 }
 
 pub(super) fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<ResizeEdge> {
@@ -146,16 +135,19 @@ pub(super) fn dock_resize_edge(c: &config::Config, dpi: u32, morph: f32, x: i32,
 }
 
 pub(super) unsafe fn resize_grip(hwnd: HWND, x: i32, y: i32) -> Option<ResizeEdge> {
+    let morph = MORPH.get();
+    if morph >= 0.99 && DEEP_T.get() == 0.0
+        && CONFIG.with(|slot| slot.borrow().dock_mode == DockMode::Floating) {
+        return presented(hwnd, |card| {
+            let r = card.bounds;
+            let grip = 12.0 * card.pose.scale;
+            (x < r.right && y < r.bottom && x as f32 >= r.right as f32 - grip
+                && y as f32 >= r.bottom as f32 - grip && CardTarget::on_card(card, x, y).is_none()
+                && card.track_at(x, y).is_none()).then_some(ResizeEdge::Corner)
+        }).flatten();
+    }
     let dpi = GetDpiForWindow(hwnd);
-    CONFIG.with(|slot| {
-        let c = slot.borrow();
-        let morph = MORPH.get();
-        if render::in_resize_grip(&c, dpi, morph, DEEP_T.get(), MODULE.get(), x, y) {
-            Some(ResizeEdge::Corner)
-        } else {
-            dock_resize_edge(&c, dpi, morph, x, y)
-        }
-    })
+    CONFIG.with(|s| dock_resize_edge(&s.borrow(), dpi, morph, x, y))
 }
 
 pub(super) unsafe fn resize_origin(hwnd: HWND, edge: ResizeEdge) -> Option<ResizeDrag> {
@@ -300,13 +292,14 @@ mod tests {
         assert_eq!(seek_track(Some(t)), Some(21));
         let r = RECT { left: 20, top: 50, right: 121, bottom: 58 };
         for p in [(19, 50), (121, 50), (20, 49), (120, 58)] {
-            assert!(seek_target(r, p, 21, None).is_none());
+            assert!(SeekDrag::start(r, p, 21).is_none());
         }
-        let start = seek_target(r, (70, 50), 21, None);
+        assert!(SeekDrag::start(RECT { right: 21, ..r }, (20, 50), 21).is_none());
+        let start = SeekDrag::start(r, (70, 50), 21);
         assert_eq!(start.map(|s| s.progress), Some(0.5));
         for (x, progress) in [(-500, 0.0), (20, 0.0), (45, 0.25), (120, 1.0), (500, 1.0)] {
-            assert_eq!(seek_target(r, (x, -10), 21, start).map(|s| s.progress), Some(progress));
+            assert_eq!(start.and_then(|d| d.moved(x, 21)).map(|s| s.progress), Some(progress));
         }
-        assert!(seek_target(r, (70, 50), 22, start).is_none());
+        assert!(start.and_then(|d| d.moved(70, 22)).is_none());
     }
 }

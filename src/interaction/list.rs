@@ -7,46 +7,11 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::{GetClientRect, IsWindowVisible, WHEEL_DELTA};
 
 use crate::frame::redraw;
-use crate::render::{self, ActiveModule, CardAction, CardManifest, CardPose, ModuleHit, ModuleView, RowAnchor};
+use crate::render::{self, ActiveModule, CardAction, CardManifest, CardPose, ControlHit,
+    ModuleHit, ModuleView, RowAnchor, WheelRegion};
 use crate::win32::mouse_xy;
 use crate::{config, inline_edit, log, warn, ClipboardStore, TodoStore, CLIPBOARD, CONFIG, RENDERER, TODOS};
-use super::hit::contains;
-use super::{frame_config, is_dragging, pointer_busy, DEEP, DEEP_T, LIST, MODULE, MORPH};
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-enum WheelRegion {
-    #[default]
-    Pages,
-    List,
-}
-
-fn wheel_region(
-    c: &config::Config, s: f32, morph: f32, deep: bool, depth: f32, module: ActiveModule, p: POINT,
-    card: Option<&CardManifest>,
-) -> Option<WheelRegion> {
-    if c.click_through || !c.toolbox_enabled() || morph < 0.90
-        || !render::contains(c, morph, depth, s, p.x, p.y) {
-        return None;
-    }
-    if CardManifest::supports(module) {
-        // Both quick and deep content own even the final detent. Only the
-        // visible navigation band above the body is a page switch.
-        let card = card?;
-        if card.in_navigation(p.x, p.y) { return Some(WheelRegion::Pages); }
-        return (card.in_body(p.x, p.y) && render::details_visible(card.pose.depth))
-            .then_some(WheelRegion::List);
-    }
-    // Treat the complete header band (including gaps between tabs) as a pager.
-    // The legacy notifications toolbar is not part of the scrollable viewport.
-    if !deep || depth < 0.5 { return Some(WheelRegion::Pages); }
-    let list = match module {
-        ActiveModule::Music => false,
-        ActiveModule::Todo | ActiveModule::Clipboard | ActiveModule::Quota => return None,
-        ActiveModule::Notifications => render::NotificationLayout::new(c, s, morph, depth, ModuleView::default())
-            .in_list(p.x, p.y),
-    };
-    Some(if list { WheelRegion::List } else { WheelRegion::Pages })
-}
+use super::{is_dragging, pointer_busy, DEEP, DEEP_T, LIST, MODULE, MORPH};
 
 #[derive(Clone, Copy, Default)]
 pub(super) struct ListState {
@@ -54,6 +19,7 @@ pub(super) struct ListState {
     todo: Option<RowAnchor>,
     clipboard: Option<RowAnchor>,
     quota: Option<RowAnchor>,
+    notifications: Option<RowAnchor>,
     scroll: usize,
     wheel: i32,
     wheel_region: WheelRegion,
@@ -67,6 +33,7 @@ impl ListState {
             ActiveModule::Todo => self.todo,
             ActiveModule::Clipboard => self.clipboard,
             ActiveModule::Quota => self.quota,
+            ActiveModule::Notifications => self.notifications,
             _ => None,
         }
     }
@@ -76,6 +43,7 @@ impl ListState {
             ActiveModule::Todo => self.todo = row,
             ActiveModule::Clipboard => self.clipboard = row,
             ActiveModule::Quota => self.quota = row,
+            ActiveModule::Notifications => self.notifications = row,
             _ => {}
         }
     }
@@ -90,15 +58,14 @@ impl ListState {
         -(sum / WHEEL_DELTA as i32) as isize
     }
 
-    fn page_by(&mut self, c: &config::Config, module: ActiveModule, delta: i32) -> Option<ActiveModule> {
+    fn page_by(&mut self, card: &CardManifest, delta: i32) -> Option<ActiveModule> {
         let steps = self.detents(WheelRegion::Pages, delta);
-        if steps == 0 || !c.toolbox_enabled() { return None; }
-        // Coalesced input must not skip an entire page in a single message.
-        let mut order = ActiveModule::ORDER;
-        if steps < 0 { order.reverse(); }
-        let index = order.iter().position(|&item| item == module)?;
-        order.into_iter().cycle().skip(index + 1).take(order.len() - 1)
-            .find(|item| item.enabled(c))
+        if steps == 0 { return None; }
+        // One step through the displayed tabs, including coalesced detents.
+        let i = card.tabs.iter().position(|&(module, _)| module == card.pose.module)?;
+        let n = card.tabs.len();
+        let next = if steps < 0 { i + n - 1 } else { i + 1 };
+        Some(card.tabs[next % n].0)
     }
 
     fn scroll_by(&mut self, delta: i32, max: usize) -> bool {
@@ -126,7 +93,6 @@ impl ListState {
 // borrow across DirectWrite, Win32 window messages or clipboard callbacks.
 pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let module = MODULE.get();
-    if module == ActiveModule::Music { return draw(ModuleView::default()); }
     let todos = if module == ActiveModule::Todo {
         TODOS.with(|slot| slot.borrow().as_ref().map(TodoStore::snapshot))
     } else { None };
@@ -146,7 +112,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
         quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
-        anchor: state.anchor(module), card: None, save_failed: inline_edit::save_failed(),
+        anchor: state.anchor(module), save_failed: inline_edit::save_failed(),
         revision: state.revision, scroll: state.scroll,
         hovered: state.hovered, copied: state.copied.map(|(index, _)| index),
     })
@@ -154,7 +120,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
 
 pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T) -> Option<T> {
     let module = MODULE.get();
-    if !CardManifest::supports(module) || crate::notice::active() || crate::FULLSCREEN_HIDDEN.get()
+    if crate::notice::active() || crate::FULLSCREEN_HIDDEN.get()
         || !IsWindowVisible(hwnd).as_bool() || is_dragging() || super::settling()
         || super::RESIZING.get().is_some() || MORPH.get() < 0.90 {
         return None;
@@ -167,9 +133,13 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
         (!c.click_through && module.enabled(&c)).then(|| render::effective_scale(&c, dpi))
     })?;
     let pose = CardPose {
-        quota_epoch: if module == ActiveModule::Quota {
-            crate::QUOTA.with(|slot| Some(slot.try_borrow().ok()?.as_ref()?.epoch()))?
-        } else { 0 },
+        epoch: match module {
+            ActiveModule::Quota => crate::QUOTA.with(|s| Some(s.try_borrow().ok()?.as_ref()?.epoch()))?,
+            ActiveModule::Notifications => crate::NOTIFICATIONS.with(|s|
+                Some(s.try_borrow().ok()?.as_ref()?.snapshot().revision))?,
+            ActiveModule::Music => crate::smtc::shared_snapshot().1.map_or(0, |m| m.track_id),
+            _ => 0,
+        },
         hwnd, dpi, module, scale, size: (client.right, client.bottom),
         revision: LIST.get().revision, morph: MORPH.get(), depth: DEEP_T.get(),
     };
@@ -181,53 +151,35 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) enum ListPress {
-    Tab(CardPose, ActiveModule),
-    QuotaEntry(ActiveModule, u64), // other cards still own their navigation bar
+pub(super) enum CardTarget {
+    Control(CardPose, ControlHit),
     Row(CardAction),
-    Other(ModuleHit, u64),
 }
 
-impl ListPress {
+impl CardTarget {
     pub(super) fn on_card(card: &CardManifest, x: i32, y: i32) -> Option<Self> {
-        if let Some(tab) = card.tab_at(x, y) { return Some(Self::Tab(card.pose, tab)); }
+        if let Some(hit) = card.control(x, y) {
+            return (matches!(hit, ControlHit::Module(_)) || render::details_visible(card.pose.depth))
+                .then_some(Self::Control(card.pose, hit));
+        }
         if !render::details_visible(card.pose.depth) { return None; }
         card.action(x, y).map(Self::Row)
     }
 
-    pub(super) unsafe fn valid(self, hwnd: HWND, x: i32, y: i32) -> bool {
-        if inline_edit::is_open() { return false; }
-        if let Self::QuotaEntry(from, revision) = self {
-            return from == MODULE.get() && revision == LIST.get().revision
-                && IsWindowVisible(hwnd).as_bool() && !crate::FULLSCREEN_HIDDEN.get()
-                && CONFIG.with(|s| !s.borrow().click_through && s.borrow().enable_quota)
-                && super::hit::control_at(hwnd, x, y) == Some(render::ControlHit::Module(ActiveModule::Quota));
-        }
-        if let Self::Other(hit, revision) = self {
-            return revision == LIST.get().revision && module_hit(hwnd, x, y) == Some(hit);
-        }
-        if presented(hwnd, |card| Self::on_card(card, x, y)).flatten() != Some(self) {
-            return false;
-        }
+    pub(super) fn playback(self) -> Option<render::ControlButton> {
         match self {
-            Self::Tab(_, tab) => CONFIG.with(|slot| tab.enabled(&slot.borrow())),
-            Self::Row(action) => with_module_view(|view| action.live(view)),
-            Self::Other(..) | Self::QuotaEntry(..) => false,
+            Self::Control(_, ControlHit::Playback(button)) => Some(button),
+            _ => None,
         }
     }
-}
 
-fn with_notifications<T>(
-    c: &config::Config, dpi: u32, f: impl FnOnce(render::NotificationLayout<'_>) -> T,
-) -> T {
-    with_module_view(|view| f(render::NotificationLayout::new(c, render::effective_scale(c, dpi),
-        MORPH.get(), DEEP_T.get(), view)))
-}
-
-fn max_scroll(c: &config::Config, dpi: u32) -> usize {
-    match MODULE.get() {
-        ActiveModule::Notifications => with_notifications(c, dpi, |layout| layout.max_scroll()),
-        _ => 0,
+    pub(super) unsafe fn valid(self, hwnd: HWND, x: i32, y: i32) -> bool {
+        if inline_edit::is_open() || target_at(hwnd, x, y) != Some(self) { return false; }
+        match self {
+            Self::Control(_, ControlHit::Module(tab)) => CONFIG.with(|slot| tab.enabled(&slot.borrow())),
+            Self::Control(pose, _) => crate::smtc::shared_snapshot().1.is_some_and(|m| m.track_id == pose.epoch),
+            Self::Row(action) => with_module_view(|view| action.live(view)),
+        }
     }
 }
 
@@ -236,6 +188,7 @@ pub(crate) fn list_changed(reset: bool) {
     let module = MODULE.get();
     let mut next = ListState {
         todo: previous.todo, clipboard: previous.clipboard, quota: previous.quota,
+        notifications: previous.notifications,
         revision: previous.revision.wrapping_add(1),
         scroll: if reset { 0 } else { previous.scroll },
         ..Default::default()
@@ -251,14 +204,12 @@ pub(crate) fn release_disabled(c: &config::Config) {
     if !c.enable_todo { state.todo = None; }
     if !c.enable_quota { state.quota = None; }
     if !c.enable_clipboard { state.clipboard = None; }
+    if !c.enable_notifications { state.notifications = None; }
     LIST.set(state);
 }
 
-pub(crate) fn list_deadline(c: &config::Config, dpi: u32) -> Option<Instant> {
+pub(crate) fn list_deadline() -> Option<Instant> {
     let mut state = LIST.get();
-    if state.scroll > 0 && !CardManifest::supports(MODULE.get()) {
-        state.scroll = state.scroll.min(max_scroll(c, dpi));
-    }
     let end = state.deadline(Instant::now());
     LIST.set(state);
     end
@@ -371,25 +322,8 @@ pub(crate) unsafe fn sync_inline(hwnd: HWND) -> Result<()> {
     }
 }
 
-pub(super) unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
-    if crate::notice::active() { return None; }
-    if MODULE.get() == ActiveModule::Music || MORPH.get() < 0.90 || !render::details_visible(DEEP_T.get()) {
-        return None;
-    }
-    if CardManifest::supports(MODULE.get()) {
-        return presented(hwnd, |card| card.action(x, y).map(|a| a.hit)).flatten();
-    }
-    let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 { return None; }
-    CONFIG.with(|slot| {
-        let c = slot.borrow();
-        if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
-        match MODULE.get() {
-            ActiveModule::Notifications => with_notifications(&c, dpi, |layout| layout.hit_test(x, y))
-                .map(ModuleHit::Notifications),
-            _ => None,
-        }
-    })
+pub(super) unsafe fn target_at(hwnd: HWND, x: i32, y: i32) -> Option<CardTarget> {
+    presented(hwnd, |card| CardTarget::on_card(card, x, y)).flatten()
 }
 
 pub(super) fn hover_list(hovered: Option<ModuleHit>) -> bool {
@@ -409,65 +343,38 @@ pub(super) unsafe fn route_wheel(hwnd: HWND, w: WPARAM, l: LPARAM) {
         reset_wheel();
         return;
     }
-    let dpi = GetDpiForWindow(hwnd);
     let (x, y) = mouse_xy(l);
     let mut p = POINT { x, y };
-    if dpi == 0 || !ScreenToClient(hwnd, &mut p).as_bool() {
-        reset_wheel();
-        return;
-    }
-    let c = frame_config();
-    let s = render::effective_scale(&c, dpi);
-    let module = MODULE.get();
+    if !ScreenToClient(hwnd, &mut p).as_bool() { reset_wheel(); return; }
     let delta = (w.0 >> 16) as i16 as i32;
-    let route = |card: Option<&CardManifest>| wheel_region(&c, s, MORPH.get(), DEEP.get(), DEEP_T.get(), module, p, card);
-    let (region, range) = if CardManifest::supports(module) {
-        let Some(pair) = presented(hwnd, |card| (route(Some(card)), Some(card.scroll()))) else {
-            reset_wheel();
-            return;
-        };
-        pair
-    } else { (route(None), None) };
-    match region {
-        None => reset_wheel(),
-        Some(WheelRegion::List) => scroll_list(hwnd, &c, dpi, p, delta, range),
-        Some(WheelRegion::Pages) => {
-            let mut state = LIST.get();
-            let next = state.page_by(&c, module, delta);
-            LIST.set(state);
-            if let Some(next) = next {
-                crate::select_module(next);
-                // Selection resets the list, but the same paging gesture can continue.
-                LIST.set(ListState { wheel: state.wheel, ..LIST.get() });
-                hover_list(module_hit(hwnd, p.x, p.y));
-                warn("wheel switch module", redraw(hwnd));
+    let mut state = LIST.get();
+    let mut next = None;
+    let mut moved = false;
+    let routed = presented(hwnd, |card| {
+        match CONFIG.with(|s| card.wheel(&s.borrow(), p.x, p.y))? {
+            WheelRegion::Pages => next = state.page_by(card, delta),
+            WheelRegion::List => {
+                let (first, max) = card.scroll();
+                state.scroll = first;
+                moved = state.scroll_by(delta, max);
             }
         }
+        Some(())
+    });
+    if routed.flatten().is_none() { reset_wheel(); return; }
+    if moved {
+        let module = MODULE.get();
+        let row = with_module_view(|view| view.row(module, state.scroll));
+        state.remember(module, row);
+        state.revision = state.revision.wrapping_add(1);
     }
-}
-
-unsafe fn scroll_list(
-    hwnd: HWND, c: &config::Config, dpi: u32, p: POINT, delta: i32, range: Option<(usize, usize)>,
-) {
-    let mut state = LIST.get();
-    let changed = if let Some((first, max)) = range {
-        state.scroll = first;
-        let moved = state.scroll_by(delta, max);
-        if moved {
-            let module = MODULE.get();
-            let row = with_module_view(|view| view.row(module, state.scroll));
-            state.remember(module, row);
-            state.revision = state.revision.wrapping_add(1);
-        }
-        moved
-    } else {
-        state.scroll_by(delta, max_scroll(c, dpi))
-    };
     LIST.set(state);
-    if changed {
-        hover_list(module_hit(hwnd, p.x, p.y));
-        warn("scroll list", redraw(hwnd));
+    if let Some(module) = next {
+        crate::select_module(module);
+        // Selection resets the list but keeps the remaining fractional detent.
+        LIST.set(ListState { wheel: state.wheel, ..LIST.get() });
     }
+    if moved || next.is_some() { warn("wheel", redraw(hwnd)); }
 }
 
 #[cfg(test)]

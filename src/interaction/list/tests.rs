@@ -1,13 +1,13 @@
 use super::*;
-use crate::{config::DockMode, render::ControlHit};
+use crate::config::DockMode;
+use crate::interaction::frame_config;
 
 fn plan(c: &config::Config, module: ActiveModule, scale: f32, depth: f32, view: ModuleView<'_>) -> CardManifest {
-    let size = render::physical_size(c, scale);
-    CardManifest::prepare(c, CardPose {
-        hwnd: HWND::default(), module, dpi: (96.0 * scale) as u32, revision: view.revision,
-        quota_epoch: view.quota.map_or(0, |q| q.epoch),
-        scale, morph: 1.0, depth, size: (size.cx, size.cy),
-    }, view)
+    CardManifest::sample(c, module, scale, 1.0, depth, view)
+}
+
+fn page(state: &mut ListState, c: &config::Config, module: ActiveModule, delta: i32) -> Option<ActiveModule> {
+    state.page_by(&plan(c, module, 1.0, 0.0, ModuleView::default()), delta)
 }
 
 #[test]
@@ -16,22 +16,22 @@ fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
     let mut state = ListState::default();
     let mut c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
     for (current, next) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Music)] {
-        assert_eq!(state.page_by(&c, current, -120), Some(next));
-        assert_eq!(state.page_by(&c, next, 120), Some(current));
+        assert_eq!(page(&mut state, &c, current, -120), Some(next));
+        assert_eq!(page(&mut state, &c, next, 120), Some(current));
     }
     c.enable_todo = false;
-    assert_eq!(state.page_by(&c, Music, -120), Some(Clipboard));
-    assert_eq!(state.page_by(&c, Clipboard, -120), Some(Music));
+    assert_eq!(page(&mut state, &c, Music, -120), Some(Clipboard));
+    assert_eq!(page(&mut state, &c, Clipboard, -120), Some(Music));
     c.enable_clipboard = false;
     c.enable_todo = true;
-    assert_eq!(state.page_by(&c, Music, 120), Some(Todo));
-    assert_eq!(state.page_by(&c, Todo, -120), Some(Music));
+    assert_eq!(page(&mut state, &c, Music, 120), Some(Todo));
+    assert_eq!(page(&mut state, &c, Todo, -120), Some(Music));
     c.enable_clipboard = false;
     c.enable_todo = false;
-    assert_eq!(state.page_by(&c, Music, -120), None);
+    assert_eq!(page(&mut state, &c, Music, -120), None);
     let r = render::card_rect_at(&c, 1.0, 1.0, 1.0);
     let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
-    assert_eq!(wheel_region(&c, 1.0, 1.0, true, 1.0, Music, p, None), None);
+    assert_eq!(plan(&c, Music, 1.0, 1.0, ModuleView::default()).wheel(&c, p.x, p.y), None);
 }
 
 #[test]
@@ -40,13 +40,13 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
     use WheelRegion::*;
     let mut c = config::Config { enable_quota: true, ..Default::default() };
     let mut state = ListState::default();
-    assert_eq!(state.page_by(&c, Music, -120), Some(Quota));
-    assert_eq!(state.page_by(&c, Quota, -120), Some(Music));
+    assert_eq!(page(&mut state, &c, Music, -120), Some(Quota));
+    assert_eq!(page(&mut state, &c, Quota, -120), Some(Music));
     c.enable_todo = true;
     c.enable_clipboard = true;
     for (from, to) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Quota), (Quota, Music)] {
-        assert_eq!(state.page_by(&c, from, -120), Some(to));
-        assert_eq!(state.page_by(&c, to, 120), Some(from));
+        assert_eq!(page(&mut state, &c, from, -120), Some(to));
+        assert_eq!(page(&mut state, &c, to, 120), Some(from));
     }
     for scale in [0.75, 1.0, 1.5] {
         for depth in [0.0, 1.0] {
@@ -54,7 +54,7 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
             let top = render::module_content_top(&c, 1.0, depth, scale);
             let x = (card.left + card.right) / 2;
             let shown = plan(&c, Quota, scale, depth, ModuleView::default());
-            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y }, Some(&shown));
+            let route = |y| shown.wheel(&c, x, y);
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top + 18.0 * scale) as i32), None);
             let center = (top as i32 + card.bottom) / 2;
@@ -69,29 +69,30 @@ fn notification_wheel_respects_enabled_order_and_deep_content_bounds() {
     use WheelRegion::*;
     let mut c = config::Config { enable_notifications: true, ..Default::default() };
     let mut state = ListState::default();
-    assert_eq!(state.page_by(&c, Music, -120), Some(Notifications));
-    assert_eq!(state.page_by(&c, Notifications, -120), Some(Music));
+    assert_eq!(page(&mut state, &c, Music, -120), Some(Notifications));
+    assert_eq!(page(&mut state, &c, Notifications, -120), Some(Music));
     c.enable_todo = true;
     c.enable_clipboard = true;
     c.enable_quota = true;
     for (from, to) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Quota),
         (Quota, Notifications), (Notifications, Music)] {
-        assert_eq!(state.page_by(&c, from, -120), Some(to));
-        assert_eq!(state.page_by(&c, to, 120), Some(from));
+        assert_eq!(page(&mut state, &c, from, -120), Some(to));
+        assert_eq!(page(&mut state, &c, to, 120), Some(from));
     }
     for scale in [0.75, 1.0, 1.5] {
         for depth in [0.0, 1.0] {
             let card = render::card_rect_at(&c, 1.0, depth, scale);
             let top = render::module_content_top(&c, 1.0, depth, scale);
             let x = (card.left + card.right) / 2;
-            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Notifications, POINT { x, y }, None);
+            let shown = plan(&c, Notifications, scale, depth, ModuleView::default());
+            let route = |y| shown.wheel(&c, x, y);
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top as i32 + card.bottom) / 2), Some(if depth > 0.5 { List } else { Pages }));
         }
     }
     c.enable_notifications = false;
-    assert_eq!(state.page_by(&c, Quota, -120), Some(Music));
+    assert_eq!(page(&mut state, &c, Quota, -120), Some(Music));
 }
 
 #[test]
@@ -99,14 +100,14 @@ fn wheel_accumulates_partial_ticks_but_never_carries_them_across_regions() {
     use ActiveModule::*;
     let c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
     let mut state = ListState::default();
-    for _ in 0..3 { assert_eq!(state.page_by(&c, Music, -30), None); }
-    assert_eq!(state.page_by(&c, Music, -60), Some(Todo));
+    for _ in 0..3 { assert_eq!(page(&mut state, &c, Music, -30), None); }
+    assert_eq!(page(&mut state, &c, Music, -60), Some(Todo));
     assert_eq!(state.wheel, -30);
-    assert_eq!(state.page_by(&c, Todo, -90), Some(Clipboard));
-    assert_eq!(state.page_by(&c, Clipboard, 360), Some(Todo));
-    assert_eq!(state.page_by(&c, Todo, -60), None);
+    assert_eq!(page(&mut state, &c, Todo, -90), Some(Clipboard));
+    assert_eq!(page(&mut state, &c, Clipboard, 360), Some(Todo));
+    assert_eq!(page(&mut state, &c, Todo, -60), None);
     assert!(!state.scroll_by(-60, 8));
-    assert_eq!(state.page_by(&c, Todo, -60), None);
+    assert_eq!(page(&mut state, &c, Todo, -60), None);
     assert!(!state.scroll_by(-60, 8));
     assert!(state.scroll_by(-60, 8));
     assert_eq!(state.scroll, 1);
@@ -119,18 +120,19 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
     for dock_mode in DockMode::ALL {
         let c = config::Config { dock_mode, enable_todo: true, enable_clipboard: true, ..Default::default() };
         for s in [0.75, 1.0, 1.5] {
-            for (deep, d) in [(false, 0.0), (true, 0.49), (true, 0.5), (true, 1.0), (false, 0.8)] {
+            for d in [0.0, 0.49, 0.5, 1.0, 0.8] {
                 let r = render::card_rect_at(&c, 1.0, d, s);
                 let top = render::module_content_top(&c, 1.0, d, s) as i32;
                 let x = (r.left + r.right) / 2;
                 let body = POINT { x, y: top };
                 let header = POINT { x, y: r.top + (17.0 * s) as i32 };
                 for module in [Music, Todo, Clipboard] {
-                    let card = CardManifest::supports(module).then(|| plan(&c, module, s, d, ModuleView::default()));
-                    let route = |p| wheel_region(&c, s, 1.0, deep, d, module, p, card.as_ref());
+                    let card = plan(&c, module, s, d, ModuleView::default());
+                    let route = |p: POINT| card.wheel(&c, p.x, p.y);
                     assert_eq!(route(header), Some(Pages));
                     assert_eq!(route(POINT { x: r.right, y: top }), None);
-                    assert_eq!(wheel_region(&c, s, 0.89, deep, d, module, body, card.as_ref()), None);
+                    let folded = CardManifest::sample(&c, module, s, 0.89, d, ModuleView::default());
+                    assert_eq!(folded.wheel(&c, body.x, body.y), None);
                     if module != Music {
                         let expected = render::details_visible(d).then_some(List);
                         assert_eq!(route(body), expected);
@@ -156,10 +158,10 @@ fn explicit_nav_only_includes_painted_tabs_and_their_gaps() {
             for s in [0.75, 1.0, 1.5] {
                 let card = plan(&c, module, s, depth, ModuleView::default());
                 let r = render::card_rect_at(&c, 1.0, depth, s);
-                let route = |x, y| wheel_region(&c, s, 1.0, depth > 0.5, depth, module, POINT { x, y }, Some(&card));
+                let route = |x, y| card.wheel(&c, x, y);
                 let x = (r.left + r.right) / 2;
                 let y = r.top + (17.0 * s) as i32;
-                assert_eq!(card.tab_at(x, y), None);
+                assert_eq!(card.control(x, y), None);
                 assert_eq!(route(x, y), Some(Pages));
                 assert_eq!(route(x + (29.0 * s) as i32, y), Some(Pages));
                 assert_eq!(route(r.left + (38.0 * s) as i32, y), None);
@@ -242,9 +244,9 @@ fn switching_enabled_modules_keeps_depth_and_disabling_restores_music() {
     let c = frame_config();
     let plate = render::card_rect(&c, 1.0, 1.0);
     assert_eq!(plate.bottom - plate.top, c.height);
+    let card = plan(&c, Music, 1.0, 0.0, ModuleView::default());
     for x in plate.left..plate.right {
-        assert!(!matches!(render::hit_test(&c, 96, 1.0, 0.0, Music, x, plate.top + 10),
-            Some(ControlHit::Module(_))));
+        assert!(!matches!(card.control(x, plate.top + 10), Some(ControlHit::Module(_))));
     }
     DEEP.set(false);
 }
@@ -313,7 +315,7 @@ fn action_tokens_reject_invisible_changed_and_replaced_rows_even_with_identical_
         (ActiveModule::Clipboard, ModuleHit::ClipPin(0), 25)] {
         let card = plan(&c, module, 1.5, 1.0, view);
         let Some((x, y)) = find_hit(&card, hit) else { panic!("action absent") };
-        let Some(ListPress::Row(action)) = ListPress::on_card(&card, x, y) else { panic!("row absent") };
+        let Some(CardTarget::Row(action)) = CardTarget::on_card(&card, x, y) else { panic!("row absent") };
         assert_eq!(action.object, Some(RowAnchor { id, index: 0 }));
         assert!(action.live(view));
         assert!(!action.live(ModuleView { revision: 4, ..view }));
@@ -323,13 +325,36 @@ fn action_tokens_reject_invisible_changed_and_replaced_rows_even_with_identical_
         assert!(!action.live(ModuleView { todos: &new_todos, clips: &new_clips, ..view }));
         let fade = plan(&c, module, 1.5, 0.5, view);
         let Some((x, y)) = find_hit(&fade, hit) else { panic!("fading row absent") };
-        assert_eq!(ListPress::on_card(&fade, x, y), None);
+        assert_eq!(CardTarget::on_card(&fade, x, y), None);
         if let Some((rect, dpi)) = card.editor() {
             assert_eq!(module, ActiveModule::Todo);
             assert_eq!(dpi, 144);
             assert_eq!(card.action(rect.left, rect.top).map(|a| a.hit), Some(ModuleHit::TodoInput));
         } else { assert_eq!(module, ActiveModule::Clipboard); }
     }
+}
+
+#[test]
+fn notification_controls_follow_the_visible_id_and_reject_stale_history() {
+    use crate::notifications::{Entry, Snapshot};
+    use render::NotificationHit::{ClearOne, ClearAll};
+    let c = config::Config { enable_notifications: true, ..Default::default() };
+    let mut history = Snapshot { revision: 7, rows: (10..30)
+        .map(|id| Entry { id, ..Default::default() }).collect(), ..Default::default() };
+    let view = ModuleView { notifications: Some(&history), scroll: 3, ..Default::default() };
+    let card = plan(&c, ActiveModule::Notifications, 1.5, 1.0, view);
+    assert_eq!(card.scroll().0, 3);
+    let mut actions = Vec::new();
+    for hit in [ClearOne(13), ClearAll] {
+        let Some((x, y)) = find_hit(&card, ModuleHit::Notifications(hit)) else { panic!("missing action") };
+        let Some(CardTarget::Row(a)) = CardTarget::on_card(&card, x, y) else { panic!("missing row") };
+        assert!(a.live(view));
+        actions.push(a);
+    }
+    history.rows.remove(3);
+    assert!(!actions[0].live(ModuleView { notifications: Some(&history), ..Default::default() }));
+    history.revision += 1;
+    assert!(!actions[1].live(ModuleView { notifications: Some(&history), ..Default::default() }));
 }
 
 #[test]
@@ -455,7 +480,7 @@ fn quota_actions_anchor_and_epoch_come_from_the_presented_card() {
         assert!(card.editor().is_none());
         let hit = ModuleHit::Quota(render::QuotaHit::Refresh);
         let Some((x, y)) = find_hit(&card, hit) else { panic!("quota command missing") };
-        let Some(ListPress::Row(action)) = ListPress::on_card(&card, x, y) else { panic!("missing action") };
+        let Some(CardTarget::Row(action)) = CardTarget::on_card(&card, x, y) else { panic!("missing action") };
         assert!(action.live(view));
         let newer = QuotaSnapshot { epoch: 18, ..q.clone() };
         assert!(!action.live(ModuleView { quota: Some(&newer), ..view }));
@@ -517,7 +542,7 @@ fn quota_waits_for_a_released_tab_and_rejects_cached_buttons_after_epoch_change(
         assert!(!pointer_busy());
         redraw(hwnd)?;
         let fresh = presented(hwnd, |card| card.pose).ok_or(E_FAIL)?;
-        assert_ne!(fresh.quota_epoch, pose.quota_epoch);
+        assert_ne!(fresh.epoch, pose.epoch);
         assert_eq!(fresh.revision, pose.revision); // epoch alone invalidated the old map
         RENDERER.take();
         crate::QUOTA.take();

@@ -9,16 +9,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, DockMode};
 use crate::frame::{redraw, refresh_hz, REFRESH_HZ};
-use crate::render::{self, ActiveModule, ControlHit};
+use crate::render::{self, ActiveModule};
 use crate::win32::{mouse_xy, track_mouse_leave};
 use crate::{inline_edit, settings, smtc, CONFIG, RENDERER};
-use super::hit::{contains, control_at, dock_resize_edge, on_progress, resize_grip, ResizeEdge};
-use super::list::module_hit;
+use super::hit::{contains, dock_resize_edge, resize_grip, ResizeEdge};
+use super::list::{presented, target_at, CardTarget};
 use super::placement::{drag_dock_origin, island_drag, monitor_info};
 use super::{
     clear_pointer, discard_pointer, dock_frame_origin, is_dragging, list_changed, monitor_bounds,
     on_card, save_position, seek_preview, CardPress, DragTarget, Release, CARD_PRESS, DEEP,
-    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MODULE, MORPH, RESIZING, SEEK,
+    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MORPH, RESIZING, SEEK,
 };
 
 #[derive(Default)]
@@ -211,13 +211,12 @@ fn held_level() -> Option<bool> {
 pub(crate) unsafe fn advance_dock(
     hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
 ) -> (bool, Option<Instant>) {
-    // Keep the level at button-down through every move, even if a hover or
-    // track-change timer fires while capture is held.
-    if let Some(expanded) = held_level() { return (expanded, None); }
     if SEEK.get().is_some() {
         if seek_preview(media).is_some() { return (true, None); }
         clear_pointer(hwnd);
     }
+    // Hold card and dock levels, but never hold a stale seek across a track change.
+    if let Some(expanded) = held_level() { return (expanded, None); }
     let mut screen = POINT::default();
     let have_cursor = !config.dock_mode.is_free() && !config.click_through && GetCursorPos(&mut screen).is_ok();
     let mut cursor = screen;
@@ -236,11 +235,8 @@ pub(crate) unsafe fn advance_dock(
         track_mouse_leave(hwnd);
     }
     if !config.dock_mode.is_free() {
-        HOVER.set(if inside && !crate::notice::active() && media.is_some() && render::details_visible(DEEP_T.get()) {
-            match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
-                Some(ControlHit::Playback(button)) => Some(button),
-                _ => None,
-            }
+        HOVER.set(if inside && media.is_some() {
+            target_at(hwnd, cursor.x, cursor.y).and_then(CardTarget::playback)
         } else { None });
     }
     DOCK.with(|slot| {
@@ -283,13 +279,17 @@ fn expand_on_click() {
     });
 }
 
-pub(super) unsafe fn press_card(hwnd: HWND, x: i32, y: i32) -> Result<()> {
+pub(super) unsafe fn press_card(hwnd: HWND, x: i32, y: i32, bounds: Option<RECT>) -> Result<()> {
     let mut window = RECT::default();
     GetWindowRect(hwnd, &mut window)?;
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let press = CONFIG.with(|slot| CardPress::new(&slot.borrow(), dpi, window, POINT { x, y },
-        MORPH.get(), DEEP_T.get()));
+    let press = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        let r = bounds.unwrap_or_else(||
+            render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi)));
+        CardPress::new(&c, dpi, window, POINT { x, y }, MORPH.get(), r)
+    });
     SetCapture(hwnd);
     if GetCapture() != hwnd { return Err(Error::from_win32()); }
     CARD_PRESS.set(Some(press));
@@ -389,8 +389,9 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
             if render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)
-                && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
-                && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
+                && presented(hwnd, |card| CardTarget::on_card(card, x, y).is_none()
+                    && card.track_at(x, y).is_none()) == Some(true)
+                && resize_grip(hwnd, x, y).is_none() {
                 toggle_depth();
             }
         }

@@ -1,14 +1,15 @@
 use super::animation::{ActiveModule, Animation};
 use super::layout::{
-    buttons, card_rect, card_rect_at, content_rect, corner_inset, cover_radius, expanded_size,
-    favorite_rect, geometry_at, island_scale_ratio, island_width, lerp, mini_scale_ratio,
-    module_tabs, progress_track, scaled_size, smooth, ControlButton, Geometry, COVER_INSET,
+    card_rect, content_rect, corner_inset, cover_radius, island_scale_ratio, island_width,
+    lerp, mini_scale_ratio, smooth, CompactMusic, ControlButton, Geometry, COVER_INSET,
     ISLAND_COVER, ISLAND_INSET, ISLAND_TEXT_GAP,
 };
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, TextStyle};
 use super::theme::ThemePalette;
-use super::{mini, modules, portrait, Cache, GlyphMask, ModuleView, TitleMask};
+use super::{mini, modules::{self, Body}, portrait, Cache, CardManifest, GlyphMask, ModuleView, TitleMask};
+#[cfg(test)]
+use super::layout::buttons;
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use windows::core::Result;
@@ -59,21 +60,21 @@ pub(super) fn horizontal_progress_bounds(c: &Config, size: SIZE, s: f32) -> (f32
     (bar_left, bar_right)
 }
 
-pub(super) fn horizontal_controls_dynamic(c: &Config, size: SIZE, s: f32) -> bool {
+pub(super) fn horizontal_controls_dynamic(c: &Config, music: &CompactMusic, s: f32) -> bool {
     if !c.spectrum_enabled {
         return false;
     }
     let spectrum_right = (98.0 + 11.0 * 6.0 + 3.0) * s;
-    buttons(size, s, c.corner_radius).any(|(_, (_, area))| area.left < spectrum_right + 1.0)
+    music.buttons().any(|(_, (_, area))| area.left < spectrum_right + 1.0)
 }
 
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     unsafe fn draw_module_tabs(
         &mut self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts,
-        write: &IDWriteFactory2, card: RECT, s: f32, active: ActiveModule,
-        view: ModuleView<'_>,
+        write: &IDWriteFactory2, plan: &CardManifest,
     ) -> Result<()> {
+        let s = plan.pose.scale;
         // Masks are fixed at the current font/DPI, not re-laid out as the card grows.
         let (w, h) = (48.0 * s, 20.0 * s);
         let draw = |(module, area): (ActiveModule, RectF)| -> Result<()> {
@@ -94,7 +95,7 @@ impl Cache {
                 layout.SetFontSize(11.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
                 slot.insert(rasterize_layout(write, &layout, w, h)?)
             };
-            let selected = module == active;
+            let selected = module == plan.pose.module;
             if selected {
                 surf.fill_rounded_rect(area, (area.bottom - area.top) * 0.5, tokens.ac, 0.14);
             }
@@ -104,11 +105,7 @@ impl Cache {
             surf.draw_card_mask(mask, x, y, area, color, if selected { 1.0 } else { 0.84 }, c.bg_alpha == 0);
             Ok(())
         };
-        if let Some(plan) = view.card {
-            plan.tabs.iter().copied().try_for_each(draw)
-        } else {
-            module_tabs(c, card, s).try_for_each(draw)
-        }
+        plan.tabs.iter().copied().try_for_each(draw)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -119,13 +116,12 @@ impl Cache {
         tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
-        s: f32,
         a: &Animation,
-        m: f32,
         write: &IDWriteFactory2,
         view: ModuleView<'_>,
+        plan: &CardManifest,
     ) -> Result<()> {
-        self.draw_inner(surf, c, tokens, media, fonts, s, a, m, write, view, true, true, true)
+        self.draw_inner(surf, c, tokens, media, fonts, a, write, view, plan, true, true, true)
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -136,11 +132,10 @@ impl Cache {
         tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
-        s: f32,
         a: &Animation,
-        m: f32,
         write: &IDWriteFactory2,
         view: ModuleView<'_>,
+        plan: &CardManifest,
         include_dynamic: bool,
         include_controls: bool,
         apply_mask: bool,
@@ -148,11 +143,12 @@ impl Cache {
         surf.clear();
         surf.set_opacity(1.0);
         surf.reset_transform();
-        let g = geometry_at(c, m, a.deep_t, s);
+        let (s, m) = (plan.pose.scale, plan.pose.morph);
+        let g = &plan.geometry;
         let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
         let island_top = c.dock_mode == DockMode::IslandTop;
         let strip = c.dock_mode == DockMode::Strip;
-        let card = card_rect_at(c, m, a.deep_t, s);
+        let card = plan.bounds;
         let plate = rect(
             card.left as f32,
             card.top as f32,
@@ -222,7 +218,6 @@ impl Cache {
             });
         }
 
-        let slot = geometry_at(c, if c.dock_mode.is_mini() { 1.0 } else { m.max(0.60) }, a.deep_t, s);
         let folded = card_rect(c, 0.0, s);
         let folded_bounds = rect(folded.left as f32, folded.top as f32, folded.right as f32, folded.bottom as f32);
         let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, mini_scale));
@@ -231,12 +226,12 @@ impl Cache {
         }
         // The folded dock always shows media. Fade its cover away with the other
         // folded details when the destination is a non-music module.
-        let music = a.module == ActiveModule::Music;
-        let deep_music = music && a.deep_t >= 0.5;
+        let music = matches!(plan.body, Body::Music(_) | Body::DeepMusic(_));
+        let deep_music = matches!(plan.body, Body::DeepMusic(_));
         let detail = modules::detail_alpha(a.deep_t);
         if !deep_music && (music || (!strip && ac > 0.001)) {
             surf.set_opacity(detail * if strip { ae } else if music { 1.0 } else { ac });
-            let anchor = self.draw_cover_slot(surf, c, tokens, fonts, s, a, m, &slot,
+            let anchor = self.draw_cover_slot(surf, c, tokens, fonts, s, a, m, &plan.slot,
                 mini_cover.as_ref(), folded_bounds, island_s);
             surf.reset_transform();
             surf.set_opacity(1.0);
@@ -251,55 +246,32 @@ impl Cache {
         if ae > 0.001 {
             surf.set_opacity(ae);
             if view.activity.is_none() {
-                self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module, view)?;
+                self.draw_module_tabs(surf, c, tokens, fonts, write, plan)?;
             }
-            if a.module == ActiveModule::Quota {
-                self.draw_quota(surf, c, tokens, fonts, write, s, a, view, ae)?;
-            } else if a.module == ActiveModule::Notifications {
-                self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
-            } else if !music {
-                modules::draw_list(surf, c, tokens, fonts, write, s, a, view, ae)?;
+            match &plan.body {
+                Body::Quota(layout) => self.draw_quota(surf, c, tokens, fonts, write, s, a, view, layout, ae)?,
+                Body::Notifications(layout) => {
+                    self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, layout, ae)?;
+                }
+                Body::List(layout) => modules::draw_list(surf, c, tokens, fonts, write, s, a, view, layout, ae)?,
+                Body::DeepMusic(layout) => {
+                    surf.set_opacity(ae * detail);
+                    self.draw_deep_music(surf, c, tokens, media, fonts, s, a, layout, write, include_dynamic)?;
+                }
+                Body::Music(layout) => {
+                    surf.set_opacity(ae * detail);
+                    let (k, ox, oy) = layout.transform;
+                    surf.set_clip(content_rect(c, card, s));
+                    surf.set_transform(k, ox, oy);
+                    match c.card_style {
+                        CardStyle::Horizontal => self.draw_horizontal(surf, c, tokens, media, fonts,
+                            s, a, write, layout, include_dynamic, include_controls)?,
+                        CardStyle::Portrait => self.draw_portrait(surf, c, tokens, media, fonts,
+                            s, a, write, layout, include_dynamic)?,
+                    }
+                }
             }
         }
-        surf.set_opacity(ae * detail);
-        let result = if deep_music {
-            self.draw_deep_music(surf, c, tokens, media, fonts, s, a, m, write, include_dynamic)
-        } else if music && ae > 0.001 {
-            let content = if c.dock_mode.is_mini() { &slot } else { &g };
-            let transform = (content.k, content.ox * s, content.oy * s);
-            surf.set_clip(content_rect(c, card, s));
-            surf.set_transform(transform.0, transform.1, transform.2);
-            match c.card_style {
-                CardStyle::Horizontal => self.draw_horizontal(
-                    surf,
-                    c,
-                    tokens,
-                    media,
-                    fonts,
-                    scaled_size(expanded_size(c), s),
-                    s,
-                    a,
-                    write,
-                    transform,
-                    include_dynamic,
-                    include_controls,
-                ),
-                CardStyle::Portrait => self.draw_portrait(
-                    surf,
-                    c,
-                    tokens,
-                    media,
-                    fonts,
-                    s,
-                    a,
-                    write,
-                    transform,
-                    include_dynamic,
-                ),
-            }
-        } else {
-            Ok(())
-        };
         surf.reset_transform();
         surf.set_opacity(1.0);
         surf.set_clip(plate);
@@ -310,7 +282,7 @@ impl Cache {
         } else if apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(plate, radius, island_top);
         }
-        result
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -433,15 +405,14 @@ impl Cache {
         tokens: &ThemePalette,
         media: Option<&MediaSnapshot>,
         fonts: &Fonts,
-        size: SIZE,
         s: f32,
         a: &Animation,
         write: &IDWriteFactory2,
-        transform: (f32, f32, f32),
+        music: &CompactMusic,
         include_dynamic: bool,
         include_controls: bool,
     ) -> Result<()> {
-        let (w, h) = (size.cx as f32, size.cy as f32);
+        let (w, h) = (music.size.cx as f32, music.size.cy as f32);
         let left = 98.0 * s;
         let right = w - 12.0 * s;
         let artist_bottom = h - 47.0 * s;
@@ -449,7 +420,7 @@ impl Cache {
         let artist_top = artist_bottom - artist_h;
         let title_h = (c.title_size * 1.4).ceil() * s;
         let title_top = artist_top - title_h;
-        let favorite = favorite_rect(size, s, c.corner_radius);
+        let favorite = music.favorite;
         let title_right = favorite.map_or(right, |area| area.left - 4.0 * s);
         let room = title_right - left - if media.is_some() { 14.0 * s } else { 0.0 };
         let title = media.map_or("Cattleya", |m| m.title.as_str());
@@ -518,13 +489,13 @@ impl Cache {
             }
         }
         if let Some(area) = favorite {
-            draw_favorite(surf, c, tokens, media, fonts, a, transform, area);
+            draw_favorite(surf, c, tokens, media, fonts, a, music.transform, area);
         }
         if include_dynamic {
-            draw_horizontal_dynamic(surf, c, tokens, media, fonts, size, s, a, transform, false);
+            draw_horizontal_dynamic(surf, c, tokens, media, fonts, s, a, music, false);
         }
         if include_controls {
-            draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s, c.corner_radius), c.bg_alpha == 0);
+            draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
         }
         Ok(())
     }
@@ -537,16 +508,15 @@ pub(super) fn draw_horizontal_dynamic(
     tokens: &ThemePalette,
     media: Option<&MediaSnapshot>,
     fonts: &Fonts,
-    size: SIZE,
     s: f32,
     a: &Animation,
-    transform: (f32, f32, f32),
+    music: &CompactMusic,
     include_controls: bool,
 ) {
-    let h = size.cy as f32;
+    let h = music.size.cy as f32;
     let left = 98.0 * s;
     if c.spectrum_enabled {
-        let controls = buttons(size, s, c.corner_radius).next().map_or(size.cx as f32, |(_, (_, r))| r.left);
+        let controls = music.buttons().next().map_or(music.size.cx as f32, |(_, (_, r))| r.left);
         let pitch = ((controls - left - 9.0 * s) / 11.5).min(6.0 * s);
         let cy = h - 29.0 * s;
         // Keep the meter on the controls' centerline; never draw under a button.
@@ -563,7 +533,7 @@ pub(super) fn draw_horizontal_dynamic(
             }
         }
     }
-    let track = progress_track(c, size, s);
+    let track = music.track;
     if track.right > track.left && a.bar.value > 0.0 {
         surf.fill_rounded_rect(track, s, tokens.ac, 0.14 * a.bar.value);
         if a.progress > 0.0 {
@@ -572,7 +542,7 @@ pub(super) fn draw_horizontal_dynamic(
         }
     }
     if include_controls {
-        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(size, s, c.corner_radius), c.bg_alpha == 0);
+        draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
     }
 }
 
