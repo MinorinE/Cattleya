@@ -176,7 +176,7 @@ impl Ui {
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
             let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::EnableQuota
-                | Key::EnableNotifications | Key::NotificationsShowBody | Key::NotificationsDbFallback)
+                | Key::EnableNotifications | Key::NotificationsShowBody)
                 || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;

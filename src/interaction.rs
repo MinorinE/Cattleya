@@ -383,16 +383,25 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
-        Notifications(action) => crate::NOTIFICATIONS.with(|slot| {
-            let mut state = slot.borrow_mut();
-            let Some(history) = state.as_mut() else { return false };
-            let before = history.snapshot().revision;
-            match action {
-                render::NotificationHit::ClearOne(id) => history.remove(id),
-                render::NotificationHit::ClearAll => history.clear(),
-            }
-            history.snapshot().revision != before
-        }),
+        Notifications(action) => {
+            use render::NotificationHit::*;
+            let mut target = None;
+            let changed = crate::NOTIFICATIONS.with(|slot| {
+                let mut state = slot.borrow_mut();
+                let Some(history) = state.as_mut() else { return false };
+                let before = history.snapshot().revision;
+                match action {
+                    Activate(id) => target = history.snapshot().rows.iter()
+                        .find(|r| r.id == id).and_then(|r| r.target),
+                    ClearOne(id) => history.remove(id),
+                    ClearAll => history.clear(),
+                }
+                history.snapshot().revision != before
+            });
+            // SetForegroundWindow can synchronously re-enter the main window.
+            if let Some(window) = target { window.activate(); }
+            changed
+        }
         Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
         // Native focus changes are handled after capture is released, outside model mutations.
         Quota(render::QuotaHit::Configure) | TodoInput => return false,

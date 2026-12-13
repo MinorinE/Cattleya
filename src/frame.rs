@@ -81,9 +81,6 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
-    if expanded && MORPH.get() == 0.0 && MODULE.get() == render::ActiveModule::Notifications {
-        crate::update_notifications(None);
-    }
     // Arrival already requested this paint. While the badge replaces the
     // lyrics, arm only its expiry; then sample the current line, not an old one.
     let badge = notification_at(&config, expanded, Instant::now());

@@ -102,10 +102,9 @@ clipboard_limit=30
 # Agent 额度：在 quota.ini 配置平台，仅切入额度页或手动刷新时查询
 enable_quota=false
 
-# 系统通知实验：仅在应用后启动，历史只保留在内存。无包兼容实验仍要求用户授权。
+# 任务栏闪烁和本机 --notify 提醒。仅保留 30 条内存历史；详情含窗口标题或推送正文。
 enable_notifications=false
 notifications_show_body=false
-notifications_db_fallback=false
 
 # 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）
 enable_lyrics=false
@@ -383,7 +382,6 @@ pub(crate) struct Config {
     pub enable_quota: bool,
     pub enable_notifications: bool,
     pub notifications_show_body: bool,
-    pub notifications_db_fallback: bool,
     pub enable_lyrics: bool,
     pub lyrics_in_island: bool,
     pub lyrics_translation: bool,
@@ -445,7 +443,6 @@ impl Default for Config {
             enable_quota: false,
             enable_notifications: false,
             notifications_show_body: false,
-            notifications_db_fallback: false,
             enable_lyrics: false,
             lyrics_in_island: true,
             lyrics_translation: true,
@@ -544,7 +541,6 @@ impl Config {
         self.enable_quota = other.enable_quota;
         self.enable_notifications = other.enable_notifications;
         self.notifications_show_body = other.notifications_show_body;
-        self.notifications_db_fallback = other.notifications_db_fallback;
         self.enable_lyrics = other.enable_lyrics;
         self.lyrics_in_island = other.lyrics_in_island;
         self.lyrics_translation = other.lyrics_translation;
@@ -647,7 +643,6 @@ impl Config {
             ("enable_quota", self.enable_quota.to_string()),
             ("enable_notifications", self.enable_notifications.to_string()),
             ("notifications_show_body", self.notifications_show_body.to_string()),
-            ("notifications_db_fallback", self.notifications_db_fallback.to_string()),
             ("enable_lyrics", self.enable_lyrics.to_string()),
             ("lyrics_in_island", self.lyrics_in_island.to_string()),
             ("lyrics_translation", self.lyrics_translation.to_string()),
@@ -799,8 +794,8 @@ impl Config {
                     .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
                 "enable_quota" => field!(enable_quota, value.parse::<bool>().ok()),
                 "enable_notifications" => field!(enable_notifications, value.parse::<bool>().ok()),
+                "notifications_db_fallback" => {} // Obsolete option, removed on the next save.
                 "notifications_show_body" => field!(notifications_show_body, value.parse::<bool>().ok()),
-                "notifications_db_fallback" => field!(notifications_db_fallback, value.parse::<bool>().ok()),
                 "enable_lyrics" => field!(enable_lyrics, value.parse::<bool>().ok()),
                 "lyrics_in_island" => field!(lyrics_in_island, value.parse::<bool>().ok()),
                 "lyrics_translation" => field!(lyrics_translation, value.parse::<bool>().ok()),
@@ -866,7 +861,12 @@ fn replace_keys(original: &str, pairs: &[(&str, &str)]) -> String {
     for line in original.split_inclusive('\n') {
         let body = line.trim_end_matches(['\r', '\n']);
         if let Some((key, _)) = body.split_once('=') {
-            if let Some(i) = pairs.iter().position(|(k, _)| *k == key.trim_start_matches('\u{feff}').trim()) {
+            let name = key.trim_start_matches('\u{feff}').trim();
+            if name == "notifications_db_fallback" {
+                if key.starts_with('\u{feff}') { updated.push('\u{feff}'); }
+                continue;
+            }
+            if let Some(i) = pairs.iter().position(|(k, _)| *k == name) {
                 updated.push_str(key);
                 updated.push('=');
                 updated.push_str(pairs[i].1);
@@ -1018,17 +1018,18 @@ mod tests {
 
     #[test]
     fn notifications_are_opt_in_and_keep_their_privacy_settings_across_restarts() {
-        for input in ["", TEMPLATE, "enable_notifications=1\nnotifications_show_body=yes\nnotifications_db_fallback=on"] {
+        let legacy = "notifications_db_fallback=true\nother=1\n";
+        let rewritten = replace_keys(legacy, &[]);
+        assert_eq!(rewritten, "other=1\n");
+        for input in ["", TEMPLATE, "enable_notifications=1\nnotifications_show_body=yes"] {
             let (mut c, _) = Config::parse(input, |_| {});
-            assert!(!c.enable_notifications && !c.notifications_show_body && !c.notifications_db_fallback);
+            assert!(!c.enable_notifications && !c.notifications_show_body);
             c.notifications_show_body = true;
-            c.notifications_db_fallback = true;
             assert!(!c.toolbox_enabled());
             c.enable_notifications = true;
             let text = c.serialize(input);
             let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
             assert!(saved.toolbox_enabled() && saved.enable_notifications && saved.notifications_show_body);
-            assert!(saved.notifications_db_fallback);
             assert_eq!(saved.serialize(&text), text);
         }
     }

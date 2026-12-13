@@ -57,9 +57,8 @@ settings![
     (EnableClipboard, "剪贴板历史", 2, Switch),
     (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.)),
     (EnableQuota, "Agent 额度", 2, Switch),
-    (EnableNotifications, "系统通知（实验）", 2, Switch),
-    (NotificationsShowBody, "显示通知正文", 2, Switch),
-    (NotificationsDbFallback, "无包兼容实验", 2, Switch),
+    (EnableNotifications, "闪烁与本机提醒", 2, Switch),
+    (NotificationsShowBody, "显示提醒详情", 2, Switch),
     (EnableLyrics, "同步歌词", 2, Switch),
     (LyricsInIsland, "灵动岛歌词", 2, Switch),
     (LyricsTranslation, "歌词译文", 2, Switch),
@@ -137,7 +136,6 @@ impl Key {
             EnableQuota => c.enable_quota.to_string(),
             EnableNotifications => c.enable_notifications.to_string(),
             NotificationsShowBody => c.notifications_show_body.to_string(),
-            NotificationsDbFallback => c.notifications_db_fallback.to_string(),
             EnableLyrics => c.enable_lyrics.to_string(),
             LyricsInIsland => c.lyrics_in_island.to_string(),
             LyricsTranslation => c.lyrics_translation.to_string(),
@@ -338,7 +336,6 @@ impl Key {
             EnableQuota => c.enable_quota = v.parse().map_err(|_| bad())?,
             EnableNotifications => c.enable_notifications = v.parse().map_err(|_| bad())?,
             NotificationsShowBody => c.notifications_show_body = v.parse().map_err(|_| bad())?,
-            NotificationsDbFallback => c.notifications_db_fallback = v.parse().map_err(|_| bad())?,
             EnableLyrics => c.enable_lyrics = v.parse().map_err(|_| bad())?,
             LyricsInIsland => c.lyrics_in_island = v.parse().map_err(|_| bad())?,
             LyricsTranslation => c.lyrics_translation = v.parse().map_err(|_| bad())?,
@@ -360,7 +357,7 @@ impl Key {
             DurationSec => !c.peek_on_track_change,
             LyricsInIsland | LyricsTranslation => !c.enable_lyrics,
             ClipboardLimit => !c.enable_clipboard,
-            NotificationsShowBody | NotificationsDbFallback => !c.enable_notifications,
+            NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
             _ => false,
@@ -378,18 +375,18 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 52);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 32);
+        assert_eq!(ROWS.len(), 51);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 31);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
     #[test]
-    fn notification_permissions_are_separate_applied_switches() {
+    fn notification_details_require_the_master_switch() {
         let mut draft = Config::default();
         let mut saved = draft.clone();
-        assert!(NotificationsShowBody.dim(&draft) && NotificationsDbFallback.dim(&draft));
-        for key in [EnableNotifications, NotificationsShowBody, NotificationsDbFallback] {
+        assert!(NotificationsShowBody.dim(&draft));
+        for key in [EnableNotifications, NotificationsShowBody] {
             assert!(!key.dim(&draft));
             assert!(key.assign(&mut draft, "yes").is_err());
             assert_eq!(key.value(&draft), "false");
@@ -398,7 +395,7 @@ mod tests {
             assert_eq!(key.value(&saved), "true");
         }
         assert!(EnableNotifications.assign(&mut saved, "false").is_ok());
-        assert!(NotificationsShowBody.dim(&saved) && NotificationsDbFallback.dim(&saved));
+        assert!(NotificationsShowBody.dim(&saved));
         assert!(!saved.toolbox_enabled());
     }
 
@@ -573,7 +570,6 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         EnableQuota => dst.enable_quota = src.enable_quota,
         EnableNotifications => dst.enable_notifications = src.enable_notifications,
         NotificationsShowBody => dst.notifications_show_body = src.notifications_show_body,
-        NotificationsDbFallback => dst.notifications_db_fallback = src.notifications_db_fallback,
         EnableLyrics => dst.enable_lyrics = src.enable_lyrics,
         LyricsInIsland => dst.lyrics_in_island = src.lyrics_in_island,
         LyricsTranslation => dst.lyrics_translation = src.lyrics_translation,

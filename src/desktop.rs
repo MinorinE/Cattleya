@@ -442,8 +442,7 @@ unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, obje
         return;
     }
     if let Some(hwnd) = MAIN_HWND.get() {
-        let foreground = event == EVENT_SYSTEM_FOREGROUND;
-        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(foreground as usize), LPARAM(0));
+        let _ = PostMessageW(hwnd, WM_APP_SYNC_FOREGROUND, WPARAM(0), LPARAM(0));
     }
 }
 

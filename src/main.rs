@@ -119,6 +119,7 @@ fn init_log() -> io::Result<()> {
 }
 
 fn main() -> ExitCode {
+    if let Some(code) = notifications::cli() { return code; }
     if let Err(error) = init_log() {
         eprintln!("Cannot initialize debug.log: {error}");
         return ExitCode::FAILURE;
@@ -278,7 +279,6 @@ pub(crate) fn select_module(requested: ActiveModule) {
             }
         });
     }
-    if module == ActiveModule::Notifications { update_notifications(None); }
     if MODULE.replace(module) != module {
         if module == ActiveModule::Quota { refresh_quota(false); }
         interaction::list_changed(true);
@@ -350,46 +350,32 @@ fn release_module_pixels() {
     });
 }
 
-// WM_NOTIFICATIONS_READY delivers a generation, not a pointer or toast data.
-// Existing activation events recheck consent without an idle timer.
-fn update_notifications(generation: Option<usize>) -> bool {
+// Only the UI thread resolves a live window or drains an owned queue. No
+// pointer or caller-supplied text is accepted through a window message.
+unsafe fn receive_notification(event: notifications::Event) {
+    let Some(hwnd) = MAIN_HWND.get() else { return };
     let change = NOTIFICATIONS.with(|slot| {
         let mut state = slot.try_borrow_mut().ok()?;
         let engine = state.as_mut()?;
-        let (revision, had_rows) = {
-            let old = engine.snapshot();
-            (old.revision, !old.rows.is_empty())
-        };
-        let fresh = match generation {
-            Some(id) => engine.drain(id),
-            None => { engine.check_access(); false }
-        };
-        let snapshot = engine.snapshot();
-        if revision == snapshot.revision { return None; }
-        let badge = if fresh && CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
-            && MAIN_HWND.get().is_some_and(|hwnd| unsafe { IsWindowVisible(hwnd).as_bool() })
-            && engine.session_unlocked()
+        if !engine.receive(event) { return None; }
+        let badge = if CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
+            && IsWindowVisible(hwnd).as_bool() && engine.session_unlocked()
         {
-            snapshot.rows.first().map(render::island_badge)
+            engine.snapshot().rows.first().map(render::island_badge)
         } else { None };
-        Some((had_rows && snapshot.rows.is_empty(), badge))
+        Some(badge)
     });
-    let Some((revoked, badge)) = change else { return false };
+    let Some(badge) = change else { return };
     let mut repaint = false;
-    if revoked {
-        repaint = frame::dismiss_notification();
-        release_module_pixels();
-    }
     if let Some(text) = badge {
         frame::show_notification(text, std::time::Instant::now());
         repaint = true;
     }
-    // Never invalidate a pressed todo/clipboard row for an unrelated toast.
     if MODULE.get() == ActiveModule::Notifications {
         interaction::list_changed(false);
         repaint |= MORPH.get() > 0.0;
     }
-    repaint && !FULLSCREEN_HIDDEN.get()
+    if repaint && !FULLSCREEN_HIDDEN.get() { warn("notification ready", redraw(hwnd)); }
 }
 
 fn sync_lyrics(hwnd: HWND) {
@@ -411,7 +397,7 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
             v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
         let notification_options = |v: &config::Config|
-            (v.enable_notifications, v.notifications_show_body, v.notifications_db_fallback);
+            (v.enable_notifications, v.notifications_show_body);
         let reset_notifications = notification_options(&shown) != notification_options(c);
         let changed = flags(&shown) != flags(c) || reset_notifications;
         let closing = (shown.enable_notifications && reset_notifications)
@@ -426,8 +412,7 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
     if reset_notifications || !c.enable_notifications { stop_notifications(); }
     if closing { release_module_pixels(); }
     if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
-        // Consent is requested on this UI thread only after applying settings.
-        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_db_fallback);
+        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body);
         NOTIFICATIONS.replace(Some(engine));
     }
     if c.enable_quota {
@@ -562,9 +547,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
         WM_TIMER if frame::handle_timer(hwnd, wparam.0) => return LRESULT(0),
         WM_APP_SYNC_FOREGROUND => {
-            let changed = wparam.0 != 0 && update_notifications(None);
             warn("fullscreen visibility", sync_fullscreen(hwnd));
-            if changed { warn("notification access", redraw(hwnd)); }
             raise_above_taskbar(hwnd);
             return LRESULT(0);
         }
@@ -612,12 +595,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_WTSSESSION_CHANGE => {
-            let dismissed = frame::dismiss_notification();
-            if update_notifications(None) || dismissed { warn("notification session", redraw(hwnd)); }
+            if frame::dismiss_notification() { warn("notification session", redraw(hwnd)); }
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
-            if message == WM_SETTINGCHANGE { update_notifications(None); }
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
@@ -640,7 +621,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         notifications::WM_NOTIFICATIONS_READY => {
-            if update_notifications(Some(wparam.0)) { warn("notification ready", redraw(hwnd)); }
+            receive_notification(notifications::Event::Pipe(wparam.0));
             return LRESULT(0);
         }
         quota::WM_QUOTA_READY => {

@@ -13,7 +13,8 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotificationHit {
-    ClearOne(u64), // Stable local ID, never a changing row index or a Windows action.
+    Activate(u64), // Stable local ID; only flashing windows have a target.
+    ClearOne(u64),
     ClearAll,
 }
 
@@ -26,7 +27,7 @@ fn single_line(text: &str, limit: usize) -> String {
 }
 
 // Keep the count visible even if a long app name is clipped in a narrow island.
-// This is prepared once on arrival and never includes a title or body.
+// Never include window captions or local message bodies in the folded view.
 pub(crate) fn island_badge(entry: &Entry) -> String {
     let app = single_line(&entry.app, 64);
     let name = if app.trim().is_empty() { "应用" } else { app.as_str() };
@@ -34,10 +35,10 @@ pub(crate) fn island_badge(entry: &Entry) -> String {
 }
 
 fn preview(entry: &Entry, show_body: bool) -> String {
-    if !show_body { return "正文已隐藏".into(); }
+    if !show_body { return "详情已隐藏".into(); }
     match entry.body.as_deref() {
         Some(text) if !text.trim().is_empty() => single_line(text, 200),
-        _ => "无正文预览".into(),
+        _ => "无更多详情".into(),
     }
 }
 
@@ -88,7 +89,7 @@ impl<'a> NotificationLayout<'a> {
         Self {
             entries, body, heading, clear_all, list, deep, s, first, capacity, pitch,
             actions_visible: detail_alpha(deep_t) >= 0.5,
-            interactive: c.enable_notifications && morph >= 0.90 && deep,
+            interactive: c.enable_notifications && morph >= 0.90,
         }
     }
 
@@ -97,7 +98,7 @@ impl<'a> NotificationLayout<'a> {
     }
 
     pub(crate) fn in_list(&self, x: i32, y: i32) -> bool {
-        self.interactive && inside(self.list, x, y)
+        self.interactive && self.deep && inside(self.list, x, y)
     }
 
     fn rows(&self) -> impl Iterator<Item = Row<'a>> + '_ {
@@ -130,9 +131,12 @@ impl<'a> NotificationLayout<'a> {
         if self.clear_all.is_some_and(|r| inside(r, x, y)) {
             return Some(NotificationHit::ClearAll);
         }
-        if !self.in_list(x, y) { return None; }
-        self.rows().find(|row| row.clear.is_some_and(|r| inside(r, x, y)))
-            .map(|row| NotificationHit::ClearOne(row.entry.id))
+        if !inside(self.list, x, y) { return None; }
+        let row = self.rows().find(|r| inside(r.tile, x, y))?;
+        if row.clear.is_some_and(|r| inside(r, x, y)) {
+            return Some(NotificationHit::ClearOne(row.entry.id));
+        }
+        row.entry.target.map(|_| NotificationHit::Activate(row.entry.id))
     }
 }
 
@@ -168,7 +172,9 @@ impl Cache {
             text(surf, "暂无新通知", g.list, 12.0, true, t.mut_fg)?;
         }
         for row in g.rows() {
-            if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052); }
+            if row.entry.target.is_some() && hot(Activate(row.entry.id)) {
+                surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12);
+            } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052); }
             let name = island_badge(row.entry);
             text(surf, &name, row.name, if g.deep { 13.0 } else { 12.0 }, false, t.fg)?;
             text(surf, &row.entry.time, row.time, 11.0, true, t.mut_fg)?;
@@ -216,7 +222,7 @@ mod tests {
         let mut snapshot = Snapshot::default();
         snapshot.rows = (1..=n).rev().map(|id| Entry {
             id: id + 100, app: "Calendar".into(), time: "09:42".into(),
-            body: Some("Lunch\nat noon".into()), count: 2,
+            body: Some("Lunch\nat noon".into()), count: 2, target: None,
         }).collect();
         snapshot
     }
@@ -230,10 +236,10 @@ mod tests {
         let mut snapshot = sample(1);
         let row = &mut snapshot.rows[0];
         assert_eq!(island_badge(row), "2 条 · Calendar");
-        assert_eq!(preview(row, false), "正文已隐藏");
+        assert_eq!(preview(row, false), "详情已隐藏");
         assert_eq!(preview(row, true), "Lunch at noon");
         row.body = None;
-        assert_eq!(preview(row, true), "无正文预览");
+        assert_eq!(preview(row, true), "无更多详情");
         row.app = "\n".into();
         assert_eq!(island_badge(row), "2 条 · 应用");
     }
@@ -251,6 +257,25 @@ mod tests {
             let (x, y) = center(row.tile);
             assert!(!g.in_list(x, y));
             assert_eq!(g.hit_test(x, y), None);
+        }
+    }
+
+    #[test]
+    fn only_flash_rows_activate_and_delete_takes_precedence() {
+        let mut n = sample(2);
+        n.rows[0].target = Some(Default::default());
+        for depth in [0.0, 1.0] {
+            let view = ModuleView { notifications: Some(&n), ..Default::default() };
+            let g = NotificationLayout::new(&config(), 1.0, 1.0, depth, view);
+            for row in g.rows() {
+                let (x, y) = center(row.tile);
+                let expected = row.entry.target.map(|_| NotificationHit::Activate(row.entry.id));
+                assert_eq!(g.hit_test(x, y), expected);
+                if let Some(button) = row.clear {
+                    let (x, y) = center(button);
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.entry.id)));
+                }
+            }
         }
     }
 
