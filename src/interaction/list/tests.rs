@@ -5,6 +5,7 @@ fn plan(c: &config::Config, module: ActiveModule, scale: f32, depth: f32, view: 
     let size = render::physical_size(c, scale);
     CardManifest::prepare(c, CardPose {
         hwnd: HWND::default(), module, dpi: (96.0 * scale) as u32, revision: view.revision,
+        quota_epoch: view.quota.map_or(0, |q| q.epoch),
         scale, morph: 1.0, depth, size: (size.cx, size.cy),
     }, view)
 }
@@ -52,11 +53,12 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
             let card = render::card_rect_at(&c, 1.0, depth, scale);
             let top = render::module_content_top(&c, 1.0, depth, scale);
             let x = (card.left + card.right) / 2;
-            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y }, None);
+            let shown = plan(&c, Quota, scale, depth, ModuleView::default());
+            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y }, Some(&shown));
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
-            assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
+            assert_eq!(route((top + 18.0 * scale) as i32), None);
             let center = (top as i32 + card.bottom) / 2;
-            assert_eq!(route(center), Some(if depth > 0.5 { List } else { Pages }));
+            assert_eq!(route(center), Some(List));
         }
     }
 }
@@ -431,5 +433,95 @@ fn real_pointer_capture_rechecks_version_live_id_and_visibility_before_dispatch(
         DestroyWindow(hwnd)?;
     }
     fs::remove_file(path)?;
+    Ok(())
+}
+
+#[test]
+fn quota_actions_anchor_and_epoch_come_from_the_presented_card() {
+    use crate::quota::{QuotaRow, QuotaSnapshot};
+    let c = config::Config { enable_quota: true, ..Default::default() };
+    let mut q = QuotaSnapshot { epoch: 17, ..Default::default() };
+    q.rows = (70..86).map(|id| QuotaRow { id, name: "same".into(), ..Default::default() }).collect();
+    let module = ActiveModule::Quota;
+    let mut state = ListState::default();
+    state.remember(ActiveModule::Todo, Some(RowAnchor { id: 7, index: 2 }));
+    state.remember(module, Some(RowAnchor { id: 75, index: 5 }));
+    q.rows.remove(1);
+    let view = ModuleView { revision: 8, quota: Some(&q), anchor: state.anchor(module), ..Default::default() };
+    assert_eq!(view.resolved_anchor(module), Some(RowAnchor { id: 75, index: 4 }));
+    for d in [0.0, 1.0] {
+        let card = plan(&c, module, 1.25, d, view);
+        assert_eq!(card.scroll().0, 4);
+        assert!(card.editor().is_none());
+        let hit = ModuleHit::Quota(render::QuotaHit::Refresh);
+        let Some((x, y)) = find_hit(&card, hit) else { panic!("quota command missing") };
+        let Some(ListPress::Row(action)) = ListPress::on_card(&card, x, y) else { panic!("missing action") };
+        assert!(action.live(view));
+        let newer = QuotaSnapshot { epoch: 18, ..q.clone() };
+        assert!(!action.live(ModuleView { quota: Some(&newer), ..view }));
+        assert!(!action.live(ModuleView { revision: 9, ..view }));
+        assert!(!action.live(ModuleView { quota: None, ..view }));
+        assert_eq!(find_hit(&card, ModuleHit::Quota(render::QuotaHit::Configure)).is_some(), d == 1.0);
+    }
+    LIST.set(state);
+    release_disabled(&config::Config { enable_todo: true, ..Default::default() });
+    assert!(LIST.get().anchor(module).is_none());
+    assert_eq!(LIST.get().anchor(ActiveModule::Todo), state.todo);
+}
+
+#[test]
+fn quota_waits_for_a_released_tab_and_rejects_cached_buttons_after_epoch_change() -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::{Foundation::{E_FAIL, HINSTANCE}, System::LibraryLoader::GetModuleHandleW};
+    use windows::Win32::UI::{Input::KeyboardAndMouse::GetCapture, WindowsAndMessaging::*};
+    let c = config::Config { dock_mode: DockMode::Floating, enable_quota: true,
+        spectrum_enabled: false, ..Default::default() };
+    CONFIG.set(c.clone());
+    MODULE.set(ActiveModule::Music);
+    crate::QUOTA.set(Some(crate::quota::Quota::default()));
+    // No worker target: a valid click may enter the view but cannot do I/O.
+    assert!(crate::MAIN_HWND.get().is_none());
+    unsafe {
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+            -30000, -30000, 400, 400, None, None, instance, None)?;
+        RENDERER.set(Some(render::Renderer::new(1.0)?));
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        redraw(hwnd)?;
+        let scale = render::effective_scale(&c, GetDpiForWindow(hwnd));
+        let card = plan(&c, ActiveModule::Quota, scale, 0.0, ModuleView::default());
+        let (_, tab) = card.tabs.iter().find(|(m, _)| *m == ActiveModule::Quota).ok_or(E_FAIL)?;
+        let p = (((tab.left + tab.right) * 0.5) as i32, ((tab.top + tab.bottom) * 0.5) as i32);
+        let click = |msg, (x, y): (i32, i32)| crate::window_proc(hwnd, msg, WPARAM(0), LPARAM((x | y << 16) as isize));
+        click(WM_LBUTTONDOWN, p);
+        assert_eq!(GetCapture(), hwnd);
+        assert_eq!(MODULE.get(), ActiveModule::Music);
+        click(WM_LBUTTONUP, (1, 1));
+        assert_eq!(MODULE.get(), ActiveModule::Music);
+        click(WM_LBUTTONDOWN, p);
+        click(WM_LBUTTONUP, p);
+        assert_eq!(MODULE.get(), ActiveModule::Quota);
+        let hit = ModuleHit::Quota(render::QuotaHit::Refresh);
+        let (pose, tabs, pos) = presented(hwnd, |card|
+            (card.pose, card.tabs.as_ptr(), find_hit(card, hit))).ok_or(E_FAIL)?;
+        let pos = pos.ok_or(E_FAIL)?;
+        redraw(hwnd)?;
+        assert_eq!(presented(hwnd, |card| card.tabs.as_ptr()), Some(tabs));
+        click(WM_LBUTTONDOWN, pos);
+        assert_eq!(GetCapture(), hwnd);
+        crate::QUOTA.with(|slot| {
+            if let Some(q) = slot.borrow_mut().as_mut() { q.invalidate_profile(); }
+        });
+        assert!(presented(hwnd, |_| ()).is_none());
+        click(WM_LBUTTONUP, pos);
+        assert!(!pointer_busy());
+        redraw(hwnd)?;
+        let fresh = presented(hwnd, |card| card.pose).ok_or(E_FAIL)?;
+        assert_ne!(fresh.quota_epoch, pose.quota_epoch);
+        assert_eq!(fresh.revision, pose.revision); // epoch alone invalidated the old map
+        RENDERER.take();
+        crate::QUOTA.take();
+        DestroyWindow(hwnd)?;
+    }
     Ok(())
 }

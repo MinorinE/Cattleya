@@ -37,14 +37,11 @@ fn wheel_region(
             .then_some(WheelRegion::List);
     }
     // Treat the complete header band (including gaps between tabs) as a pager.
-    // Quota and notifications have toolbars. Only their actual lists own detents,
-    // even when the list is empty or has reached its boundary.
+    // The legacy notifications toolbar is not part of the scrollable viewport.
     if !deep || depth < 0.5 { return Some(WheelRegion::Pages); }
     let list = match module {
         ActiveModule::Music => false,
-        ActiveModule::Todo | ActiveModule::Clipboard => return None,
-        ActiveModule::Quota => render::QuotaLayout::new(c, s, morph, depth, ModuleView::default())
-            .in_list(p.x, p.y),
+        ActiveModule::Todo | ActiveModule::Clipboard | ActiveModule::Quota => return None,
         ActiveModule::Notifications => render::NotificationLayout::new(c, s, morph, depth, ModuleView::default())
             .in_list(p.x, p.y),
     };
@@ -56,6 +53,7 @@ pub(super) struct ListState {
     pub(super) revision: u64,
     todo: Option<RowAnchor>,
     clipboard: Option<RowAnchor>,
+    quota: Option<RowAnchor>,
     scroll: usize,
     wheel: i32,
     wheel_region: WheelRegion,
@@ -68,6 +66,7 @@ impl ListState {
         match module {
             ActiveModule::Todo => self.todo,
             ActiveModule::Clipboard => self.clipboard,
+            ActiveModule::Quota => self.quota,
             _ => None,
         }
     }
@@ -76,6 +75,7 @@ impl ListState {
         match module {
             ActiveModule::Todo => self.todo = row,
             ActiveModule::Clipboard => self.clipboard = row,
+            ActiveModule::Quota => self.quota = row,
             _ => {}
         }
     }
@@ -167,6 +167,9 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
         (!c.click_through && module.enabled(&c)).then(|| render::effective_scale(&c, dpi))
     })?;
     let pose = CardPose {
+        quota_epoch: if module == ActiveModule::Quota {
+            crate::QUOTA.with(|slot| Some(slot.try_borrow().ok()?.as_ref()?.epoch()))?
+        } else { 0 },
         hwnd, dpi, module, scale, size: (client.right, client.bottom),
         revision: LIST.get().revision, morph: MORPH.get(), depth: DEEP_T.get(),
     };
@@ -180,6 +183,7 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum ListPress {
     Tab(CardPose, ActiveModule),
+    QuotaEntry(ActiveModule, u64), // other cards still own their navigation bar
     Row(CardAction),
     Other(ModuleHit, u64),
 }
@@ -193,6 +197,12 @@ impl ListPress {
 
     pub(super) unsafe fn valid(self, hwnd: HWND, x: i32, y: i32) -> bool {
         if inline_edit::is_open() { return false; }
+        if let Self::QuotaEntry(from, revision) = self {
+            return from == MODULE.get() && revision == LIST.get().revision
+                && IsWindowVisible(hwnd).as_bool() && !crate::FULLSCREEN_HIDDEN.get()
+                && CONFIG.with(|s| !s.borrow().click_through && s.borrow().enable_quota)
+                && super::hit::control_at(hwnd, x, y) == Some(render::ControlHit::Module(ActiveModule::Quota));
+        }
         if let Self::Other(hit, revision) = self {
             return revision == LIST.get().revision && module_hit(hwnd, x, y) == Some(hit);
         }
@@ -202,14 +212,9 @@ impl ListPress {
         match self {
             Self::Tab(_, tab) => CONFIG.with(|slot| tab.enabled(&slot.borrow())),
             Self::Row(action) => with_module_view(|view| action.live(view)),
-            Self::Other(..) => false,
+            Self::Other(..) | Self::QuotaEntry(..) => false,
         }
     }
-}
-
-fn quota_layout(c: &config::Config, dpi: u32) -> render::QuotaLayout {
-    with_module_view(|view| render::QuotaLayout::new(c, render::effective_scale(c, dpi),
-        MORPH.get(), DEEP_T.get(), view))
 }
 
 fn with_notifications<T>(
@@ -221,7 +226,6 @@ fn with_notifications<T>(
 
 fn max_scroll(c: &config::Config, dpi: u32) -> usize {
     match MODULE.get() {
-        ActiveModule::Quota => quota_layout(c, dpi).max_scroll(),
         ActiveModule::Notifications => with_notifications(c, dpi, |layout| layout.max_scroll()),
         _ => 0,
     }
@@ -231,7 +235,7 @@ pub(crate) fn list_changed(reset: bool) {
     let previous = LIST.get();
     let module = MODULE.get();
     let mut next = ListState {
-        todo: previous.todo, clipboard: previous.clipboard,
+        todo: previous.todo, clipboard: previous.clipboard, quota: previous.quota,
         revision: previous.revision.wrapping_add(1),
         scroll: if reset { 0 } else { previous.scroll },
         ..Default::default()
@@ -245,6 +249,7 @@ pub(crate) fn list_changed(reset: bool) {
 pub(crate) fn release_disabled(c: &config::Config) {
     let mut state = LIST.get();
     if !c.enable_todo { state.todo = None; }
+    if !c.enable_quota { state.quota = None; }
     if !c.enable_clipboard { state.clipboard = None; }
     LIST.set(state);
 }
@@ -314,7 +319,7 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
             if let Some(window) = target { window.activate(); }
             changed
         }
-        Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
+        Quota(render::QuotaHit::Refresh) => crate::refresh_quota(),
         // Native focus changes are handled after capture is released, outside model mutations.
         Quota(render::QuotaHit::Configure) | TodoInput => return false,
     };
@@ -380,7 +385,6 @@ pub(super) unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit>
         let c = slot.borrow();
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
         match MODULE.get() {
-            ActiveModule::Quota => quota_layout(&c, dpi).hit_test(x, y).map(ModuleHit::Quota),
             ActiveModule::Notifications => with_notifications(&c, dpi, |layout| layout.hit_test(x, y))
                 .map(ModuleHit::Notifications),
             _ => None,

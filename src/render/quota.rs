@@ -1,7 +1,9 @@
 //! Quota is a read-only view of the already sanitized snapshot. No network,
 //! clocks, file access, or credential-bearing configuration on the paint path.
 use super::animation::Animation;
-use super::layout::{card_rect_at, content_rect};
+use super::layout::content_rect;
+#[cfg(test)]
+use super::layout::card_rect_at;
 use super::modules::{detail_alpha, ModuleHit, ModuleView};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask};
@@ -34,13 +36,19 @@ pub(crate) struct QuotaLayout {
     interactive: bool,
     total: usize,
     capacity: usize,
-    first: usize,
-    pitch: f32,
+    pub(super) first: usize,
+    rows: Vec<(usize, RectF)>,
 }
 
 impl QuotaLayout {
+    #[cfg(test)]
     pub(crate) fn new(c: &Config, s: f32, morph: f32, deep_t: f32, view: ModuleView<'_>) -> Self {
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+        Self::for_card(c, card_rect_at(c, morph, deep_t, s), s, morph, deep_t, view)
+    }
+
+    pub(super) fn for_card(c: &Config, card: windows::Win32::Foundation::RECT,
+        s: f32, morph: f32, deep_t: f32, view: ModuleView<'_>) -> Self {
+        let body = content_rect(c, card, s);
         let total = view.quota.map_or(0, |q| q.rows.len());
         let deep = deep_t >= 0.5;
         let pad = if deep { 14.0 * s } else { 11.0 * s };
@@ -59,17 +67,26 @@ impl QuotaLayout {
         let height = list_bottom - list_top;
         let capacity = if deep { (height / (64.0 * s)).floor() as usize } else { 2 };
         let pitch = (height / capacity.max(1) as f32).min(if deep { 78.0 * s } else { 48.0 * s });
-        let first = if deep && capacity > 0 { view.scroll.min(total.saturating_sub(capacity)) } else { 0 };
+        let anchor = view.resolve(super::ActiveModule::Quota, total);
+        let offset = anchor.unwrap_or(if deep { view.scroll } else { 0 });
+        let first = if capacity > 0 { offset.min(total.saturating_sub(capacity)) } else { 0 };
+        let n = capacity.min(total - first);
+        let slack = (height - pitch * n as f32).max(0.0);
+        let y = list.top + if deep { 0.0 } else { slack * 0.5 };
+        let rows = (0..n).map(|i| {
+            let top = y + i as f32 * pitch;
+            (first + i, rect(list.left, top, list.right, top + pitch))
+        }).collect();
         Self { body, title, refresh, config, list, deep, interactive: morph >= 0.90,
-            total, capacity, first, pitch }
+            total, capacity, first, rows }
     }
 
     pub(crate) fn max_scroll(&self) -> usize {
-        if self.deep && self.capacity > 0 { self.total.saturating_sub(self.capacity) } else { 0 }
+        if self.capacity > 0 { self.total.saturating_sub(self.capacity) } else { 0 }
     }
 
     pub(crate) fn in_list(&self, x: i32, y: i32) -> bool {
-        self.interactive && self.deep && contains(self.list, x, y)
+        self.interactive && contains(self.list, x, y)
     }
 
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<QuotaHit> {
@@ -80,13 +97,7 @@ impl QuotaLayout {
     }
 
     fn rows(&self) -> impl Iterator<Item = (usize, RectF)> + '_ {
-        let n = self.capacity.min(self.total - self.first);
-        let slack = (self.list.bottom - self.list.top - self.pitch * n as f32).max(0.0);
-        let y = self.list.top + if self.deep { 0.0 } else { slack * 0.5 };
-        (0..n).map(move |i| {
-            let top = y + i as f32 * self.pitch;
-            (self.first + i, rect(self.list.left, top, self.list.right, top + self.pitch))
-        })
+        self.rows.iter().copied()
     }
 }
 
@@ -98,6 +109,9 @@ pub(super) struct QuotaMasks(Vec<Label>);
 impl super::Renderer {
     pub(crate) fn invalidate_quota(&mut self) {
         self.cache.quota_masks = QuotaMasks::default();
+        if self.presented.as_ref().is_some_and(|card| card.quota().is_some()) {
+            self.presented = None;
+        }
         self.cache.list_key = None;
     }
 }
@@ -170,11 +184,11 @@ impl Cache {
     pub(super) unsafe fn draw_quota(
         &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
         fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
-        morph: f32, view: ModuleView<'_>, opacity: f32,
+        view: ModuleView<'_>, opacity: f32,
     ) -> Result<()> {
         use QuotaHit::*;
         let q = view.quota;
-        let g = QuotaLayout::new(c, s, morph, a.deep_t, view);
+        let g = view.card.and_then(super::CardManifest::quota).ok_or(windows::Win32::Foundation::E_FAIL)?;
         let loading = q.is_some_and(|q| q.loading);
         let error = q.and_then(|q| q.error);
         let mut index = 0;
@@ -297,11 +311,11 @@ mod tests {
         let view = ModuleView { quota: Some(&q), scroll: usize::MAX, ..Default::default() };
         let g = QuotaLayout::new(&sample(), 1.25, 1.0, 0.0, view);
         assert_eq!(g.rows().map(|(i, _)| i).collect::<Vec<_>>(), [0, 1]);
-        assert_eq!(g.max_scroll(), 0);
+        assert_eq!(g.max_scroll(), 4);
         let (x, y) = center(g.refresh);
         assert_eq!(g.hit_test(x, y), Some(QuotaHit::Refresh));
         let (x, y) = center(g.list);
-        assert!(!g.in_list(x, y));
+        assert!(g.in_list(x, y));
         assert_eq!(g.hit_test(x, y), None);
     }
 
@@ -378,9 +392,14 @@ mod tests {
             let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             surf.clear();
             let view = ModuleView { quota: Some(q), ..Default::default() };
+            let card = crate::render::CardManifest::prepare(&c, crate::render::CardPose {
+                hwnd: Default::default(), dpi: 96, module: crate::render::ActiveModule::Quota,
+                revision: 0, quota_epoch: q.epoch, morph: 1.0, depth: 0.0, scale: 1.0, size: (1, 1),
+            }, view);
+            let view = ModuleView { card: Some(&card), ..view };
             unsafe {
                 r.cache.draw_quota(&mut surf, &c, &ThemePalette::preset(c.theme),
-                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, 1.0)?;
+                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, view, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
         };

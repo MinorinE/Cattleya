@@ -254,7 +254,7 @@ impl Cache {
                 self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module, view)?;
             }
             if a.module == ActiveModule::Quota {
-                self.draw_quota(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
+                self.draw_quota(surf, c, tokens, fonts, write, s, a, view, ae)?;
             } else if a.module == ActiveModule::Notifications {
                 self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             } else if !music {

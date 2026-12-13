@@ -162,8 +162,7 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
                     Read => "读取本地配置",
                     Clear => "清除密钥",
                     Ini => "打开 quota.ini",
-                    Save if !u.quota_actions_enabled() => "仅保存配置",
-                    Save => "保存并刷新",
+                    Save => "保存配置",
                     _ => continue,
                 };
                 let previous = g.alpha;

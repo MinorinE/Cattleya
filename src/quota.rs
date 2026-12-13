@@ -8,7 +8,7 @@ use std::{
     path::{Path, PathBuf},
     ptr::{null, null_mut},
     rc::Rc,
-    sync::{atomic::{AtomicU64, Ordering}, mpsc, Arc, Mutex},
+    sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -43,6 +43,7 @@ type Checked<T> = Result<T, &'static str>;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QuotaRow {
+    pub(crate) id: u64,
     pub(crate) name: String,
     pub(crate) remaining: Option<f64>,
     pub(crate) total: Option<f64>,
@@ -55,6 +56,7 @@ pub(crate) struct QuotaRow {
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub(crate) struct QuotaSnapshot {
+    pub(crate) epoch: u64,
     pub(crate) rows: Vec<QuotaRow>,
     pub(crate) loading: bool,
     pub(crate) error: Option<&'static str>,
@@ -128,6 +130,24 @@ pub(crate) fn config_path() -> io::Result<PathBuf> {
     Ok(file)
 }
 
+type Reply = (u64, QuotaSnapshot, Duration);
+
+// A cancelled synchronous WinHTTP call may still be unwinding. Allow one
+// replacement without letting rapid disable/enable cycles spawn an army.
+static WORKERS: AtomicUsize = AtomicUsize::new(0);
+struct Permit;
+
+impl Permit {
+    fn acquire() -> Option<Self> {
+        WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
+            .ok().map(|_| Self)
+    }
+}
+
+impl Drop for Permit {
+    fn drop(&mut self) { WORKERS.fetch_sub(1, Ordering::AcqRel); }
+}
+
 // The worker owns only encrypted settings. DPAPI and request header plaintext
 // are scoped to adding a single header, not the potentially slow response.
 #[derive(Default)]
@@ -136,12 +156,13 @@ pub(crate) struct Quota {
     last: Option<Instant>,
     cooldown: Option<Duration>,
     generation: Arc<AtomicU64>,
-    inbox: Option<mpsc::Receiver<(u64, QuotaSnapshot, Duration)>>,
+    inbox: Option<mpsc::Receiver<Reply>>,
 }
 
 impl Quota {
     // Never hold the UI RefCell across DirectWrite or a reentrant window message.
     pub(crate) fn snapshot(&self) -> Rc<QuotaSnapshot> { self.snapshot.clone() }
+    pub(crate) fn epoch(&self) -> u64 { self.snapshot.epoch }
 
     pub(crate) fn prepare(&mut self) {
         let snapshot = Rc::make_mut(&mut self.snapshot);
@@ -154,22 +175,31 @@ impl Quota {
         }
     }
 
-    fn should_refresh(&self, force: bool) -> bool {
-        !self.snapshot.loading && (force || self.last.is_none_or(|at|
-            at.elapsed() >= self.cooldown.unwrap_or(DEFAULT_COOLDOWN)))
+    fn should_refresh(&self, now: Instant) -> bool {
+        !self.snapshot.loading && self.last.is_none_or(|at|
+            now.saturating_duration_since(at) >= self.cooldown.unwrap_or(DEFAULT_COOLDOWN))
     }
 
-    pub(crate) fn refresh(&mut self, hwnd: HWND, force: bool) -> bool {
-        if !self.should_refresh(force) { return false; }
+    fn begin(&mut self, now: Instant) -> Option<(u64, mpsc::Sender<Reply>)> {
+        if !self.should_refresh(now) { return None; }
         let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let generation = self.generation.clone();
-        let target = hwnd.0 as isize;
         let (tx, rx) = mpsc::channel();
         let view = Rc::make_mut(&mut self.snapshot);
+        view.epoch = id;
         view.loading = true;
         view.error = None;
         self.inbox = Some(rx);
+        self.last = Some(now); // charge dispatch, not completion; leaving is not a bypass
+        Some((id, tx))
+    }
+
+    pub(crate) fn refresh(&mut self, hwnd: HWND) -> bool {
+        let Some(permit) = Permit::acquire() else { return false };
+        let Some((id, tx)) = self.begin(Instant::now()) else { return false };
+        let generation = self.generation.clone();
+        let target = hwnd.0 as isize;
         let job = std::thread::Builder::new().name("quota".into()).spawn(move || {
+            let _permit = permit;
             let current = || generation.load(Ordering::Acquire) == id;
             if !current() { return; }
             let mut snapshot = QuotaSnapshot::default();
@@ -179,7 +209,7 @@ impl Quota {
                     cooldown = settings.cooldown;
                     for provider in settings.providers {
                         if !current() { return; }
-                        let row = match fetch(&provider, &current) {
+                        let mut row = match fetch(&provider, &current) {
                             Ok(mut row) => {
                                 let t = unsafe { GetLocalTime() };
                                 row.updated = format!("{:02}:{:02}", t.wHour, t.wMinute);
@@ -189,6 +219,11 @@ impl Quota {
                                 name: provider.display_name(), error: Some(error), ..Default::default()
                             },
                         };
+                        // Configuration section IDs, not changing balance text or display labels.
+                        use std::hash::{DefaultHasher, Hash, Hasher};
+                        let mut hash = DefaultHasher::new();
+                        provider.id.hash(&mut hash);
+                        row.id = hash.finish();
                         snapshot.rows.push(row);
                     }
                 }
@@ -200,6 +235,8 @@ impl Quota {
         });
         if job.is_err() {
             self.inbox = None;
+            self.last = None;
+            let view = Rc::make_mut(&mut self.snapshot);
             view.loading = false;
             view.error = Some("无法启动刷新");
         }
@@ -207,20 +244,38 @@ impl Quota {
     }
 
     pub(crate) fn take_ready(&mut self) -> bool {
-        let Some((id, snapshot, cooldown)) = self.inbox.as_ref().and_then(|rx| rx.try_recv().ok())
+        let Some((id, mut snapshot, cooldown)) = self.inbox.as_ref().and_then(|rx| rx.try_recv().ok())
         else { return false };
         if self.generation.load(Ordering::Acquire) != id { return false; }
         self.inbox = None;
-        self.last = Some(Instant::now());
+        self.last.get_or_insert_with(Instant::now);
+        snapshot.epoch = id;
         self.cooldown = Some(cooldown);
         self.snapshot = Rc::new(snapshot);
         true
+    }
+
+    pub(crate) fn cancel_pending(&mut self) {
+        if self.inbox.take().is_none() { return; }
+        let view = Rc::make_mut(&mut self.snapshot);
+        view.epoch = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        view.loading = false;
+    }
+
+    pub(crate) fn invalidate_profile(&mut self) {
+        // Saving configuration is neither consent for a new fetch nor a
+        // way to reset cooldown. Only an actual disable releases everything.
+        let timing = (self.last, self.cooldown);
+        self.clear_and_shrink();
+        (self.last, self.cooldown) = timing;
+        Rc::make_mut(&mut self.snapshot).epoch = self.generation.load(Ordering::Acquire);
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.inbox = None;
         if let Some(view) = Rc::get_mut(&mut self.snapshot) {
+            view.epoch = 0;
             view.rows.clear();
             view.rows.shrink_to_fit();
             view.loading = false;
@@ -962,20 +1017,20 @@ mod tests {
         let (tx, rx) = mpsc::channel();
         let engine = Quota {
             snapshot: Rc::new(QuotaSnapshot {
-                loading: true, rows: vec![QuotaRow::default()], error: None,
+                loading: true, rows: vec![QuotaRow::default()], error: None, epoch: 0,
             }),
             inbox: Some(rx),
             ..Default::default()
         };
         let generation = engine.generation.clone();
         crate::QUOTA.set(Some(engine));
-        unsafe { crate::reload_quota_after_edit(false); }
+        unsafe { crate::reload_quota_after_edit(); }
         assert_eq!(generation.load(Ordering::Acquire), 1);
         assert!(tx.send((0, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
         let Some(mut cleared) = crate::QUOTA.take() else { panic!("editor disabled quota") };
         assert!(!cleared.take_ready());
-        assert_eq!(*cleared.snapshot(), QuotaSnapshot::default());
-        unsafe { crate::reload_quota_after_edit(true); }
+        assert_eq!(*cleared.snapshot(), QuotaSnapshot { epoch: 1, ..Default::default() });
+        unsafe { crate::reload_quota_after_edit(); }
         assert!(crate::QUOTA.take().is_none());
     }
 
@@ -987,15 +1042,15 @@ mod tests {
         let snapshot = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
         assert!(tx.send((0, snapshot, DEFAULT_COOLDOWN)).is_ok());
         assert!(quota.take_ready());
-        assert!(!quota.refresh(HWND::default(), false));
+        assert!(!quota.refresh(HWND::default()));
         assert_eq!(quota.snapshot().rows.len(), 1);
-        assert!(quota.should_refresh(true));
+        assert!(!quota.should_refresh(Instant::now()));
         quota.last = Instant::now().checked_sub(DEFAULT_COOLDOWN);
-        assert!(quota.should_refresh(false));
+        assert!(quota.should_refresh(Instant::now()));
         let (tx, rx) = mpsc::channel();
         quota.inbox = Some(rx);
         Rc::make_mut(&mut quota.snapshot).loading = true;
-        assert!(!quota.refresh(HWND::default(), true));
+        assert!(!quota.refresh(HWND::default()));
         let outstanding_frame = quota.snapshot();
         quota.clear_and_shrink();
         assert_eq!(outstanding_frame.rows.len(), 1);
@@ -1008,4 +1063,35 @@ mod tests {
         wipe(&mut bytes);
         assert!(bytes.iter().all(|b| *b == 0));
     }
+
+    #[test]
+    fn switching_away_detaches_late_results_and_manual_retry_cannot_skip_cooldown() {
+        use crate::render::ActiveModule::{Music, Quota as Page};
+        let now = Instant::now();
+        let mut q = Quota::default();
+        let Some((id, old)) = q.begin(now) else { panic!("missing first request") };
+        assert!(q.begin(now).is_none());
+        crate::CONFIG.with(|s| s.borrow_mut().enable_quota = true);
+        crate::MODULE.set(Page);
+        crate::QUOTA.set(Some(q));
+        crate::select_module(Music);
+        crate::select_module(Page); // passive return must not restart the worker
+        let Some(mut q) = crate::QUOTA.take() else { panic!("quota engine dropped") };
+        assert!(!q.snapshot().loading && !q.take_ready());
+        assert!(old.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
+        assert!(q.begin(now + Duration::from_secs(1)).is_none());
+        q.invalidate_profile();
+        assert!(q.begin(now + DEFAULT_COOLDOWN - Duration::from_millis(1)).is_none());
+        let Some((current, tx)) = q.begin(now + DEFAULT_COOLDOWN) else { panic!("cooldown stuck") };
+        assert_ne!(current, id);
+        assert!(tx.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_ok());
+        assert!(!q.take_ready() && q.snapshot().loading);
+        let result = QuotaSnapshot { rows: vec![QuotaRow { id: 73, ..Default::default() }], ..Default::default() };
+        assert!(tx.send((current, result, DEFAULT_COOLDOWN)).is_ok());
+        assert!(q.take_ready());
+        assert_eq!(q.snapshot().rows[0].id, 73);
+        assert_eq!(q.epoch(), current);
+        assert!(q.begin(now + DEFAULT_COOLDOWN).is_none());
+    }
+
 }

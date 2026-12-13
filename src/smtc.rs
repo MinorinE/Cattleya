@@ -22,6 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{config::Config, log, netease_cdp as cdp, netease_log::NetEaseLog, WM_APP_MEDIA_UPDATE};
 
+mod delivery;
+mod subscription;
+pub(crate) use delivery::Change;
+use delivery::Shared;
+use subscription::{Event, Subscription};
+
 const MANAGER_TIMEOUT: Duration = Duration::from_millis(2500);
 const PROPS_TIMEOUT: Duration = Duration::from_millis(1500);
 const COVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -65,7 +71,7 @@ impl Cancel {
         self.wake.notify_all();
     }
 
-    fn post_update(&self, generation: u64) -> Result<bool> {
+    fn post_update(&self) -> Result<bool> {
         let target = self.target.lock().unwrap_or_else(|e| e.into_inner());
         let Some(raw) = *target else {
             return Ok(false);
@@ -74,7 +80,7 @@ impl Cancel {
             PostMessageW(
                 HWND(raw as *mut core::ffi::c_void),
                 WM_APP_MEDIA_UPDATE,
-                WPARAM(generation as usize),
+                WPARAM(0),
                 LPARAM(0),
             )?;
         }
@@ -447,11 +453,8 @@ impl NetEase {
     }
 }
 
-type Shared = Arc<Mutex<Option<Arc<MediaSnapshot>>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
-// Guarded by the snapshot mutex, including updates that clear the snapshot.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-// The active track survives position and playback updates, unlike GENERATION.
+// The active track survives position and playback updates.
 // Invalidate queued seeks in the callback, before the worker can process Refresh.
 static TRACK_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -461,32 +464,26 @@ pub(crate) fn track_epoch() -> u64 {
 
 pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
-    current_snapshot(shared, &GENERATION)
+    shared.lock().unwrap_or_else(|err| err.into_inner()).current()
 }
 
-fn current_snapshot(shared: &Shared, generation: &AtomicU64) -> (u64, Option<Arc<MediaSnapshot>>) {
-    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    (generation.load(Ordering::Relaxed), slot.clone())
+pub(crate) fn take_update() -> Change {
+    let Some(shared) = SNAPSHOT.get() else { return Change::None };
+    shared.lock().unwrap_or_else(|e| e.into_inner()).drain()
 }
 
-fn publish_snapshot(shared: &Shared, generation: &AtomicU64, snapshot: Option<MediaSnapshot>) -> u64 {
-    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    *slot = snapshot.map(Arc::new);
-    generation.fetch_add(1, Ordering::Relaxed) + 1
+fn diagnostic(m: &MediaSnapshot) -> String {
+    format!("status={} cover bytes={} format={} order={:?} order_next={:?}",
+        m.status, m.cover_bytes.len(), format_of(&m.cover_bytes), m.order.mode, m.order.next())
 }
 
-pub(crate) fn log_update(generation: u64) {
-    let Some(shared) = SNAPSHOT.get() else { return };
-    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    if generation != GENERATION.load(Ordering::Relaxed) {
-        return;
-    }
-    match slot.as_ref() {
-        Some(s) => log(format_args!(
-            "generation={generation} app={:?} status={} title={:?} artist={:?} album={:?} cover bytes={} format={} order={:?} order_next={:?}",
-            s.app, s.status, s.title, s.artist, s.album, s.cover_bytes.len(), format_of(&s.cover_bytes), s.order.mode, s.order.next()
-        )),
-        None => log(format_args!("generation={generation} no active session")),
+pub(crate) fn log_update() {
+    if crate::LOG.get().is_none() { return; }
+    let (generation, snapshot) = shared_snapshot(); // mutex released before formatting and I/O
+    if let Some(m) = snapshot {
+        log(format_args!("generation={generation} {}", diagnostic(&m)));
+    } else {
+        log(format_args!("generation={generation} no active session"));
     }
 }
 
@@ -499,7 +496,7 @@ pub(crate) enum MediaCommand {
 }
 
 enum Signal {
-    Select, Refresh, Playback, Timeline, Shutdown,
+    Select, Event(subscription::Source, Event), Shutdown,
     Command(MediaCommand),
     Configure(Sources),
     Poll,
@@ -613,7 +610,7 @@ impl Handle {
 pub(crate) fn start(hwnd: HWND, config: &Config) -> std::io::Result<Handle> {
     let sources = Sources::from(config);
     let raw = hwnd.0 as isize;
-    let shared = SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(None))).clone();
+    let shared = SNAPSHOT.get_or_init(Shared::default).clone();
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(Cancel::new(raw));
     let worker_cancel = cancel.clone();
@@ -640,7 +637,7 @@ fn removed(name: &str, result: Result<()>) {
 }
 
 struct Binding {
-    app: String,
+    subscription: Subscription,
     cached: Option<MediaSnapshot>,
     extra: NetEase,
     session: Session,
@@ -650,22 +647,22 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(session: Session, app: String, tx: &mpsc::Sender<Signal>) -> Result<Self> {
-        let sender = tx.clone();
+    fn new(session: Session, subscription: Subscription, tx: &mpsc::Sender<Signal>) -> Result<Self> {
+        let media_event = subscription.listener(tx, Event::Media);
         let media = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            TRACK_ID.fetch_add(1, Ordering::Relaxed);
-            let _ = sender.send(Signal::Refresh);
+            media_event();
             Ok(())
         }))?;
-        let mut binding = Self { app, cached: None, extra: NetEase::default(), session, media, timeline_token: None, playback: None };
-        let sender = tx.clone();
+        let mut binding = Self { subscription, cached: None, extra: NetEase::default(),
+            session, media, timeline_token: None, playback: None };
+        let playback = binding.subscription.listener(tx, Event::Playback);
         binding.playback = Some(binding.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Signal::Playback);
+            playback();
             Ok(())
         }))?);
-        let sender = tx.clone();
+        let timeline = binding.subscription.listener(tx, Event::Timeline);
         binding.timeline_token = Some(binding.session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Signal::Timeline);
+            timeline();
             Ok(())
         }))?);
         Ok(binding)
@@ -674,6 +671,7 @@ impl Binding {
 
 impl Drop for Binding {
     fn drop(&mut self) {
+        self.subscription.retire();
         removed("MediaPropertiesChanged", self.session.RemoveMediaPropertiesChanged(self.media));
         if let Some(token) = self.timeline_token.take() {
             removed("TimelinePropertiesChanged", self.session.RemoveTimelinePropertiesChanged(token));
@@ -703,7 +701,6 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
     }));
     if let Ok(current) = current {
         let mut binding: Option<Binding> = None;
-        let mut last = None;
         let mut signal = Signal::Select;
         let mut pending = None;
         'events: loop {
@@ -712,10 +709,9 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
             // are FIFO barriers, each followed by its own snapshot refresh.
             let tick = matches!(signal, Signal::Poll | Signal::Sample(_));
             let configured = matches!(signal, Signal::Configure(_));
-            let mut select = matches!(signal, Signal::Select);
-            let mut refresh = matches!(signal, Signal::Refresh);
-            let mut playback = matches!(signal, Signal::Playback);
-            let mut timeline_changed = matches!(signal, Signal::Timeline);
+            let notification = matches!(signal, Signal::Select | Signal::Event(..));
+            let seek = matches!(signal, Signal::Command(MediaCommand::Seek { .. }));
+            let (mut select, mut refresh, mut playback, mut timeline_changed) = (false, false, false, false);
             match signal {
                 Signal::Shutdown => break,
                 Signal::Configure(next) => {
@@ -741,21 +737,30 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     playback = !(refresh || timeline_changed || matches!(cmd, MediaCommand::Favorite { .. }));
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
-                Signal::Select | Signal::Refresh | Signal::Playback | Signal::Timeline => {
-                    while let Ok(next) = rx.try_recv() {
+                first @ (Signal::Select | Signal::Event(..)) => {
+                    let mut item = Some(first);
+                    while let Some(next) = item {
                         match next {
                             Signal::Shutdown => break 'events,
                             Signal::Select => select = true,
-                            Signal::Refresh => refresh = true,
-                            Signal::Timeline => timeline_changed = true,
-                            Signal::Playback => playback = true,
+                            Signal::Event(source, kind) => {
+                                if binding.as_ref().is_some_and(|b| b.subscription.accepts(&source)) {
+                                    match kind {
+                                        Event::Media => refresh = true,
+                                        Event::Playback => playback = true,
+                                        Event::Timeline => timeline_changed = true,
+                                    }
+                                }
+                            }
                             other => { pending = Some(other); break; }
                         }
+                        item = rx.try_recv().ok();
                     }
                 }
             }
             let result = (|| -> Result<()> {
                 if cancel.is_shutdown() { return Ok(()); }
+                if notification && !(select || refresh || playback || timeline_changed) { return Ok(()); }
                 if refresh {
                     if let Some(b) = binding.as_mut() { b.cached = None; }
                 }
@@ -765,18 +770,21 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                 };
                 if select || (playback && state != Some(Status::Playing)) {
                     let next = choose(&manager, &sources.preferred, sources.fallback)?;
-                    let app = next.as_ref().map(|s| s.SourceAppUserModelId()
-                        .map(|id| id.to_string_lossy())).transpose()?;
+                    let identity = next.as_ref().and_then(|s| s.cast::<windows::core::IUnknown>().ok());
                     let live = state.is_some_and(|s| s != Status::Closed);
-                    let same_app = binding.as_ref().map(|b| &b.app) == app.as_ref();
                     // A pause alone should not switch between two idle players.
                     let keep_idle = !select && live && !next.as_ref()
                         .is_some_and(|s| status(s).ok() == Some(Status::Playing));
-                    if !(live && same_app || keep_idle) {
-                        drop(binding.take());
+                    if !binding.as_ref().is_some_and(|b| b.subscription.keep(identity.as_ref(), live, keep_idle)) {
+                        if let Some(previous) = binding.take() {
+                            drop(previous);
+                            TRACK_ID.fetch_add(1, Ordering::Relaxed);
+                            // A failed rebind/read must not leave the previous session actionable.
+                            shared.lock().unwrap_or_else(|e| e.into_inner()).publish(None, false);
+                        }
                         state = None;
-                        if let (Some(session), Some(app)) = (next, app) {
-                            binding = Some(Binding::new(session, app, &tx)?);
+                        if let Some(session) = next {
+                            binding = Some(Binding::new(session, Subscription::new(identity), &tx)?);
                         }
                     }
                 }
@@ -822,21 +830,20 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     shown
                 } else { None };
                 if cancel.is_shutdown() { return Ok(()); }
-                let fingerprint = snapshot.as_ref().map(|s| (
-                    s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
-                    s.cover_bytes.len(), s.cover_hash, s.timeline, s.order, s.liked, s.track_id,
-                ));
-                if last.as_ref() == Some(&fingerprint) { return Ok(()); }
-                let generation = publish_snapshot(&shared, &GENERATION, snapshot);
-                if !cancel.post_update(generation)? {
-                    return Ok(());
-                }
-                last = Some(fingerprint);
+                shared.lock().unwrap_or_else(|e| e.into_inner()).publish(snapshot, seek);
                 Ok(())
             })();
             if cancel.is_shutdown() { break; }
             if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
-            let deadline = binding.as_ref().and_then(|b| b.extra.deadline());
+            let mut deadline = binding.as_ref().and_then(|b| b.extra.deadline());
+            match delivery::wake(&shared, || cancel.post_update()) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(_) => {
+                    let retry = Instant::now() + Duration::from_millis(100);
+                    deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
+                }
+            }
             match pending.take().or_else(|| match deadline {
                 None => rx.recv().ok(),
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -885,7 +892,6 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
     for session in &sessions {
         let app = session.SourceAppUserModelId().map(|id| id.to_string_lossy());
         let state = status(&session).map(status_name);
-        log(format_args!("SMTC candidate app={app:?} status={state:?}"));
         first.get_or_insert_with(|| session.clone());
         if matches!(state, Ok("Playing")) {
             playing.get_or_insert_with(|| session.clone());
@@ -894,15 +900,20 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
             matched.get_or_insert(session);
         }
     }
-    let selected = if matched.is_some() || (!preferred.is_empty() && !fallback) {
+    // A preferred app can expose several simultaneous sessions. Among
+    // matches, follow the manager's playing session rather than list order.
+    let current_playing = current.as_ref().and_then(|s| status(s).ok()) == Some(Status::Playing);
+    let current_matches = !preferred.is_empty() && current.as_ref().is_some_and(|s|
+        s.SourceAppUserModelId().is_ok_and(|v| v.to_string_lossy().to_lowercase().contains(preferred)));
+    let selected = if current_playing && current_matches {
+        current
+    } else if matched.is_some() || (!preferred.is_empty() && !fallback) {
         matched
-    } else if current.as_ref().and_then(|s| status(s).ok()) == Some(Status::Playing) {
+    } else if current_playing {
         current
     } else {
         playing.or(current).or(first)
     };
-    let id = selected.as_ref().map(|s| s.SourceAppUserModelId().map(|v| v.to_string_lossy()));
-    log(format_args!("SMTC selected app={id:?}"));
     Ok(selected)
 }
 
@@ -1083,24 +1094,34 @@ mod tests {
 
     #[test]
     fn readers_share_a_publication_and_keep_it_after_clear() {
-        let slot = Arc::new(Mutex::new(None));
-        let generation = AtomicU64::new(0);
-        assert!(matches!(current_snapshot(&slot, &generation), (0, None)));
+        let mut slot = delivery::Inbox::default();
+        assert!(matches!(slot.current(), (0, None)));
 
         let snapshot = MediaSnapshot {
             track_id: 1, liked: None, order: PlaybackOrder::default(), timeline: None, app: "player".into(), status: "Playing",
             title: "song".into(), artist: String::new(), album: String::new(),
             cover_bytes: Arc::from([1u8, 2, 3]), cover_hash: 1,
         };
-        assert_eq!(publish_snapshot(&slot, &generation, Some(snapshot)), 1);
-        let first = current_snapshot(&slot, &generation);
-        let second = current_snapshot(&slot, &generation);
+        assert_eq!(slot.publish(Some(snapshot), false), 1);
+        let first = slot.current();
+        let second = slot.current();
         let ((1, Some(a)), (1, Some(b))) = (first, second) else { panic!("expected publication 1") };
         assert!(Arc::ptr_eq(&a, &b));
 
-        assert_eq!(publish_snapshot(&slot, &generation, None), 2);
-        assert!(matches!(current_snapshot(&slot, &generation), (2, None)));
+        assert_eq!(slot.publish(None, false), 2);
+        assert!(matches!(slot.current(), (2, None)));
         assert_eq!(a.title, "song");
         assert_eq!(&*b.cover_bytes, &[1, 2, 3]);
+    }
+
+    #[test]
+    fn diagnostics_never_include_media_metadata_or_application_identifiers() {
+        let mut item = player("secret-executable");
+        item.title = "secret-title".into();
+        item.artist = "secret-artist".into();
+        item.album = "secret-album".into();
+        let line = diagnostic(&item);
+        assert!(!line.contains("secret"));
+        assert!(line.contains("Playing"));
     }
 }

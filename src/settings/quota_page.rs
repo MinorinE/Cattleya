@@ -166,7 +166,7 @@ impl Form {
         self.notice = "已清除密钥";
     }
 
-    fn save(&mut self, refresh: bool) -> bool {
+    fn save(&mut self, enabled: bool) -> bool {
         let key = match self.typed.take() {
             Some(text) => match String::from_utf16(&text.0) {
                 Ok(value) => value,
@@ -180,7 +180,7 @@ impl Form {
         match quota::save_editable_provider(&self.data, key, self.imported.take()) {
             Ok(saved) => {
                 self.data = saved;
-                self.notice = if refresh { "已保存并请求刷新额度" } else { "已保存，启用额度并应用后可刷新" };
+                self.notice = if enabled { "已保存，可手动刷新额度" } else { "已保存，启用额度并应用后可刷新" };
                 true
             }
             Err(msg) => {
@@ -310,7 +310,7 @@ impl Page {
                 }
                 u.quota.clear();
                 drop(u);
-                crate::reload_quota_after_edit(false);
+                crate::reload_quota_after_edit();
             }
             Save => {
                 if u.quota.imported.is_some() {
@@ -322,10 +322,10 @@ impl Page {
                     u = self.ui.borrow_mut();
                     if u.quota.imported.is_none() || u.quota.data.destination() != target { return; }
                 }
-                let refresh = u.quota_actions_enabled();
-                if u.quota.save(refresh) {
+                let enabled = u.quota_actions_enabled();
+                if u.quota.save(enabled) {
                     drop(u);
-                    crate::reload_quota_after_edit(refresh);
+                    crate::reload_quota_after_edit();
                 }
             }
             Tab(_) | Read | Ini => {}

@@ -350,17 +350,53 @@ pub(crate) unsafe fn stop_timers(hwnd: HWND) {
     warn("stop dock deadline", sync_dock_timer(hwnd, None));
 }
 
+fn timeline_visible(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> bool {
+    morph < 1.0 || (module == render::ActiveModule::Music && (c.progress_enabled || depth >= 0.5))
+}
+
+unsafe fn progress_due(hwnd: HWND, media: &smtc::MediaSnapshot, now: Instant) -> bool {
+    let dpi = GetDpiForWindow(hwnd);
+    RENDERER.with(|slot| {
+        let Ok(renderer) = slot.try_borrow() else { return true };
+        renderer.as_ref().is_none_or(|r| CONFIG.with(|c| r.progress_due(&c.borrow(), dpi, media, now)))
+    })
+}
+
+// Do not restart a lyric lookup, audio capture or shell/settings work on
+// position samples. A seek may change the line within a single progress pixel.
+pub(crate) unsafe fn timeline_changed(hwnd: HWND, change: smtc::Change) -> Result<()> {
+    if FULLSCREEN_HIDDEN.get() || crate::notice::active() || interaction::is_dragging() { return Ok(()); }
+    let (m, d, module) = (MORPH.get(), DEEP_T.get(), MODULE.get());
+    let (visible, lyric) = CONFIG.with(|s| {
+        let c = s.borrow();
+        (timeline_visible(&c, m, d, module), lyric_target(&c, m, d, module))
+    });
+    if !visible && lyric.is_none() { return Ok(()); }
+    let Some(media) = smtc::shared_snapshot().1 else { return Ok(()) };
+    let now = Instant::now();
+    if change == smtc::Change::Clock || visible && progress_due(hwnd, &media, now) {
+        return redraw_frame(hwnd);
+    }
+    if let Some(deep) = lyric {
+        if change == smtc::Change::Seek { return redraw_frame(hwnd); }
+        let preview = interaction::seek_preview(Some(&media));
+        let (caption, next) = crate::LYRICS.with(|s| s.borrow().as_ref()
+            .map(|l| l.sample(&media, now, deep, preview)).unwrap_or_default());
+        let changed = RENDERER.with(|s| s.try_borrow().map_or(true, |r|
+            r.as_ref().is_some_and(|r| r.caption_changed(&caption))));
+        if changed { return redraw_frame(hwnd); }
+        if let Some(at) = next {
+            // Only shorten the deadline: never disarm an earlier dock event.
+            sync_dock_timer(hwnd, Some(DOCK_DEADLINE.get().map_or(at, |old| old.min(at))))?;
+        }
+    }
+    Ok(())
+}
+
 unsafe fn redraw_timer(hwnd: HWND) -> Result<()> {
     if PACE.get() == Pace::Progress && !interaction::is_dragging() {
         if let Some(media) = smtc::shared_snapshot().1 {
-            let dpi = GetDpiForWindow(hwnd);
-            let due = RENDERER.with(|slot| {
-                let Ok(renderer) = slot.try_borrow() else { return true };
-                renderer.as_ref().is_none_or(|r| CONFIG.with(|c| {
-                    r.progress_due(&c.borrow(), dpi, &media, Instant::now())
-                }))
-            });
-            if !due { return Ok(()); }
+            if !progress_due(hwnd, &media, Instant::now()) { return Ok(()); }
         }
     }
     redraw_frame(hwnd)
@@ -474,7 +510,7 @@ mod tests {
         CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
         crate::select_module(Quota);
         assert_eq!(MODULE.get(), Music);
-        assert!(!crate::refresh_quota(true));
+        assert!(!crate::refresh_quota());
         assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
 
         // Simulate an enabled engine without a window or provider I/O.
@@ -512,5 +548,23 @@ mod tests {
             assert_eq!(window_timer_ms(pace, step, true, false), 101);
             assert_eq!(window_timer_ms(pace, step, false, true), 101);
         }
+    }
+
+    #[test]
+    fn pure_position_samples_leave_unrelated_visible_cards_idle() {
+        use render::ActiveModule::*;
+        let mut c = config::Config { progress_enabled: true, enable_lyrics: true, ..Default::default() };
+        for module in [Todo, Clipboard, Quota, Notifications] {
+            for depth in [0.0, 1.0] {
+                assert!(!timeline_visible(&c, 1.0, depth, module));
+                assert_eq!(lyric_target(&c, 1.0, depth, module), None);
+            }
+            assert!(timeline_visible(&c, 0.0, 0.0, module));
+        }
+        assert!(timeline_visible(&c, 1.0, 0.0, Music));
+        c.progress_enabled = false;
+        assert!(!timeline_visible(&c, 1.0, 0.0, Music));
+        assert!(timeline_visible(&c, 1.0, 1.0, Music));
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Music), Some(true));
     }
 }

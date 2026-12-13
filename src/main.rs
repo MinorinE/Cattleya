@@ -2,6 +2,8 @@
 
 mod audio;
 mod clipboard;
+#[cfg(test)]
+mod startup_tests;
 mod config;
 mod desktop;
 mod frame;
@@ -98,6 +100,10 @@ fn clear_rows<T>(rows: &mut std::rc::Rc<Vec<T>>) {
     }
 }
 
+fn diagnostics_enabled(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.eq([std::ffi::OsString::from("--diagnostics")])
+}
+
 fn init_log() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let path = exe.with_file_name("debug.log");
@@ -110,20 +116,21 @@ fn init_log() -> io::Result<()> {
     };
     let _ = LOG.set(Mutex::new(file));
     std::panic::set_hook(Box::new(|info| {
-        // PanicHookInfo's Display includes file:line:column and the panic message.
-        log(format_args!("PANIC {info}"));
+        if let Some(at) = info.location() {
+            log(format_args!("PANIC {}:{}", at.file(), at.line()));
+        }
     }));
     if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
-    log(format_args!("Starting Cattleya {} PID={} exe={}", updater::TAG, std::process::id(), exe.display()));
+    log(format_args!("Starting Cattleya {} PID={}", updater::TAG, std::process::id()));
     Ok(())
 }
 
 fn main() -> ExitCode {
     if let Some(code) = notifications::cli() { return code; }
     let Ok(backup) = updater::resume() else { return ExitCode::FAILURE };
-    if let Err(error) = init_log() {
-        eprintln!("Cannot initialize debug.log: {error}");
-        return ExitCode::FAILURE;
+    if diagnostics_enabled(std::env::args_os().skip(1)) {
+        // Installation folders are often read-only. Logging is never required.
+        let _ = init_log();
     }
     match unsafe { run(backup) } {
         Ok(()) => {
@@ -260,29 +267,38 @@ pub(crate) fn select_module(requested: ActiveModule) {
         });
     }
     if MODULE.replace(module) != module {
-        if module == ActiveModule::Quota { refresh_quota(false); }
+        QUOTA.with(|slot| {
+            if let Some(engine) = slot.borrow_mut().as_mut() { engine.cancel_pending(); }
+        });
         interaction::list_changed(true);
         interaction::HOVER.set(None);
         sync_audio();
     }
 }
 
-// Only page entry and explicit UI actions reach this function. No timer.
-fn refresh_quota(force: bool) -> bool {
+// Only a clicked tab or tray command enters a task. Wheel navigation and
+// presentation restoration use select_module, which never starts a request.
+pub(crate) fn enter_module(requested: ActiveModule) {
+    select_module(requested);
+    if requested == ActiveModule::Quota && MODULE.get() == requested && refresh_quota() {
+        interaction::list_changed(false);
+    }
+}
+
+fn refresh_quota() -> bool {
     let Some(hwnd) = MAIN_HWND.get() else { return false };
-    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, force)))
+    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd)))
 }
 
 // Saving a profile replaces the entire request generation, even during a fetch.
 // Only apply_modules may create an engine; editing cannot opt a user into quota.
-unsafe fn reload_quota_after_edit(refresh: bool) {
+unsafe fn reload_quota_after_edit() {
     QUOTA.with(|slot| {
         if let Some(engine) = slot.borrow_mut().as_mut() {
-            engine.clear_and_shrink();
+            engine.invalidate_profile();
         }
     });
     runtime::try_update_renderer(render::Renderer::invalidate_quota);
-    if refresh { refresh_quota(true); }
     if MODULE.get() == ActiveModule::Quota {
         interaction::list_changed(true);
         if let Some(hwnd) = MAIN_HWND.get().filter(|_| MORPH.get() > 0.0) {
@@ -442,6 +458,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_SHOWWINDOW if wparam.0 == 0 => {
             runtime::try_update_renderer(render::Renderer::clear_static_cache);
             inline_edit::suspend();
+            return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
@@ -553,12 +570,24 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_APP_MEDIA_UPDATE => {
-            sync_lyrics(hwnd);
-            sync_audio();
-            smtc::log_update(wparam.0 as u64);
-            desktop::update_tray(hwnd);
-            settings::on_media_update();
-            if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
+            use smtc::Change;
+            match smtc::take_update() {
+                Change::None => {}
+                Change::Track | Change::Playback => {
+                    sync_lyrics(hwnd);
+                    sync_audio();
+                    smtc::log_update();
+                    desktop::update_tray(hwnd);
+                    settings::on_media_update();
+                    warn("media redraw", redraw(hwnd));
+                }
+                change => {
+                    // Only acquiring/losing a clock, changing its duration or
+                    // freezing it can affect the lyric lookup key.
+                    if change == Change::Clock { sync_lyrics(hwnd); }
+                    warn("timeline redraw", frame::timeline_changed(hwnd, change));
+                }
+            }
             return LRESULT(0);
         }
         WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }

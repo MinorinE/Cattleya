@@ -196,7 +196,7 @@ pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()>
     if inline_edit::is_open() { return Ok(()); }
     if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
     discard_pointer(hwnd);
-    crate::select_module(module);
+    crate::enter_module(module);
     let _ = SetForegroundWindow(hwnd);
     DEEP.set(true);
     redraw(hwnd)

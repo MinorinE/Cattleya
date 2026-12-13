@@ -311,8 +311,15 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 return Some(LRESULT(0));
             }
             if let Some(ControlHit::Module(module)) = hit {
-                crate::select_module(module);
-                warn("switch module", redraw(hwnd));
+                if module == ActiveModule::Quota {
+                    // A press passing over the tab is not consent to fetch.
+                    let target = ListPress::QuotaEntry(MODULE.get(), LIST.get().revision);
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd { LIST_PRESS.set(Some(target)); }
+                } else {
+                    crate::select_module(module);
+                    warn("switch module", redraw(hwnd));
+                }
                 return Some(LRESULT(0));
             }
             // The tabs remain visible across L2/L3. Under them, neither the
@@ -383,8 +390,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 let (x, y) = mouse_xy(lparam);
                 if press.valid(hwnd, x, y) {
                     let target = match press {
+                        ListPress::QuotaEntry(..) => {
+                            crate::enter_module(ActiveModule::Quota);
+                            warn("enter quota", redraw(hwnd));
+                            return Some(LRESULT(0));
+                        }
                         ListPress::Tab(_, module) => {
-                            crate::select_module(module);
+                            crate::enter_module(module);
                             warn("switch module", redraw(hwnd));
                             return Some(LRESULT(0));
                         }

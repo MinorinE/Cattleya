@@ -252,7 +252,7 @@ pub(super) unsafe fn draw_list(
 ) -> Result<()> {
     use ModuleHit::*;
     let card = view.card.ok_or(windows::Win32::Foundation::E_FAIL)?;
-    let g = &card.layout;
+    let g = card.list().ok_or(windows::Win32::Foundation::E_FAIL)?;
     let shadow = c.bg_alpha == 0;
     let hot = |hit| view.hovered == Some(hit);
     let label = |surf: &mut Surface<'_>, text: &str, r: RectF, em: f32, centered, rgb, alpha| -> Result<f32> {

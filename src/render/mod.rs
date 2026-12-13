@@ -32,7 +32,7 @@ pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring, FOLD_DE
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::modules::{details_visible, CardAction, CardManifest, CardPose, ModuleHit, ModuleView, RowAnchor};
 pub(crate) use self::notifications::{island_badge, notice_back_hit, NotificationHit, NotificationLayout};
-pub(crate) use self::quota::{QuotaHit, QuotaLayout};
+pub(crate) use self::quota::QuotaHit;
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
     hit_test, in_resize_grip, island_effective_scale,
@@ -264,7 +264,11 @@ impl Renderer {
         }
     }
 
-    // Only the low-rate progress timer uses this gate. Configuration, pointer,
+    pub(crate) fn caption_changed(&self, next: &Option<Caption>) -> bool {
+        self.cache.caption.as_ref() != next.as_ref()
+    }
+
+    // Timer ticks and position-only publications share the same pixel gate.
     // spectrum and media changes still invalidate the card immediately.
     pub(crate) fn progress_due(&self, c: &Config, dpi: u32, m: &MediaSnapshot, now: Instant) -> bool {
         let Some(next) = m.timeline.and_then(|t| t.progress_at(now, m.advancing())) else { return true };
@@ -453,6 +457,7 @@ impl Renderer {
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
         let pose = CardManifest::supports(self.animation.module).then_some(CardPose {
             hwnd, dpi, module: self.animation.module, revision: view.revision,
+            quota_epoch: view.quota.map_or(0, |q| q.epoch),
             morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
         });
         if list_key.is_some() && list_key == self.cache.list_key
@@ -791,6 +796,7 @@ mod tests {
                 renderer.animation.deep_t = deep_t;
                 let card = CardManifest::supports(module).then(|| CardManifest::prepare(&c, CardPose {
                     hwnd: HWND::default(), dpi: 120, module, revision: 0, morph: 1.0, depth: deep_t, scale: s,
+                    quota_epoch: 0,
                     size: (size.cx, size.cy),
                 }, ModuleView::default()));
                 unsafe {
