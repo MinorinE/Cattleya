@@ -99,7 +99,7 @@ struct ResizeDrag {
 enum DragTarget {
     // A relative grab point survives a DPI change. No mode is selected until release.
     Card { grip: (f32, f32) },
-    Island { window: RECT, offset: i32 },
+    Island { top: i32, offset: i32 },
 }
 
 #[derive(Clone, Copy)]
@@ -112,8 +112,10 @@ struct CardPress {
 impl CardPress {
     fn new(c: &config::Config, dpi: u32, window: RECT, point: POINT, morph: f32, depth: f32) -> Self {
         let expanded = c.dock_mode.is_free() || morph == 1.0;
-        let target = if !expanded && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
-            DragTarget::Island { window, offset: c.island_offset_x }
+        // Expansion changes click behavior, not docking. Only the explicit
+        // settings/tray switch can take an island off its horizontal rail.
+        let target = if matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
+            DragTarget::Island { top: window.top, offset: c.island_offset_x }
         } else {
             let r = render::card_rect_at(c, morph, depth, render::effective_scale(c, dpi));
             DragTarget::Card { grip: (
@@ -992,12 +994,33 @@ fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
     render::contains(c, MORPH.get(), DEEP_T.get(), s, x, y)
 }
 
+// Settings opens before the preview animates. Reserve the expanded plate
+// and the folded Mini shown on the docking page, not the clear L3 canvas.
+fn mini_preview_rect(c: &config::Config, dpi: u32, work: RECT, depth: f32) -> RECT {
+    let s = render::effective_scale(c, dpi);
+    let saved = saved_origin(c, dpi);
+    let bounds = |m, d| {
+        let p = dock_origin(c, s, work, saved, m, d);
+        let r = render::card_rect_at(c, m, d, s);
+        RECT { left: p.x + r.left, top: p.y + r.top, right: p.x + r.right, bottom: p.y + r.bottom }
+    };
+    let open = bounds(1.0, depth);
+    let folded = bounds(0.0, 0.0);
+    RECT {
+        left: open.left.min(folded.left), top: open.top.min(folded.top),
+        right: open.right.max(folded.right), bottom: open.bottom.max(folded.bottom),
+    }
+}
+
 pub(crate) unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
-    let mut bounds = RECT::default();
-    GetWindowRect(main, &mut bounds)?;
     let dpi = GetDpiForWindow(main);
     if dpi == 0 { return Err(Error::from_win32()); }
     let c = frame_config();
+    if c.dock_mode.is_mini() {
+        return Ok(mini_preview_rect(&c, dpi, monitor_bounds(main)?.rcWork, DEEP_T.get()));
+    }
+    let mut bounds = RECT::default();
+    GetWindowRect(main, &mut bounds)?;
     let local = render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi));
     Ok(RECT {
         left: bounds.left.saturating_add(local.left),
@@ -1257,11 +1280,17 @@ fn drag_dock_origin(r: RECT, work: RECT, cursor: POINT, grip: (f32, f32)) -> POI
 }
 
 fn island_drag(
-    c: &config::Config, monitor: &MONITORINFO, dpi: u32, window: RECT, dx: i32,
-) -> (POINT, i32) {
-    let (base, lo, hi) = island_axis(c, monitor, render::effective_scale(c, dpi), 0.0, 0.0);
-    let x = window.left.saturating_add(dx).clamp(lo, hi);
-    (POINT { x, y: window.top }, saved_axis(x - base, lo - base, hi - base, dpi))
+    c: &config::Config, monitor: &MONITORINFO, dpi: u32, offset: i32, dx: i32, morph: f32, depth: f32,
+) -> (i32, i32) {
+    // An expanded card near an edge may have been pushed inward. Apply the
+    // delta to the original pill, never persist that temporary displacement.
+    let s = render::effective_scale(c, dpi);
+    let (base, lo, hi) = island_axis(c, monitor, s, 0.0, 0.0);
+    let start = base.saturating_add(physical(offset, dpi)).clamp(lo, hi);
+    let x = start.saturating_add(dx).clamp(lo, hi);
+    let saved = if x == start { offset } else { saved_axis(x - base, lo - base, hi - base, dpi) };
+    let (_, left, right) = island_axis(c, monitor, s, morph, depth);
+    (x.clamp(left, right), saved)
 }
 
 unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
@@ -1281,13 +1310,14 @@ unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
     // The hot path only moves the existing layered window. In particular, no
     // snap, dock-mode mutation, file I/O or forced transition to a Mini here.
     let p = match press.target {
-        DragTarget::Island { window, .. } => {
+        DragTarget::Island { top, offset } => {
             let monitor = monitor_bounds(hwnd)?;
             CONFIG.with(|slot| {
                 let mut c = slot.borrow_mut();
-                let (p, offset) = island_drag(&c, &monitor, dpi, window, cursor.x.saturating_sub(press.origin.x));
-                c.island_offset_x = offset;
-                p
+                let dx = cursor.x.saturating_sub(press.origin.x);
+                let (x, saved) = island_drag(&c, &monitor, dpi, offset, dx, MORPH.get(), DEEP_T.get());
+                c.island_offset_x = saved;
+                POINT { x, y: top }
             })
         }
         DragTarget::Card { grip } => {
@@ -1314,11 +1344,13 @@ unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<(
     ReleaseCapture()?;
     match action {
         Release::Drop => match press.target {
-            DragTarget::Island { .. } => {
-                let offset = CONFIG.with(|slot| slot.borrow().island_offset_x);
-                config::update_keys(&[("island_offset_x", &offset.to_string())]);
-                DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
-                settings::sync_external();
+            DragTarget::Island { offset, .. } => {
+                let saved = CONFIG.with(|slot| slot.borrow().island_offset_x);
+                if saved != offset {
+                    config::update_keys(&[("island_offset_x", &saved.to_string())]);
+                    settings::sync_external();
+                }
+                DOCK.with(|slot| slot.borrow_mut().wait_for_leave = !press.expanded);
             }
             DragTarget::Card { .. } => {
                 REFRESH_HZ.set(refresh_hz(hwnd));
@@ -1806,7 +1838,9 @@ mod peek_tests {
         let limit = SIZE { cx: 4, cy: 6 };
         let window = RECT { left: 500, top: 160, ..Default::default() };
         for dock_mode in [Island, IslandTop, Strip, MiniLeft, MiniRight] {
-            let c = config::Config { dock_mode, ..Default::default() };
+            let mut c = config::Config { dock_mode, ..Default::default() };
+            let (base, _, _) = island_axis(&c, &monitor, 1.0, 0.0, 0.0);
+            c.island_offset_x = window.left - base;
             CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
             let r = render::card_rect(&c, 0.0, 1.0);
             let center = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
@@ -1822,12 +1856,11 @@ mod peek_tests {
                 assert_eq!(frame_config().dock_mode, dock_mode);
                 if !dragging { continue; }
                 match press.target {
-                    DragTarget::Island { window, .. } => {
+                    DragTarget::Island { top, offset } => {
                         assert!(matches!(dock_mode, Island | IslandTop));
-                        let (p, offset) = island_drag(&c, &monitor, 96, window, dx);
-                        let (base, _, _) = island_axis(&c, &monitor, 1.0, 0.0, 0.0);
-                        assert_eq!((p.x, p.y), (window.left + dx, window.top));
-                        assert_eq!(base + offset, p.x);
+                        let (x, saved) = island_drag(&c, &monitor, 96, offset, dx, 0.0, 0.0);
+                        assert_eq!((x, top), (window.left + dx, window.top));
+                        assert_eq!(base + saved, x);
                     }
                     DragTarget::Card { grip } => {
                         assert!(matches!(dock_mode, Strip | MiniLeft | MiniRight));
@@ -1857,7 +1890,8 @@ mod peek_tests {
                 let point = POINT { x: r.left + 50, y: r.top + 50 };
                 assert!(render::hit_test(&c, 96, 1.0, d, ActiveModule::Music, point.x, point.y).is_none());
                 let press = CardPress::new(&c, 96, RECT::default(), point, 1.0, d);
-                assert!(matches!(press.target, DragTarget::Card { .. }));
+                assert_eq!(matches!(press.target, DragTarget::Island { .. }),
+                    matches!(dock_mode, DockMode::Island | DockMode::IslandTop));
                 CARD_PRESS.set(Some(press));
                 assert_eq!(held_level(), Some(true));
                 for (dx, dy) in [(6, 0), (0, -4)] {
@@ -1881,6 +1915,50 @@ mod peek_tests {
         assert_eq!(held_level(), Some(true));
         DEEP_T.set(0.0);
         assert_eq!(held_level(), None);
+    }
+
+    #[test]
+    fn expanded_islands_only_slide_even_after_a_vertical_or_large_drag() {
+        let work = RECT { left: -1920, top: -144, right: 0, bottom: 900 };
+        let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+        for dock_mode in [DockMode::Island, DockMode::IslandTop] {
+            let mut c = config::Config { dock_mode, enable_todo: true, ..Default::default() };
+            for depth in [0.0, 1.0] {
+                let (base, lo, hi) = island_axis(&c, &monitor, 1.0, 1.0, depth);
+                let window = RECT { left: -1120, top: if dock_mode == DockMode::IslandTop { work.top } else { 320 },
+                    ..Default::default() };
+                c.island_offset_x = window.left - base;
+                let press = CardPress::new(&c, 96, window, POINT { x: 48, y: 56 }, 1.0, depth);
+                let DragTarget::Island { top, offset } = press.target else { panic!("island detached") };
+                assert_eq!(top, window.top);
+                for (dx, dy) in [(4, 0), (0, 4), (-5, 100), (4000, 600), (-4000, -600)] {
+                    let cursor = POINT { x: press.origin.x + dx, y: press.origin.y + dy };
+                    assert_eq!(press.release(press.dragged(cursor, SIZE { cx: 3, cy: 3 }, false)), Release::Drop);
+                    let (x, saved) = island_drag(&c, &monitor, 96, offset, dx, 1.0, depth);
+                    assert_eq!(x, (window.left + dx).clamp(lo, hi));
+                    assert_eq!((base + saved).clamp(lo, hi), x);
+                    if dx == 0 { assert_eq!(saved, offset); }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn expanded_edge_fit_is_not_saved_as_a_pill_move() {
+        let work = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+        let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+        for dock_mode in [DockMode::Island, DockMode::IslandTop] {
+            let c = config::Config { dock_mode, ..Default::default() };
+            let s = render::effective_scale(&c, 144);
+            let (base, _, pill_max) = island_axis(&c, &monitor, s, 0.0, 0.0);
+            let (_, _, card_max) = island_axis(&c, &monitor, s, 1.0, 1.0);
+            assert!(pill_max > card_max);
+            let offset = saved_axis(pill_max - base, 0, pill_max - base, 144);
+            let (x, saved) = island_drag(&c, &monitor, 144, offset, 0, 1.0, 1.0);
+            assert_eq!((x, saved), (card_max, offset));
+            let (_, nudged) = island_drag(&c, &monitor, 144, offset, -6, 1.0, 1.0);
+            assert!(physical(nudged, 144).abs_diff(pill_max - base - 6) <= 1);
+        }
     }
 
     #[test]
@@ -1946,6 +2024,29 @@ mod peek_tests {
             let r = render::card_rect_at(&c, 1.0, d, 1.0);
             assert_eq!((p.x + r.right, p.y + r.bottom), (work.right, work.bottom));
             if d == 0.0 { assert_eq!(p, saved); }
+        }
+    }
+
+    #[test]
+    fn mini_settings_avoid_both_the_preview_and_docking_page() {
+        let work = RECT { left: -2560, top: -144, right: 0, bottom: 1296 };
+        for dock_mode in [DockMode::MiniLeft, DockMode::MiniRight] {
+            for y in [-300, 300, 960] {
+                let c = config::Config { dock_mode, y, enable_todo: true, ..Default::default() };
+                let area = mini_preview_rect(&c, 144, work, 0.0);
+                let size = SIZE { cx: 1140, cy: 750 };
+                let stale = POINT { x: if dock_mode == DockMode::MiniLeft { work.left + 66 } else { -1206 },
+                    y: area.top };
+                for saved in [None, Some(stale)] {
+                    let p = settings_origin(area, work, size, 144, saved);
+                    for m in [0.0, 1.0] {
+                        let origin = dock_origin(&c, 1.5, work, saved_origin(&c, 144), m, 0.0);
+                        let plate = render::card_rect(&c, m, 1.5);
+                        assert!(p.x >= origin.x + plate.right || p.x + size.cx <= origin.x + plate.left
+                            || p.y >= origin.y + plate.bottom || p.y + size.cy <= origin.y + plate.top);
+                    }
+                }
+            }
         }
     }
 
