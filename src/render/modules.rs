@@ -544,9 +544,15 @@ impl Cache {
                 (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
                 (next, &fonts.artist, 18.0, 11.5, t.mut_fg, 0.58),
             ];
-            for (slot, (line, fmt, pitch, em, rgb, alpha)) in self.lyric_masks.iter_mut().zip(rows) {
+            for (i, (slot, (line, fmt, pitch, em, rgb, alpha))) in self.lyric_masks.iter_mut().zip(rows).enumerate() {
                 let Some(text) = line else { continue };
                 let band = RectF { top, bottom: top + pitch * s, ..g.lyrics };
+                let left = center(band).0 - width * 0.5;
+                if i == 0 && self.karaoke.place(&self.caption, surf, write, fmt,
+                    RectF { left, right: left + width, ..band }, em * s, true, self.caption_alpha)? {
+                    top = band.bottom;
+                    continue;
+                }
                 // The cache is cleared on every line/font change. Only a
                 // geometry change can require re-shaping during the fade.
                 if !slot.as_ref().is_some_and(|(w, scale, _)| *w == width && *scale == s) {

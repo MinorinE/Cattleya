@@ -10,7 +10,7 @@ pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Opt
     }
     static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
     Some(SAMPLE.get_or_init(|| MediaSnapshot {
-        track_id: 0, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
+        track_id: 0, ncm_id: None, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
         title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
         cover_bytes: [].as_slice().into(), cover_hash: 0,
     }))

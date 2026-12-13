@@ -49,9 +49,25 @@ fn caption_for<T>(
 
 fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> Option<bool> {
     if !c.enable_lyrics { return None; }
-    if depth >= 0.5 && module == render::ActiveModule::Music { return Some(true); }
+    if module == render::ActiveModule::Music && morph > 0.60 { return Some(depth >= 0.5); }
     (c.lyrics_in_island && morph < 0.30
         && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
+}
+
+pub(crate) const KARAOKE_PERIOD: Duration = Duration::from_nanos(33_333_334);
+
+pub(crate) fn hold_pixel(elapsed: Duration, delta: f32) -> bool {
+    elapsed < KARAOKE_PERIOD || delta.abs() < 1.0
+}
+
+pub(crate) fn karaoke_time(c: &config::Config, caption: &Option<crate::lyrics::Caption>,
+    media: Option<&smtc::MediaSnapshot>, now: Instant) -> Option<(Instant, i64)> {
+    if !c.karaoke_lyrics { return None; }
+    let crate::lyrics::Caption::Line { line, .. } = caption.as_ref()? else { return None };
+    if line.words.is_empty() { return None; }
+    let t = media.filter(|m| m.advancing())?.timeline?;
+    let pos = t.position_ms.saturating_add(now.saturating_duration_since(t.captured_at).as_millis() as i64);
+    (pos < t.end_ms).then(|| (now, pos.saturating_sub(t.start_ms)))
 }
 
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
@@ -94,7 +110,6 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
     // All discrete UI events share the earliest deadline.
     let list = if notice.is_none() { interaction::list_deadline() } else { None };
     let deadline = deadline.into_iter().chain(list).chain(change).min();
-    sync_dock_timer(hwnd, deadline)?;
     RENDERER.with(|slot| -> Result<()> {
         // WIC/COM and Win32 can dispatch another window message during a frame.
         let Ok(mut state) = slot.try_borrow_mut() else {
@@ -117,10 +132,11 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             if PAINT_AGAIN.get() || interaction::is_dragging() || interaction::settling() {
                 renderer.presented = None;
             }
-            if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
-                let end = arm_mini_peek(renderer);
-                if end.is_some() { sync_dock_timer(hwnd, deadline.into_iter().chain(end).min())?; }
-            }
+            let peek_end = if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
+                arm_mini_peek(renderer)
+            } else { None };
+            let pixel = renderer.lyric_deadline().filter(|_| frame.is_ok() && !FULLSCREEN_HIDDEN.get());
+            sync_dock_timer(hwnd, deadline.into_iter().chain(peek_end).chain(pixel).min())?;
             let previous_morph = MORPH.replace(renderer.morph());
             DEEP_T.set(renderer.deep_t());
             if !show_main && renderer.morph() == 0.0 && notice.is_none() {
@@ -432,7 +448,7 @@ mod tests {
         for mode in [Island, IslandTop] {
             c.dock_mode = mode;
             assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
-            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), None);
+            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), Some(false));
             assert_eq!(lyric_target(&c, 1.0, 1.0, Clipboard), None);
         }
         c.lyrics_in_island = false;

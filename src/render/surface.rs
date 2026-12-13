@@ -274,6 +274,12 @@ impl<'a> Surface<'a> {
             scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
     }
 
+    pub(super) fn overlay(&self, band: RectF, alpha: f32) -> (RectF, RectF, f32) {
+        let r = self.clip;
+        (self.xform_rect(band), rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
+            self.opacity * alpha)
+    }
+
     pub(super) fn pixels(&self) -> &[u32] {
         self.pixels
     }

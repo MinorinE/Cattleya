@@ -2,6 +2,7 @@ mod animation;
 mod cache;
 mod card;
 mod cover;
+mod karaoke;
 mod layout;
 mod mini;
 mod modules;
@@ -16,6 +17,7 @@ use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
 use crate::lyrics::Caption;
 use std::time::Instant;
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory2, DWRITE_FACTORY_TYPE_SHARED};
@@ -87,6 +89,7 @@ struct LabelMask {
 struct Cache {
     module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
     quota_masks: quota::QuotaMasks,
+    karaoke: karaoke::Karaoke,
     caption: Option<Caption>,
     caption_start: Option<Instant>,
     caption_alpha: f32,
@@ -109,6 +112,7 @@ struct Cache {
 impl Cache {
     fn update_caption(&mut self, caption: Option<Caption>, now: Instant) -> bool {
         if self.caption != caption {
+            self.karaoke = Default::default();
             self.caption = caption;
             self.caption_start = matches!(self.caption, Some(Caption::Line { .. })).then_some(now);
             self.lyric_masks = Default::default();
@@ -126,6 +130,7 @@ impl Cache {
     }
 
     fn clear_text(&mut self) {
+        self.karaoke = Default::default();
         self.lyric_masks = Default::default();
         self.module_labels = Default::default();
         self.quota_masks = Default::default();
@@ -244,6 +249,7 @@ impl Renderer {
 
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.cache.update_caption(None, Instant::now());
         self.mini.stop(Instant::now());
         self.mini_stamp = None;
         self.cache.fade = None;
@@ -262,6 +268,10 @@ impl Renderer {
             }
             _ => {}
         }
+    }
+
+    pub(crate) fn lyric_deadline(&self) -> Option<Instant> {
+        self.cache.karaoke.next
     }
 
     pub(crate) fn caption_changed(&self, next: &Option<Caption>) -> bool {
@@ -452,6 +462,14 @@ impl Renderer {
             c,
             scale,
         )?;
+        let time = crate::frame::karaoke_time(c, &self.cache.caption, media, now)
+            .filter(|_| IsWindowVisible(hwnd).as_bool() && crate::interaction::seek_preview(media).is_none());
+        if self.cache.karaoke.time.is_some() != time.is_some() {
+            self.cache.clear_static_base();
+            self.cache.karaoke = Default::default();
+        }
+        self.cache.karaoke.time = time;
+        self.cache.karaoke.next = None;
         let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
             && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.value)
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
@@ -488,6 +506,9 @@ impl Renderer {
             } else {
                 self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
             }
+        }
+        if time.is_some() {
+            self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
         let origin = if landing.is_some() {
             landing
@@ -562,12 +583,14 @@ mod tests {
                 let plan = CardManifest::sample(c, ActiveModule::Music, s, level, level, view);
                 r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
                     &r.animation, &r.write, view, &plan)?;
+                surface.reset_transform();
+                r.cache.karaoke.draw(&mut surface, &ThemePalette::preset(c.theme))?;
             }
             Ok(surface.pixels().to_vec())
         };
         let line = Some(Caption::Line {
             line: crate::lyrics::LyricLine {
-                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()),
+                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()), ..Default::default()
             },
             next: Some("Next verse".into()),
         });
@@ -602,6 +625,20 @@ mod tests {
         assert!(r.cache.lyric_masks.iter().all(Option::is_some));
         c.lyrics_translation = false;
         assert!(draw(&mut r, &c, 1.0)? != bilingual);
+        if let Some(Caption::Line { line, .. }) = &mut r.cache.caption {
+            line.words = vec![crate::lyrics::Word {
+                start_ms: 1200, end_ms: 2200, byte_start: 0, byte_end: line.text.len(),
+            }].into();
+        }
+        c.karaoke_lyrics = true;
+        for level in [1.0, 0.0] {
+            r.cache.karaoke.time = Some((at, 1200));
+            let baseline = draw(&mut r, &c, level)?;
+            assert!(r.lyric_deadline().is_some());
+            r.cache.karaoke.time = Some((at + Duration::from_millis(500), 1700));
+            assert!(draw(&mut r, &c, level)? != baseline);
+            r.cache.karaoke = Default::default();
+        }
         c.enable_lyrics = false;
         r.release_modules();
         assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());

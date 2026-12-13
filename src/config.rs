@@ -338,10 +338,11 @@ macro_rules! config_fields {
         notifications_wpn_db: bool = false, value => (NotificationsWpnDb, "读取 Windows 通知库（实验）", 2, Switch, 27);
         notifications_show_body: bool = false, value => (NotificationsShowBody, "显示提醒详情", 2, Switch, 28);
 
-        "\n# 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）\n"
+        "\n# 同步歌词（优先用歌曲 ID 查询 AMLL 和网易云，回退至 LRCLIB）\n"
         enable_lyrics: bool = false, value => (EnableLyrics, "同步歌词", 2, Switch, 29);
         lyrics_in_island: bool = true, value => (LyricsInIsland, "灵动岛歌词", 2, Switch, 30);
         lyrics_translation: bool = true, value => (LyricsTranslation, "歌词译文", 2, Switch, 31);
+        karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 53);
 
         "\n# 设置窗界面状态（坐标留空表示居中）\n"
         settings_w: i32 = 760, (limit, MIN_SETTINGS_WIDTH, 3840);
@@ -523,6 +524,7 @@ impl Config {
         self.enable_lyrics = other.enable_lyrics;
         self.lyrics_in_island = other.lyrics_in_island;
         self.lyrics_translation = other.lyrics_translation;
+        self.karaoke_lyrics = other.karaoke_lyrics;
     }
 
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
@@ -744,6 +746,7 @@ mod tests {
             c.notifications_show_body = true;
             c.enable_lyrics = true;
             c.lyrics_in_island = false;
+            c.karaoke_lyrics = true;
             c.netease_cdp_port = 9223;
             c.cjk_font_family = "Yu Gothic UI".into();
             c.favorite_hotkey = "Ctrl+Shift+F9".into();
@@ -771,7 +774,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 58);
+        assert_eq!(keys(&template).len(), 59);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

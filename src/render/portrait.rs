@@ -138,12 +138,8 @@ impl Cache {
             draw_favorite(surf, c, tokens, media, fonts, a, music.transform, area);
         }
 
-        let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
-        self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;
-        if let Some(artist) = &self.artist {
-            let clip = area(12.0, 216.0, 180.0, 234.0);
-            surf.draw_card_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha, c.bg_alpha == 0);
-        }
+        self.draw_artist(surf, c, tokens, media, fonts, write,
+            area(12.0, 216.0, 180.0, 234.0), ARTIST_SIZE * s, a.text_alpha)?;
 
         if include_dynamic {
             draw_progress(surf, tokens, s, a, music.track);

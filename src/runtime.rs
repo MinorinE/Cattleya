@@ -155,7 +155,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     let (changed, closing, start_lyrics, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
-            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
+            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics);
         let notification_options = |v: &config::Config|
             (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
         let reset_notifications = notification_options(&shown) != notification_options(c);
@@ -188,6 +188,11 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         });
     } else {
         stop_quota();
+    }
+    if start_lyrics || !c.enable_lyrics && LYRICS.with(|slot| slot.borrow().is_some()) {
+        WORKER.with(|slot| {
+            if let Some(worker) = slot.borrow().as_ref() { worker.configure(c); }
+        });
     }
     if !c.enable_lyrics { stop_lyrics(); }
     if start_lyrics { sync_lyrics(hwnd); }

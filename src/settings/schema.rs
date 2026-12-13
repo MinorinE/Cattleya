@@ -139,7 +139,7 @@ impl Key {
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
-            LyricsInIsland | LyricsTranslation => !c.enable_lyrics,
+            LyricsInIsland | LyricsTranslation | KaraokeLyrics => !c.enable_lyrics,
             ClipboardLimit => !c.enable_clipboard,
             NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 53);
+        assert_eq!(ROWS.len(), 54);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();

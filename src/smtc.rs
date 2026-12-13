@@ -276,6 +276,7 @@ impl PlaybackOrder {
 
 #[derive(Clone)]
 pub(crate) struct MediaSnapshot {
+    pub(crate) ncm_id: Option<u64>,
     pub(crate) track_id: u64,
     pub(crate) liked: Option<bool>,
     pub(crate) order: PlaybackOrder,
@@ -304,6 +305,7 @@ struct Sources {
     preferred: String,
     fallback: bool,
     use_log: bool,
+    lyrics: bool,
     port: u16,
     hotkey: String,
 }
@@ -314,6 +316,7 @@ impl From<&Config> for Sources {
             preferred: c.preferred_app.as_deref().unwrap_or("").trim().to_lowercase(),
             fallback: c.fallback_any_player,
             use_log: c.netease_log_progress,
+            lyrics: c.enable_lyrics,
             port: c.netease_cdp_port,
             hotkey: c.favorite_hotkey.clone(),
         }
@@ -405,16 +408,22 @@ impl NetEase {
         if !media.is_cloudmusic() { return; }
         let now = Instant::now();
         let playing = media.status == "Playing";
-        if use_log(media, cfg) {
+        let fallback = use_log(media, cfg);
+        if fallback || (cfg.use_log && cfg.lyrics) {
             if !playing {
                 self.log_due = None;
             } else if self.log_due.map_or(external, |at| now >= at) {
                 self.log_due = self.log.poll().then(|| now + LOG_INTERVAL);
             }
             if let Some(mut t) = self.log.match_timeline(&media.title, &media.artist, playing) {
-                t.track_id = media.track_id;
-                t.frozen = !playing || !self.log.advancing();
-                media.timeline = Some(t);
+                media.ncm_id = Some(t.track_id);
+                if fallback {
+                    t.track_id = media.track_id;
+                    t.frozen = !playing || !self.log.advancing();
+                    media.timeline = Some(t);
+                } else {
+                    self.log_due = None;
+                }
             }
         } else {
             self.log_due = None;
@@ -919,7 +928,7 @@ fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapsho
     };
     let state = status(session)?;
     Ok(MediaSnapshot {
-        track_id, liked: None,
+        track_id, ncm_id: None, liked: None,
         order: PlaybackOrder::read(session).unwrap_or_default(),
         timeline: timeline(session, state == Status::Playing, track_id).ok(),
         app: session.SourceAppUserModelId()?.to_string_lossy(),
@@ -989,7 +998,7 @@ mod tests {
     }
     fn player(app: &str) -> MediaSnapshot {
         MediaSnapshot {
-            track_id: 19, liked: None, order: PlaybackOrder::default(), timeline: None,
+            track_id: 19, ncm_id: None, liked: None, order: PlaybackOrder::default(), timeline: None,
             app: app.into(), status: "Playing", title: "A".into(), artist: "B".into(),
             album: String::new(), cover_bytes: Arc::from([]), cover_hash: 0,
         }

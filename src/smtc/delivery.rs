@@ -41,7 +41,7 @@ impl Inbox {
             let span = t.end_ms.saturating_sub(t.start_ms);
             (t.track_id, t.start_ms, span.saturating_add(500) / 1000, t.frozen)
         };
-        if a.timeline.map(shape) != b.timeline.map(shape) { return Change::Clock; }
+        if a.ncm_id != b.ncm_id || a.timeline.map(shape) != b.timeline.map(shape) { return Change::Clock; }
         let (Some(old), Some(new)) = (a.timeline, b.timeline) else { return Change::None; };
         if seek { return Change::Seek; }
         if old.position_ms == new.position_ms { return Change::None; }
@@ -103,7 +103,7 @@ mod tests {
 
     fn song(now: Instant, pos: i64) -> MediaSnapshot {
         MediaSnapshot {
-            track_id: 8, app: "player".into(), title: "synthetic".into(), artist: String::new(),
+            track_id: 8, ncm_id: None, app: "player".into(), title: "synthetic".into(), artist: String::new(),
             album: String::new(), status: "Playing", cover_hash: 0, cover_bytes: Arc::from([]),
             order: Default::default(), liked: None,
             timeline: Some(TimelineSnapshot { track_id: 8, start_ms: 0, end_ms: 200_000,

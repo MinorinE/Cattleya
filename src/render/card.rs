@@ -140,6 +140,7 @@ impl Cache {
         include_controls: bool,
         apply_mask: bool,
     ) -> Result<()> {
+        self.karaoke.placement = None;
         surf.clear();
         surf.set_opacity(1.0);
         surf.reset_transform();
@@ -183,7 +184,11 @@ impl Cache {
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
             let em = if line.is_some() { title_size.clamp(12.0, 14.0) }
                 else { title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 }) };
-            island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
+            if self.karaoke.time.is_some() && view.notification_badge.is_none() {
+                self.island_title = None;
+            } else {
+                island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
+            }
             if let Some(name) = artist {
                 island_line(&mut self.island_artist, write, &fonts.artist, name, width, 10.0 * island_s)?;
             } else {
@@ -239,6 +244,17 @@ impl Cache {
                 if let Some((shape, frame)) = mini_cover.as_ref().zip(a.mini) {
                     shape.details(surf, c, tokens, frame, ac);
                 } else if island {
+                    if self.island_title.is_none() {
+                        let left = anchor.0 + ISLAND_TEXT_GAP * island_s;
+                        let width = (island_width(c) - ISLAND_INSET - ISLAND_COVER - ISLAND_TEXT_GAP
+                            - island_text_inset(media.is_some())) * island_s;
+                        let em = if portrait { portrait::TITLE_SIZE } else { c.title_size }.clamp(12.0, 14.0) * island_s;
+                        let y = (anchor.1 - 0.65 * em).round();
+                        surf.set_clip(rect(left, y, plate.right - island_text_inset(media.is_some()) * island_s, plate.bottom));
+                        self.karaoke.place(&self.caption, surf, write, &fonts.title,
+                            rect(left, y, left + width, y + 1.30 * em), em, false, ac * a.text_alpha * self.caption_alpha)?;
+                        surf.set_clip(plate);
+                    }
                     self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, plate.right, anchor);
                 }
             }
@@ -456,18 +472,8 @@ impl Cache {
         }
         let artist_w = (title_right - left).max(0.0);
         if artist_w > 0.0 && artist_h > 0.0 {
-            self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;
-            if let Some(a_mask) = &self.artist {
-                surf.draw_card_mask(
-                    &a_mask.mask,
-                    left,
-                    artist_top,
-                    rect(left, artist_top, title_right, artist_bottom),
-                    tokens.mut_fg,
-                    a.text_alpha,
-                    c.bg_alpha == 0,
-                );
-            }
+            self.draw_artist(surf, c, tokens, media, fonts, write,
+                rect(left, artist_top, title_right, artist_bottom), c.artist_size * s, a.text_alpha)?;
         }
         if let Some(title) = &self.title {
             surf.draw_card_mask(

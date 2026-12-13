@@ -483,7 +483,7 @@ mod tests {
     fn strip_follows_timeline_and_sleeps_when_not_advancing() {
         let now = Instant::now();
         let mut media = MediaSnapshot {
-            track_id: 1, liked: None,
+            track_id: 1, ncm_id: None, liked: None,
             timeline: Some(crate::smtc::TimelineSnapshot {
                 frozen: false,
                 track_id: 1, start_ms: 500, position_ms: 1000, end_ms: 2500, captured_at: now,
