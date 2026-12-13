@@ -122,7 +122,7 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
                 let top = render::module_content_top(&c, 1.0, d, s) as i32;
                 let x = (r.left + r.right) / 2;
                 let body = POINT { x, y: top };
-                let header = POINT { x, y: top - 1 };
+                let header = POINT { x, y: r.top + (17.0 * s) as i32 };
                 for module in [Music, Todo, Clipboard] {
                     let card = CardManifest::supports(module).then(|| plan(&c, module, s, d, ModuleView::default()));
                     let route = |p| wheel_region(&c, s, 1.0, deep, d, module, p, card.as_ref());
@@ -130,14 +130,41 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
                     assert_eq!(route(POINT { x: r.right, y: top }), None);
                     assert_eq!(wheel_region(&c, s, 0.89, deep, d, module, body, card.as_ref()), None);
                     if module != Music {
-                        assert_eq!(route(body), Some(List));
+                        let expected = render::details_visible(d).then_some(List);
+                        assert_eq!(route(body), expected);
                         let mut state = ListState::default();
                         assert!(!state.scroll_by(-120, 0));
-                        assert_eq!(route(body), Some(List));
+                        assert_eq!(route(body), expected);
                     } else {
                         assert_eq!(route(body), Some(Pages));
                     }
                 }
+            }
+        }
+    }
+}
+
+#[test]
+fn explicit_nav_only_includes_painted_tabs_and_their_gaps() {
+    use WheelRegion::*;
+    for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
+        let c = config::Config { enable_todo: module == ActiveModule::Todo,
+            enable_clipboard: module == ActiveModule::Clipboard, ..Default::default() };
+        for depth in [0.0, 1.0] {
+            for s in [0.75, 1.0, 1.5] {
+                let card = plan(&c, module, s, depth, ModuleView::default());
+                let r = render::card_rect_at(&c, 1.0, depth, s);
+                let route = |x, y| wheel_region(&c, s, 1.0, depth > 0.5, depth, module, POINT { x, y }, Some(&card));
+                let x = (r.left + r.right) / 2;
+                let y = r.top + (17.0 * s) as i32;
+                assert_eq!(card.tab_at(x, y), None);
+                assert_eq!(route(x, y), Some(Pages));
+                assert_eq!(route(x + (29.0 * s) as i32, y), Some(Pages));
+                assert_eq!(route(r.left + (38.0 * s) as i32, y), None);
+                assert_eq!(route(r.right - (38.0 * s) as i32, y), None);
+                assert_eq!(route(x, r.top + 1), None);
+                assert_eq!(route(x, r.top + (30.0 * s).round() as i32 - 1), None);
+                assert_eq!(route(x, r.bottom - 2), Some(List));
             }
         }
     }

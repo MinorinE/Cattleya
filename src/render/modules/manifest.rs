@@ -73,6 +73,7 @@ impl CardAction {
 pub(crate) struct CardManifest {
     pub(crate) pose: CardPose,
     pub(crate) tabs: Vec<(ActiveModule, RectF)>,
+    navigation: Option<RectF>,
     pub(super) layout: ModuleLayout,
     field: Option<RECT>,
 }
@@ -86,8 +87,11 @@ impl CardManifest {
         let CardPose { scale, morph, depth, module, .. } = pose;
         let card = card_rect_at(c, morph, depth, scale);
         let layout = ModuleLayout::for_card(c, card, scale, morph, depth, module, view);
+        let tabs: Vec<_> = module_tabs(c, card, scale).collect();
+        let navigation = tabs.first().zip(tabs.last()).map(|((_, first), (_, last))|
+            RectF { right: last.right, ..*first });
         Self {
-            pose, tabs: module_tabs(c, card, scale).collect(),
+            pose, tabs, navigation,
             field: layout.input_rect(), layout,
         }
     }
@@ -98,6 +102,10 @@ impl CardManifest {
 
     pub(crate) fn tab_at(&self, x: i32, y: i32) -> Option<ActiveModule> {
         self.tabs.iter().find(|(_, r)| inside(*r, x, y)).map(|(module, _)| *module)
+    }
+
+    pub(crate) fn in_navigation(&self, x: i32, y: i32) -> bool {
+        self.navigation.is_some_and(|band| inside(band, x, y))
     }
 
     pub(crate) fn in_body(&self, x: i32, y: i32) -> bool {

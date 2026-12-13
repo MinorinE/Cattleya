@@ -31,7 +31,10 @@ fn wheel_region(
     if CardManifest::supports(module) {
         // Both quick and deep content own even the final detent. Only the
         // visible navigation band above the body is a page switch.
-        return Some(if card?.in_body(p.x, p.y) { WheelRegion::List } else { WheelRegion::Pages });
+        let card = card?;
+        if card.in_navigation(p.x, p.y) { return Some(WheelRegion::Pages); }
+        return (card.in_body(p.x, p.y) && render::details_visible(card.pose.depth))
+            .then_some(WheelRegion::List);
     }
     // Treat the complete header band (including gaps between tabs) as a pager.
     // Quota and notifications have toolbars. Only their actual lists own detents,
