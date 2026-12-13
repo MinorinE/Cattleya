@@ -168,8 +168,9 @@ fn parse_ttml(mut xml: &str) -> Option<Lines> {
             role = parent;
             if let Some(mut word) = word {
                 word.byte_end = text.len();
-                if word.byte_end > word.byte_start {
-                    if words.last().is_some_and(|prev: &Word| prev.byte_end > word.byte_start) { return None; }
+                // In nested timed spans the inner timings are more precise.
+                if word.byte_end > word.byte_start
+                    && words.last().is_none_or(|prev: &Word| prev.byte_end <= word.byte_start) {
                     words.push(word);
                 }
             }
@@ -354,6 +355,10 @@ impl Lyrics {
         self.result.as_ref()?.as_deref().ok()
     }
 
+    pub(crate) fn timed(&self) -> Option<bool> {
+        self.lines().map(has_words)
+    }
+
     pub(crate) fn current_line(&self, pos_ms: i64) -> Option<LyricLine> {
         let lines = self.lines()?;
         let i = lines.partition_point(|l| l.at_ms <= pos_ms);
@@ -490,7 +495,8 @@ impl Mailbox {
             let mut state = self.lock();
             if state.stopped || generation != state.generation { continue; }
             let category = match &result {
-                Ok(_) => "ready",
+                Ok(lines) if has_words(lines) => "ready_words",
+                Ok(_) => "ready_lines",
                 Err(Miss::NoMatch) => "no_synced_match",
                 Err(Miss::Temporary) => "temporary_failure",
             };
@@ -504,15 +510,66 @@ impl Mailbox {
     }
 }
 
-fn netease_lrc(body: &str) -> Option<Lines> {
+// NCM YRC stores absolute milliseconds and durations, including a third
+// per-word field. Parentheses in the lyrics are not necessarily time tags.
+fn yrc_line(row: &str) -> Option<LyricLine> {
+    let (timing, mut rest) = row.strip_prefix('[')?.split_once(']')?;
+    let (start, duration) = timing.split_once(',')?;
+    let at_ms = i64::from(start.parse::<u32>().ok()?);
+    let duration = duration.parse::<u32>().ok()?;
+    if duration == 0 { return None; }
+    let mut words = Vec::new();
+    let mut text = String::new();
+    while !rest.is_empty() {
+        let (tag, tail) = rest.strip_prefix('(')?.split_once(')')?;
+        let mut parts = tag.split(',');
+        let start_ms = i64::from(parts.next()?.parse::<u32>().ok()?);
+        let length = parts.next()?.parse::<u32>().ok()?;
+        let end_ms = start_ms + i64::from(length);
+        let next = tail.match_indices('(').find(|(i, _)| {
+            tail[*i + 1..].split_once(',').is_some_and(|(s, _)| s.parse::<u32>().is_ok())
+        }).map_or(tail.len(), |(i, _)| i);
+        let byte_start = text.len();
+        text.push_str(&tail[..next]);
+        if next > 0 && length > 0 {
+            words.push(Word { start_ms, end_ms, byte_start, byte_end: text.len() });
+        }
+        rest = &tail[next..];
+    }
+    if text.is_empty() { return None; }
+    if words.len() < 2 || words.windows(2).any(|w| w[0].end_ms > w[1].end_ms) { words.clear(); }
+    Some(LyricLine { at_ms, end_ms: Some(at_ms + i64::from(duration)),
+        text: text.into(), words: words.into(), translation: None })
+}
+
+fn has_words(lines: &[LyricLine]) -> bool {
+    lines.iter().any(|l| !l.words.is_empty())
+}
+
+fn netease_lyrics(body: &str) -> Option<Lines> {
     let field = |key: &str| {
         let rest = body.split_once(key)?.1.trim_start().strip_prefix(':')?.trim_start();
         let mut lyric = rest.strip_prefix('{')?.split_once("\"lyric\"")?.1
             .trim_start().strip_prefix(':')?.trim_start();
         string(&mut lyric)
     };
+    if let Some(raw) = field("\"yrc\"") {
+        let mut lines: Vec<_> = raw.lines().filter_map(yrc_line).collect();
+        if has_words(&lines) {
+            lines.sort_by_key(|l| l.at_ms);
+            let translations = field("\"ytlrc\"").and_then(|s| parse_lrc(&s))
+                .or_else(|| field("\"tlyric\"").and_then(|s| parse_lrc(&s)));
+            if let Some(translations) = translations {
+                for line in &mut lines {
+                    if let Ok(i) = translations.binary_search_by_key(&line.at_ms, |l| l.at_ms) {
+                        line.translation = Some(translations[i].text.clone());
+                    }
+                }
+            }
+            return Some(lines.into());
+        }
+    }
     let mut raw = field("\"lrc\"")?;
-    parse_lrc(&raw)?;
     if let Some(translation) = field("\"tlyric\"") {
         raw.push('\n');
         raw.push_str(&translation);
@@ -521,35 +578,66 @@ fn netease_lrc(body: &str) -> Option<Lines> {
 }
 
 fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(String, Lines)> {
+    let mut plain = None;
     for (host, prefix) in [
         ("amll-ttml-db.gbclstudio.cn", ""),
         ("raw.githubusercontent.com", "/amll-dev/amll-ttml-db/main"),
     ] {
         if let Some(xml) = get(host, &format!("{prefix}/ncm-lyrics/{id}.ttml")) {
-            if let Some(lines) = parse_ttml(&xml) { return Some((xml, lines)); }
+            if let Some(lines) = parse_ttml(&xml) {
+                if has_words(&lines) { return Some((xml, lines)); }
+                plain = Some((xml, lines));
+            } else {
+                crate::log(format_args!("lyrics: {host} invalid TTML"));
+            }
         }
     }
-    let body = get("music.163.com", &format!("/api/song/lyric?id={id}&lv=-1&tv=-1"))?;
-    let lines = netease_lrc(&body)?;
-    Some((body, lines))
+    let url = format!("/api/song/lyric?id={id}&lv=-1&tv=-1&yv=-1&ytv=-1");
+    if let Some(body) = get("music.163.com", &url) {
+        if let Some(lines) = netease_lyrics(&body) {
+            if has_words(&lines) || plain.is_none() { return Some((body, lines)); }
+        }
+    }
+    plain
+}
+
+// Only timed AMLL is a permanent hit. A transient miss must not pin a track
+// to the old LRC cache forever. Keep stale lyrics available while offline.
+fn cached_id(path: &std::path::Path) -> Option<(Lines, bool)> {
+    let file = std::fs::File::open(path).ok()?;
+    let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
+    let mut data = String::new();
+    file.take(MAX_RESPONSE as u64 + 1).read_to_string(&mut data).ok()?;
+    if data.len() > MAX_RESPONSE { return None; }
+    decode_cached(&data, age)
+}
+
+fn decode_cached(data: &str, age: Duration) -> Option<(Lines, bool)> {
+    let fresh = age < NEGATIVE_TTL;
+    if let Some(lines) = parse_ttml(data) {
+        let valid = fresh || has_words(&lines);
+        Some((lines, valid))
+    } else {
+        Some((netease_lyrics(data)?, fresh))
+    }
 }
 
 fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Lookup {
     if let Some(id) = track.ncm_id {
         let path = config::app_data_dir().ok().map(|dir| dir.join("lyrics").join(format!("ncm-{id}.txt")));
-        if let Some(file) = path.as_ref().and_then(|p| std::fs::File::open(p).ok()) {
-            let mut data = String::new();
-            if file.take(MAX_RESPONSE as u64).read_to_string(&mut data).is_ok() {
-                if let Some(lines) = parse_ttml(&data).or_else(|| netease_lrc(&data)) { return Ok(lines); }
-            }
-        }
+        let cached = path.as_deref().and_then(cached_id);
+        if let Some((lines, true)) = &cached { return Ok(lines.clone()); }
         if let Some((data, lines)) = by_id(id, |host, url| {
             if !current() { return None; }
             download(host, url, throttle, &current)
         }) {
+            if let Some((old, _)) = &cached {
+                if has_words(old) && !has_words(&lines) { return Ok(old.clone()); }
+            }
             if let Some(path) = path.filter(|_| current()) { let _ = config::write_atomic(&path, &data, true); }
             return Ok(lines);
         }
+        if let Some((lines, _)) = cached { return Ok(lines); }
     }
     let path = track.cache_path();
     if let Some(file) = path.as_ref().and_then(|p| std::fs::File::open(p).ok()) {
@@ -752,6 +840,7 @@ fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -
         let mut size = 4;
         if WinHttpQueryHeaders(req.0, 19 | 0x20000000, null(), (&mut code as *mut u32).cast(),
             &mut size, null_mut()) == 0 { return None; }
+        if !library { crate::log(format_args!("lyrics: {host} HTTP {code}")); }
         match code {
             200 => {}
             404 if library => return Some("[]".to_owned()), // a normal miss, still try search
@@ -803,6 +892,93 @@ mod tests {
             app: "player".into(), status: "Playing", title: "A 星".into(), artist: "B".into(),
             album: String::new(), cover_bytes: Arc::from([]), cover_hash: 0,
         }
+    }
+
+    // Short excerpts from amll-dev/amll-ttml-db/ncm-lyrics/{186016,1859245776}.ttml.
+    const SUNNY: &str = r#"<tt xmlns="http://www.w3.org/ns/ttml" xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal">
+        <head><metadata xmlns=""><ttm:agent type="person" xml:id="v1"/></metadata></head>
+        <body dur="04:25.541"><div xmlns="" begin="00:29.231" end="04:25.541">
+        <p begin="00:29.231" end="00:32.723" ttm:agent="v1" itunes:key="L1"><span begin="00:29.231" end="00:29.692">故</span><span begin="00:29.692" end="00:30.057">事</span><span begin="00:30.057" end="00:30.472">的</span><span begin="00:30.472" end="00:31.329">小</span><span begin="00:31.329" end="00:31.799">黄</span><span begin="00:31.799" end="00:32.723">花</span></p>
+        </div></body></tt>"#;
+
+    #[test]
+    fn amll_nested_background_does_not_replace_foreground_words() {
+        let xml = r#"<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><body><div>
+        <p begin="34.084" end="36.930" itunes:key="L9" ttm:agent="v1"><span begin="34.084" end="35.166">Oh,</span> <span begin="35.166" end="36.033">whoa</span><span ttm:role="x-bg" begin="35.166" end="36.930"><span begin="35.166" end="36.042">(Ooh-</span><span begin="36.042" end="36.930">woah)</span></span></p>
+        </div></body></tt>"#;
+        let Some((_, lines)) = by_id(1859245776, |host, path| {
+            assert_eq!(host, "amll-ttml-db.gbclstudio.cn");
+            assert_eq!(path, "/ncm-lyrics/1859245776.ttml");
+            Some(xml.into())
+        }) else { panic!("AMLL sample rejected") };
+        assert_eq!(lines[0].text.as_ref(), "Oh, whoa");
+        assert_eq!(lines[0].words.len(), 2);
+        assert_eq!(lines[0].words[1].end_ms, 36033);
+    }
+
+    #[test]
+    fn amll_cache_and_real_playback_clock_drive_island_deadlines() -> windows::core::Result<()> {
+        use crate::render::{ActiveModule, ModuleView, Renderer};
+        use windows::Win32::UI::WindowsAndMessaging::*;
+        use windows::Win32::Foundation::{E_FAIL, HINSTANCE};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        let stale = r#"{"lrc":{"lyric":"[00:29.23]old"}}"#;
+        assert!(matches!(decode_cached(stale, NEGATIVE_TTL), Some((_, false))));
+        let (_, lines) = by_id(186016, |host, path| {
+            if host == "amll-ttml-db.gbclstudio.cn" { return Some(stale.into()); }
+            assert_eq!(path, "/amll-dev/amll-ttml-db/main/ncm-lyrics/186016.ttml");
+            Some(SUNNY.into())
+        }).ok_or(E_FAIL)?;
+        assert_eq!(lines[0].words.len(), 6);
+        assert!(matches!(decode_cached(SUNNY, NEGATIVE_TTL), Some((_, true))));
+        let mut song = test_media();
+        song.ncm_id = Some(186016);
+        let mut engine = Lyrics::default();
+        engine.cache.push_front(Entry {
+            track: Track::from_media(&song).ok_or(E_FAIL)?, result: Ok(lines), stored: Instant::now(),
+        });
+        engine.sync(HWND::default(), Some(&song));
+        let mut c = config::Config { enable_lyrics: true, dock_mode: config::DockMode::IslandTop,
+            spectrum_enabled: false, ..Default::default() };
+        unsafe {
+            let mut renderer = Renderer::new(0.0)?;
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, windows::core::w!("STATIC"),
+                None, WS_POPUP, -30000, -30000, 400, 400, None, None,
+                HINSTANCE::from(GetModuleHandleW(None)?), None)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            for (enabled, visible) in [(false, true), (true, true), (true, false)] {
+                if !visible { let _ = ShowWindow(hwnd, SW_HIDE); }
+                c.karaoke_lyrics = enabled;
+                let now = Instant::now();
+                let t = song.timeline.as_mut().ok_or(E_FAIL)?;
+                t.captured_at = now;
+                t.position_ms = t.start_ms + 29500;
+                let (caption, next) = engine.sample(&song, now, false, None);
+                assert_eq!(next, Some(now + Duration::from_millis(3223)));
+                renderer.paint(hwnd, &c, 96, Some(&song), caption, false, false,
+                    ActiveModule::Music, ModuleView::default(), None, None)?;
+                assert_eq!(renderer.lyric_deadline().is_some(), enabled && visible);
+                if let Some(pixel) = renderer.lyric_deadline() {
+                    assert!(pixel >= now + crate::frame::KARAOKE_PERIOD && Some(pixel) < next);
+                }
+            }
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn ncm_yrc_preserves_absolute_word_times_and_translation_when_amll_is_missing() {
+        let Some((_, lines)) = by_id(186003, |host, url| {
+            if host != "music.163.com" { return None; }
+            assert!(url.contains("&yv=-1&ytv=-1"));
+            Some(r#"{"lrc":{"lyric":"[00:23.33]plain"},"yrc":{"lyric":"[0,0](0,0,0)credit\n[23330,460](23330,250,0)今(23580,210,0)天"},"ytlrc":{"lyric":"[00:23.330]Today"}}"#.into())
+        }) else { panic!("YRC fallback") };
+        assert_eq!(lines[0].text.as_ref(), "今天");
+        assert_eq!(lines[0].translation.as_deref(), Some("Today"));
+        assert_eq!(lines[0].words[1].start_ms, 23580);
+        assert_eq!(lines[0].words[1].end_ms, 23790);
+        assert_eq!(lines[0].words[1].byte_start, 3);
     }
 
     #[test]

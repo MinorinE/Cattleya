@@ -327,6 +327,8 @@ mod tests {
         u.set(EnableClipboard, "true".into());
         u.set(ClipboardLimit, "63".into());
         assert!(u.preview_candidate(&saved, 96).is_none());
+        u.set(KaraokeLyrics, "true".into());
+        assert!(u.preview_candidate(&saved, 96).is_some_and(|c| c.karaoke_lyrics && !c.enable_lyrics));
         u.set(Alpha, "0".into());
         let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing preview") };
         assert_eq!(shown.bg_alpha, 0);

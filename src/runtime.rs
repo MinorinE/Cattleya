@@ -167,6 +167,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
             || (shown.enable_lyrics && !c.enable_lyrics);
         let lyrics_changed = shown.enable_lyrics != c.enable_lyrics;
         shown.copy_modules_from(c);
+        shown.karaoke_lyrics = c.karaoke_lyrics;
         (changed, closing, lyrics_changed, reset_notifications)
     });
     interaction::release_disabled(c);

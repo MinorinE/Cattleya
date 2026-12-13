@@ -175,7 +175,7 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::EnableQuota
+            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::KaraokeLyrics | Key::EnableQuota
                 | Key::EnableNotifications | Key::NotificationsWpnDb | Key::NotificationsShowBody)
                 || !matches!(row.kind, Switch | Number);
             if full && column > 0 {

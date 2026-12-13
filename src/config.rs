@@ -524,7 +524,6 @@ impl Config {
         self.enable_lyrics = other.enable_lyrics;
         self.lyrics_in_island = other.lyrics_in_island;
         self.lyrics_translation = other.lyrics_translation;
-        self.karaoke_lyrics = other.karaoke_lyrics;
     }
 
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {

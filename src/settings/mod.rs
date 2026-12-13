@@ -131,6 +131,11 @@ impl Key {
             NotificationsWpnDb => Some("只读当前用户新入库的系统通知。仅存内存，部分 Windows 版本不可用。"),
             NotificationsShowBody => Some("仅在展开页显示详情；关闭时不读取系统通知正文。"),
             EnableLyrics => Some("用歌曲 ID 查询 AMLL 和网易云，失败时向 LRCLIB 发送歌名、歌手和时长。"),
+            KaraokeLyrics => Some(match crate::LYRICS.with(|slot| slot.borrow().as_ref().and_then(crate::lyrics::Lyrics::timed)) {
+                Some(true) => "当前歌曲已获取逐字时间，开启后随播放进度高亮。",
+                Some(false) => "当前歌曲仅有整句歌词，无法逐字高亮。",
+                None => "有逐字时间时高亮，否则显示整句。",
+            }),
             ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
             Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),
             _ => None,

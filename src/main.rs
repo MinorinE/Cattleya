@@ -556,7 +556,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         lyrics::WM_LYRICS_READY => {
             let ready = LYRICS.with(|slot| slot.borrow_mut().as_mut().is_some_and(lyrics::Lyrics::take_ready));
-            if ready { warn("lyrics ready", redraw(hwnd)); }
+            if ready {
+                settings::on_media_update();
+                warn("lyrics ready", redraw(hwnd));
+            }
             return LRESULT(0);
         }
         WM_APP_MEDIA_UPDATE => {
@@ -572,9 +575,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     warn("media redraw", redraw(hwnd));
                 }
                 change => {
-                    // Only acquiring/losing a clock, changing its duration or
-                    // freezing it can affect the lyric lookup key.
-                    if change == Change::Clock { sync_lyrics(hwnd); }
+                    // The log can supply the NCM ID after the native clock.
+                    if change == Change::Clock {
+                        sync_lyrics(hwnd);
+                        settings::on_media_update();
+                    }
                     warn("timeline redraw", frame::timeline_changed(hwnd, change));
                 }
             }
