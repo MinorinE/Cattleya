@@ -5,7 +5,7 @@ use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
 use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
-use super::{Cache, Caption, ThemePalette};
+use super::{Cache, Caption, LabelMask, ThemePalette};
 use crate::{clipboard::Clip, config::Config, smtc::MediaSnapshot, todo::TodoItem};
 use windows::core::Result;
 use windows::Win32::Foundation::RECT;
@@ -346,6 +346,12 @@ pub(super) fn detail_alpha(deep_t: f32) -> f32 {
     smooth((deep_t - 0.5).abs() / 0.21)
 }
 
+// Geometry helpers still expose both layouts for measurement. User actions
+// must not reach either set of controls during the dim crossover.
+pub(crate) fn details_visible(deep_t: f32) -> bool {
+    detail_alpha(deep_t) >= 0.5
+}
+
 // Music uses the existing playback state machine and button masks. The deep
 // card only changes their placement; seek endpoints are shared with the bar.
 pub(super) struct MusicLayout {
@@ -477,13 +483,26 @@ impl Cache {
         let lines = self.caption.as_ref().filter(|_| space >= 24.0 * s);
         let shift = if lines.is_some() { 0.0 } else { space * 0.5 };
         let move_text = |r: RectF| RectF { top: r.top + shift, bottom: r.bottom + shift, ..r };
-        for (r, text, fmt, size, color) in [
-            (move_text(g.title), title, &fonts.title, 18.0, t.fg),
-            (move_text(g.artist), artist, &fonts.artist, 13.0, t.mut_fg),
-            (g.time, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
-        ] {
-            let glyph = mask(write, fmt, &preview(text), r, size * s, true)?;
-            surf.draw_card_mask(&glyph, r.left, r.top, r, color, a.text_alpha, c.bg_alpha == 0);
+        // Shape at the destination size just once. During the spring the
+        // mask follows the live band center and clips to its current bounds.
+        let full = MusicLayout::new(c, 1.0, 1.0, s);
+        let labels = [
+            (move_text(g.title), full.title, title, &fonts.title, 18.0, t.fg),
+            (move_text(g.artist), full.artist, artist, &fonts.artist, 13.0, t.mut_fg),
+            (g.time, full.time, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
+        ];
+        for (slot, (r, band, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
+            let (width, height) = (band.right - band.left, band.bottom - band.top);
+            let text = preview(text);
+            if !slot.as_ref().is_some_and(|v| v.text == text && v.width == width && v.height == height) {
+                let mask = mask(write, fmt, &text, band, size * s, true)?;
+                *slot = Some(LabelMask { text, width, height, mask });
+            }
+            if let Some(label) = slot {
+                let (x, y) = center(r);
+                surf.draw_card_mask(&label.mask, x - width * 0.5, y - height * 0.5,
+                    r, color, a.text_alpha, c.bg_alpha == 0);
+            }
         }
         if let Some(caption) = lines {
             let (primary, translation, next) = match caption {
@@ -498,7 +517,7 @@ impl Cache {
             let next = next.filter(|_| space >= height + 18.0 * s);
             let height = height + if next.is_some() { 18.0 * s } else { 0.0 };
             let mut top = g.lyrics.top + (space - height) * 0.5;
-            let width = g.lyrics.right - g.lyrics.left;
+            let width = full.lyrics.right - full.lyrics.left;
             let rows = [
                 primary,
                 (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
@@ -510,11 +529,12 @@ impl Cache {
                 // The cache is cleared on every line/font change. Only a
                 // geometry change can require re-shaping during the fade.
                 if !slot.as_ref().is_some_and(|(w, scale, _)| *w == width && *scale == s) {
-                    let glyph = mask(write, fmt, &preview(text), band, em * s, true)?;
+                    let glyph = mask(write, fmt, &preview(text), RectF { right: band.left + width, ..band },
+                        em * s, true)?;
                     *slot = Some((width, s, glyph));
                 }
                 if let Some((_, _, glyph)) = slot {
-                    surf.draw_card_mask(glyph, band.left, band.top, band, rgb,
+                    surf.draw_card_mask(glyph, center(band).0 - width * 0.5, band.top, band, rgb,
                         self.caption_alpha * alpha, c.bg_alpha == 0);
                 }
                 top = band.bottom;
@@ -656,6 +676,12 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn the_detail_swap_never_dispatches_invisible_controls() {
+        for d in [0.0, 0.35, 0.65, 1.0] { assert!(details_visible(d)); }
+        for d in [0.41, 0.49, 0.50, 0.51, 0.59] { assert!(!details_visible(d)); }
     }
 
     #[test]

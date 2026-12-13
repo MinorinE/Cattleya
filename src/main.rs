@@ -13,12 +13,13 @@ mod netease_log;
 mod notifications;
 mod quota;
 mod render;
+mod runtime;
 mod settings;
 mod smtc;
 mod todo;
+mod updater;
 mod win32;
 
-use std::cell::{Cell, RefCell};
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};
 use std::process::ExitCode;
@@ -26,13 +27,16 @@ use std::sync::{Mutex, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboard::Clipboard as ClipboardStore;
-use config::{DockMode, MiniStyle};
 use todo::TodoList as TodoStore;
 use desktop::{apply_topmost, install_tray, menu, raise_above_taskbar, sync_fullscreen,
     FULLSCREEN_HIDDEN, WM_APP_SYNC_FOREGROUND, WM_APP_TRAY};
 use frame::{dispatch_messages, redraw, refresh_hz, FrameTimer, PACE, REFRESH_HZ};
 use interaction::{finish_resize, on_card, position, DEEP_T, MODULE, MORPH};
 use render::{ActiveModule, Pace};
+use runtime::{
+    apply_modules, stop_lyrics, stop_notifications, stop_quota, sync_audio, sync_lyrics,
+    CLIPBOARD, CONFIG, LYRICS, MAIN_HWND, NOTIFICATIONS, QUOTA, RENDERER, TODOS, WORKER,
+};
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
@@ -64,19 +68,6 @@ const WM_APP_RELOAD_CONFIG: u32 = WM_APP + 4;
 const VK_ESCAPE_KEY: usize = 0x1B;
 static LOG: OnceLock<Mutex<File>> = OnceLock::new();
 const WM_APP_DPI_REDRAW: u32 = WM_APP + 2;
-
-thread_local! {
-    static MAIN_HWND: Cell<Option<HWND>> = const { Cell::new(None) };
-    static LYRICS: RefCell<Option<lyrics::Lyrics>> = const { RefCell::new(None) };
-    static QUOTA: RefCell<Option<quota::Quota>> = const { RefCell::new(None) };
-    static NOTIFICATIONS: RefCell<Option<notifications::Notifications>> = const { RefCell::new(None) };
-    static TODOS: RefCell<Option<TodoStore>> = const { RefCell::new(None) };
-    static CLIPBOARD: RefCell<ClipboardStore> = RefCell::new(ClipboardStore::default());
-    static AUDIO: RefCell<Option<audio::Handle>> = const { RefCell::new(None) };
-    static CONFIG: RefCell<config::Config> = RefCell::new(config::Config::default());
-    static WORKER: RefCell<Option<smtc::Handle>> = const { RefCell::new(None) };
-    static RENDERER: RefCell<Option<render::Renderer>> = const { RefCell::new(None) };
-}
 
 pub(crate) fn log(message: std::fmt::Arguments<'_>) {
     if let Some(lock) = LOG.get() {
@@ -114,17 +105,18 @@ fn init_log() -> io::Result<()> {
         log(format_args!("PANIC {info}"));
     }));
     if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
-    log(format_args!("Starting Cattleya {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
+    log(format_args!("Starting Cattleya {} PID={} exe={}", updater::TAG, std::process::id(), exe.display()));
     Ok(())
 }
 
 fn main() -> ExitCode {
     if let Some(code) = notifications::cli() { return code; }
+    let Ok(backup) = updater::resume() else { return ExitCode::FAILURE };
     if let Err(error) = init_log() {
         eprintln!("Cannot initialize debug.log: {error}");
         return ExitCode::FAILURE;
     }
-    match unsafe { run() } {
+    match unsafe { run(backup) } {
         Ok(()) => {
             log(format_args!("Clean exit: window class unregistered and GDI resources released"));
             ExitCode::SUCCESS
@@ -136,7 +128,7 @@ fn main() -> ExitCode {
     }
 }
 
-unsafe fn run() -> Result<()> {
+unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let awareness = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     match awareness {
         Ok(()) => log(format_args!("SetProcessDpiAwarenessContext(PerMonitorAwareV2): OK")),
@@ -168,7 +160,7 @@ unsafe fn run() -> Result<()> {
         style, class_name, w!("Cattleya"), WS_POPUP,
         config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
-        let result = show_and_dispatch(hwnd, &config);
+        let result = show_and_dispatch(hwnd, &config, backup);
         if IsWindow(hwnd).as_bool() {
             DestroyWindow(hwnd)?;
         }
@@ -179,7 +171,7 @@ unsafe fn run() -> Result<()> {
     result
 }
 
-unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
+unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let scale=dpi as f32/96.0;
@@ -209,39 +201,17 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     log(format_args!("HWND={:?} Window DPI={dpi} scale={:.4} physical={}x{} px refresh={hz}Hz high_res_timer={high_res}",
         hwnd.0, render::effective_scale(config, dpi), bounds.right-bounds.left, bounds.bottom-bounds.top));
     raise_above_taskbar(hwnd);
-    let smtc_handle = smtc::start(hwnd, config).map_err(|err| {
-        Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
-    })?;
-    WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
-    match audio::start(hwnd) {
-        Ok(handle) => AUDIO.with(|slot| *slot.borrow_mut() = Some(handle)),
-        Err(err) => log(format_args!("WARN audio worker: {err}")),
-    }
+    runtime::start_workers(hwnd, config)?;
     sync_audio();
     trim_memory();
-    let result = install_tray(hwnd).and_then(|_| dispatch_messages(hwnd, timer));
-    MAIN_HWND.set(None);
-    stop_lyrics();
-    if let Some(handle) = AUDIO.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
-    if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
-    result
-}
-
-pub(crate) fn sync_audio() {
-    let active = !FULLSCREEN_HIDDEN.get()
-        && CONFIG.with(|slot| {
-            let c = slot.borrow();
-            c.spectrum_enabled && (MORPH.get() < 1.0 || MODULE.get() == ActiveModule::Music)
-                && (MORPH.get() > 0.0 || match c.dock_mode {
-                DockMode::Strip => false,
-                DockMode::MiniLeft | DockMode::MiniRight => c.mini_style == MiniStyle::Capsule,
-                _ => true,
-            })
-        })
-        && smtc::shared_snapshot().1.is_some_and(|media| media.status == "Playing");
-    AUDIO.with(|slot| {
-        if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
+    let result = install_tray(hwnd).and_then(|registered| {
+        if let Some(old) = backup.filter(|_| registered) {
+            if let Err(err) = old.cleanup() { log(format_args!("WARN retained update backup: {err}")); }
+        }
+        dispatch_messages(hwnd, timer)
     });
+    runtime::after_dispatch();
+    result
 }
 
 fn warn(operation: &str, result: Result<()>) {
@@ -302,11 +272,7 @@ unsafe fn reload_quota_after_edit(refresh: bool) {
             engine.clear_and_shrink();
         }
     });
-    RENDERER.with(|slot| {
-        if let Ok(mut state) = slot.try_borrow_mut() {
-            if let Some(renderer) = state.as_mut() { renderer.invalidate_quota(); }
-        }
-    });
+    runtime::try_update_renderer(render::Renderer::invalidate_quota);
     if refresh { refresh_quota(true); }
     if MODULE.get() == ActiveModule::Quota {
         interaction::list_changed(true);
@@ -331,23 +297,6 @@ fn open_quota_config() {
     if !opened {
         unsafe { let _ = MessageBoxW(owner, w!("无法打开 quota.ini，请检查配置目录和文件关联。"), w!("Cattleya"), MB_ICONWARNING); }
     }
-}
-
-fn stop_quota() {
-    if let Some(mut engine) = QUOTA.take() { engine.clear_and_shrink(); }
-}
-
-fn stop_notifications() {
-    if let Some(mut engine) = NOTIFICATIONS.take() { engine.clear_and_shrink(); }
-    frame::dismiss_notification();
-}
-
-fn release_module_pixels() {
-    RENDERER.with(|slot| {
-        if let Ok(mut state) = slot.try_borrow_mut() {
-            if let Some(renderer) = state.as_mut() { renderer.release_modules(); }
-        }
-    });
 }
 
 // Only the UI thread resolves a live window or drains an owned queue. No
@@ -380,72 +329,6 @@ unsafe fn receive_notification(event: notifications::Event) {
         repaint |= MORPH.get() > 0.0;
     }
     if repaint && !FULLSCREEN_HIDDEN.get() { warn("notification ready", redraw(hwnd)); }
-}
-
-fn sync_lyrics(hwnd: HWND) {
-    if !CONFIG.with(|slot| slot.borrow().enable_lyrics) { return; }
-    let (_, media) = smtc::shared_snapshot();
-    LYRICS.with(|slot| slot.borrow_mut().get_or_insert_default().sync(hwnd, media.as_deref()));
-}
-
-fn stop_lyrics() {
-    if let Some(mut engine) = LYRICS.take() { engine.clear_and_shrink(); }
-}
-
-// Only invoked for persisted settings. A preview cannot opt in to the listener,
-// trim history or load a todo file. ClipboardStore clamps the limit and clears
-// even pinned entries before unregistering, including on unregistration failure.
-unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let (changed, closing, start_lyrics, reset_notifications) = CONFIG.with(|slot| {
-        let mut shown = slot.borrow_mut();
-        let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
-            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
-        let notification_options = |v: &config::Config|
-            (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
-        let reset_notifications = notification_options(&shown) != notification_options(c);
-        let changed = flags(&shown) != flags(c) || reset_notifications;
-        let closing = (shown.enable_notifications && reset_notifications)
-            || (shown.enable_todo && !c.enable_todo)
-            || (shown.enable_clipboard && !c.enable_clipboard)
-            || (shown.enable_quota && !c.enable_quota)
-            || (shown.enable_lyrics && !c.enable_lyrics);
-        let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
-        shown.copy_modules_from(c);
-        (changed, closing, start_lyrics, reset_notifications)
-    });
-    if reset_notifications || !c.enable_notifications { stop_notifications(); }
-    if closing { release_module_pixels(); }
-    if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
-        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_wpn_db);
-        NOTIFICATIONS.replace(Some(engine));
-    }
-    if c.enable_quota {
-        QUOTA.with(|slot| {
-            // The initial CONFIG already contains the saved flags on startup.
-            slot.borrow_mut().get_or_insert_with(|| {
-                let mut engine = quota::Quota::default();
-                engine.prepare();
-                engine
-            });
-        });
-    } else {
-        stop_quota();
-    }
-    if !c.enable_lyrics { stop_lyrics(); }
-    if start_lyrics { sync_lyrics(hwnd); }
-    let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
-    if !c.enable_todo {
-        if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
-    }
-    if changed {
-        interaction::list_changed(true);
-        interaction::discard_pointer(hwnd);
-        select_module(MODULE.get());
-        let shown = CONFIG.with(|slot| slot.borrow().clone());
-        warn("place modules", position(hwnd, &shown, true));
-        warn("update modules", redraw(hwnd));
-    }
-    listening
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
@@ -485,14 +368,10 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     }
     if dock_changed {
         interaction::reset_dock();
-        RENDERER.with(|slot| {
-            if let Ok(mut state) = slot.try_borrow_mut() {
-                if let Some(card) = state.as_mut() {
-                    card.reset_morph(c.dock_mode.is_free());
-                    MORPH.set(card.morph());
-                    DEEP_T.set(card.deep_t());
-                }
-            }
+        runtime::try_update_renderer(|card| {
+            card.reset_morph(c.dock_mode.is_free());
+            MORPH.set(card.morph());
+            DEEP_T.set(card.deep_t());
         });
     }
     CONFIG.with(|slot| {
@@ -632,6 +511,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             receive_notification(notifications::Event::Pipe(wparam.0));
             return LRESULT(0);
         }
+        updater::WM_UPDATE_READY => {
+            updater::ready(hwnd);
+            return LRESULT(0);
+        }
         quota::WM_QUOTA_READY => {
             if QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(quota::Quota::take_ready)) {
                 if MODULE.get() == ActiveModule::Quota {
@@ -686,12 +569,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             settings::shutdown();
             frame::stop_timers(hwnd);
             desktop::remove_tray(hwnd);
-            if let Some(handle) = WORKER.with(|slot| slot.borrow_mut().take()) { handle.shutdown(); }
+            runtime::stop_smtc();
             PostQuitMessage(0);
             return LRESULT(0);
         }
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };
+    if updater::installing() { return LRESULT(0); }
     log(format_args!("Close requested: {reason}"));
     if let Err(error) = DestroyWindow(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));

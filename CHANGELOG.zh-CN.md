@@ -7,6 +7,17 @@
 
 ## [未发布]
 
+## [v0.3.1] - 2026-12-13
+
+### 新增
+
+- 托盘菜单可手动检查新版。再次确认后才通过 HTTPS 下载并校验 SHA-256，再原地替换便携 EXE；启动时不检查更新，设置存储位置不变。
+- GitHub Release 保留 Windows x64 ZIP，并新增单独的 EXE 和 `SHA256SUMS.txt`。
+
+### 变更
+
+- Mini 收起不再等待。过渡反向时保留当前速度，快捷卡片与详情页可连续衔接；拖放吸附跟随卡片形变。
+
 ## [v0.3.0] - 2026-12-13
 
 ### 新增
@@ -61,7 +72,8 @@ Floatune 的首个公开版本，适用于 Windows 10 和 11（x64）。
 - 修复点击展开卡片时，若鼠标已在卡片外，卡片可能不自动收起的问题。
 - 修复圆形中心列重复混合造成的接缝。
 
-[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.3.0...HEAD
+[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.3.1...HEAD
+[v0.3.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.1
 [v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
 [v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1
 [v0.2.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.0

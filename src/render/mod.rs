@@ -28,9 +28,9 @@ use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
 use self::theme::ThemeAnimator;
 
-pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
+pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring, FOLD_DEPTH};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
-pub(crate) use self::modules::{ModuleHit, ModuleLayout, ModuleView};
+pub(crate) use self::modules::{details_visible, ModuleHit, ModuleLayout, ModuleView};
 pub(crate) use self::notifications::{island_badge, NotificationHit, NotificationLayout};
 pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
@@ -75,7 +75,7 @@ struct TitleMask {
     dot_offset: f32,
 }
 
-struct ArtistMask {
+struct LabelMask {
     text: String,
     width: f32,
     height: f32,
@@ -93,7 +93,8 @@ struct Cache {
     island_title: Option<(String, f32, f32, GlyphMask)>,
     island_artist: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
-    artist: Option<ArtistMask>,
+    artist: Option<LabelMask>,
+    deep_labels: [Option<LabelMask>; 3],
     cover_id: Option<CoverId>,
     attempted_cover: Option<CoverId>,
     cover: Option<Image>,
@@ -131,6 +132,7 @@ impl Cache {
         self.island_title = None;
         self.island_artist = None;
         self.artist = None;
+        self.deep_labels = Default::default();
     }
 
     fn clear_static_base(&mut self) {
@@ -144,9 +146,8 @@ pub(crate) struct Renderer {
     animation: Animation,
     mini: mini::Motion,
     mini_stamp: Option<mini::Stamp>,
-    handoff: animation::Handoff,
     morph: Spring,
-    depth: animation::Depth,
+    depth: Spring,
     theme: ThemeAnimator,
     cache: Cache,
     dib: Option<Dib>,
@@ -179,9 +180,8 @@ impl Renderer {
             animation: Animation::new(),
             mini: mini::Motion::new(Instant::now()),
             mini_stamp: None,
-            handoff: animation::Handoff::fixed(initial == 1.0, Instant::now()),
             morph: Spring::fixed(initial, Instant::now()),
-            depth: animation::Depth::new(Instant::now()),
+            depth: Spring::fixed(0.0, Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::default(),
             dib: None,
@@ -193,10 +193,12 @@ impl Renderer {
         })
     }
 
-    pub fn open_at(&self) -> Instant { self.handoff.finish() }
-
     pub fn morph(&self) -> f32 {
         self.morph.value
+    }
+
+    pub(crate) fn open_for_peek(&self) -> bool {
+        self.morph.value == 1.0 && self.morph.settled()
     }
 
     pub(crate) fn input_colors(&self) -> (u32, u32) {
@@ -204,14 +206,14 @@ impl Renderer {
     }
 
     pub(crate) fn deep_t(&self) -> f32 {
-        self.depth.deep_t
+        self.depth.value
     }
 
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
         let now = Instant::now();
-        self.handoff = animation::Handoff::fixed(expanded, now);
+        self.animation.layers = None;
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, now);
-        self.depth = animation::Depth::new(now);
+        self.depth = Spring::fixed(0.0, now);
         self.animation.deep_t = 0.0;
         self.cache.clear_static_base();
     }
@@ -269,10 +271,10 @@ impl Renderer {
             let r = card_rect_at(c, 0.0, 0.0, scale);
             (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * 0.5
         } else {
-            if self.depth.deep_t == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
+            if self.depth.value == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
                 return true;
             }
-            progress_rect(c, dpi, 1.0, self.depth.deep_t, ActiveModule::Music)
+            progress_rect(c, dpi, 1.0, self.depth.value, ActiveModule::Music)
                 .map_or(0.0, |r| (r.right - r.left) as f32)
         };
         (old * width).round() != (next * width).round()
@@ -305,37 +307,43 @@ impl Renderer {
     }
 
     fn advance_levels(&mut self, dock: DockMode, expanded: bool, deep: bool, now: Instant) -> bool {
-        // Sample the outgoing axis first. A reversed handoff can still have
-        // shape == 1 on the previous frame, even while it is closing.
-        let wants_deep = expanded && deep;
-        let closing = !wants_deep && self.depth.update(false, now);
-        let open = expanded || closing;
-        // Switching dock families on release must begin at the level that
-        // was actually painted, not a stale spring from a previous dock.
-        let was_mini = self.animation.layers.take().is_some();
-        if dock.is_mini() && !was_mini {
-            self.handoff = animation::Handoff::fixed(self.morph.value == 1.0, now);
-        } else if !dock.is_mini() && was_mini {
-            self.morph = Spring::fixed(self.morph.value, now);
-        }
-        let shape_moving = if dock.is_mini() {
-            let (layers, active) = self.handoff.update(open, now);
-            self.animation.layers = Some(layers);
-            self.morph.value = layers.shape;
-            active
-        } else if dock.is_free() {
+        // Sample both outgoing legs at the same instant before deciding whether
+        // the next axis has enough room. L3 starts as L2 clears 65%; on the
+        // return trip the shell can already fold during the last 35% of depth.
+        self.depth.sample(now);
+        let open = expanded || self.depth.value > FOLD_DEPTH;
+        let shell = if dock.is_free() {
             self.morph = Spring::fixed(1.0, now);
             false
         } else {
-            self.morph.update(
-                if open { 1.0 } else { 0.0 },
-                if open { 24.0 } else { 18.0 },
-                now,
-            )
+            self.morph.update(if open { 1.0 } else { 0.0 }, animation::OPEN_OMEGA, now)
         };
-        let opening = wants_deep && self.depth.update(self.morph.value == 1.0, now);
-        self.animation.deep_t = self.depth.deep_t;
-        shape_moving || opening || closing
+        let deepen = deep && expanded && self.morph.value >= 1.0 - FOLD_DEPTH;
+        let inner = self.depth.aim(if deepen { 1.0 } else { 0.0 }, animation::DEPTH_OMEGA);
+        self.animation.layers = dock.is_mini().then(|| animation::Handoff::at(self.morph.value));
+        self.animation.deep_t = self.depth.value;
+        shell || inner
+    }
+
+    fn music_pace(
+        &mut self, c: &Config, media: Option<&MediaSnapshot>, hover: Option<ControlButton>,
+        press: Option<ControlButton>, moving: bool, now: Instant,
+    ) -> Pace {
+        let (tween, steady) = self.animation.update(c, media, self.morph.value, hover, press, now);
+        let preview = crate::interaction::seek_preview(media);
+        if let Some(progress) = preview { self.animation.progress = progress; }
+        if moving || tween {
+            Pace::High
+        } else if steady {
+            Pace::Steady
+        } else if self.morph.value == 1.0 && (c.progress_enabled || self.depth.value == 1.0)
+            && media.is_some_and(MediaSnapshot::advancing) && self.animation.progress < 1.0
+            && preview.is_none() {
+            // The deep clock stays visible even when the track is disabled.
+            Pace::Progress
+        } else {
+            Pace::Idle
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -355,7 +363,7 @@ impl Renderer {
     ) -> Result<Pace> {
         let now = Instant::now();
         let old_morph = self.morph.value;
-        let old_depth = self.depth.deep_t;
+        let old_depth = self.depth.value;
         let moving = self.advance_levels(c.dock_mode, expanded, deep, now);
         let caption_fading = self.cache.update_caption(caption, now);
         self.animation.module = module.resolve(c);
@@ -385,22 +393,8 @@ impl Renderer {
             if moving || theme_moving { Pace::High } else { Pace::Idle }
         } else {
             self.mini.stop(now);
-            let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
-            if let Some(progress) = crate::interaction::seek_preview(media) {
-                self.animation.progress = progress;
-            }
-            if moving || tween || theme_moving || cover_moving || caption_fading {
-                Pace::High
-            } else if steady {
-                Pace::Steady
-            } else if self.morph.value == 1.0 && (c.progress_enabled || self.depth.deep_t == 1.0)
-                && media.is_some_and(MediaSnapshot::advancing) && self.animation.progress < 1.0
-                && crate::interaction::seek_preview(media).is_none() {
-                // The deep clock stays visible even when the track is disabled.
-                Pace::Progress
-            } else {
-                Pace::Idle
-            }
+            self.music_pace(c, media, hovered, pressed,
+                moving || theme_moving || cover_moving || caption_fading, now)
         };
         self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
         let steady_media = media.filter(|_| {
@@ -424,7 +418,7 @@ impl Renderer {
 
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
-        let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.deep_t, now);
+        let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.value, now);
         let stamp = (folded && landing.is_none() && !cover_moving && !theme_moving).then(|| {
             mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame())
         });
@@ -445,7 +439,7 @@ impl Renderer {
             scale,
         )?;
         let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
-            && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.deep_t)
+            && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.value)
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
         if list_key.is_some() && list_key == self.cache.list_key {
             return Ok(pace);
@@ -492,9 +486,9 @@ impl Renderer {
         }
         let origin = if landing.is_some() {
             landing
-        } else if (self.morph.value != old_morph || self.depth.deep_t != old_depth)
+        } else if (self.morph.value != old_morph || self.depth.value != old_depth)
             && !crate::interaction::is_dragging() {
-            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.deep_t)?)
+            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.value)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
@@ -585,6 +579,11 @@ mod tests {
             assert!(draw(&mut r, &c, 0.0)? == title);
         }
         let no_lyrics = draw(&mut r, &c, 1.0)?;
+        let title = r.cache.deep_labels[0].as_ref().ok_or(E_FAIL)?;
+        assert!(!title.mask.alpha.is_empty());
+        let first_mask = title.mask.alpha.as_ptr();
+        let _ = draw(&mut r, &c, 0.77)?;
+        assert_eq!(r.cache.deep_labels[0].as_ref().ok_or(E_FAIL)?.mask.alpha.as_ptr(), first_mask);
         assert!(!r.cache.update_caption(Some(Caption::Notice("Checking lyrics")), at));
         assert!(draw(&mut r, &c, 1.0)? != no_lyrics);
         assert!(r.cache.lyric_masks[0].is_some() && r.cache.lyric_masks[1].is_none());
@@ -598,6 +597,7 @@ mod tests {
         r.release_modules();
         assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());
         assert!(r.cache.caption.is_none() && r.cache.lyric_masks.iter().all(Option::is_none));
+        assert!(r.cache.deep_labels.iter().all(Option::is_none));
         let small = physical_size(&c, s);
         assert!(small.cx * small.cy < large.cx * large.cy);
         unsafe {
@@ -609,7 +609,7 @@ mod tests {
     }
 
     #[test]
-    fn reversing_an_outgoing_handoff_never_runs_both_geometry_axes() -> Result<()> {
+    fn reversing_an_outgoing_handoff_samples_the_incoming_geometry_first() -> Result<()> {
         use std::time::Duration;
         let mut renderer = unsafe { Renderer::new(1.0)? };
         for dock in [DockMode::MiniLeft, DockMode::Island, DockMode::Strip] {
@@ -617,21 +617,54 @@ mod tests {
             let start = Instant::now();
             let at = |ms| start + Duration::from_millis(ms);
             assert!(renderer.advance_levels(dock, false, false, at(0)));
-            // Reverse after a gap between frames, with the previous shape still at L2.
+            // Reverse after a gap: the previous painted shape is stale.
             assert!(renderer.advance_levels(dock, true, true, at(150)));
             assert!(renderer.advance_levels(dock, true, true, at(156)));
-            assert!(renderer.morph() < 1.0);
+            assert!(renderer.morph() < 1.0 - FOLD_DEPTH);
             assert_eq!(renderer.deep_t(), 0.0);
-            assert!(renderer.advance_levels(dock, true, true, at(600)));
-            assert_eq!(renderer.morph(), 1.0);
-            assert_eq!(renderer.deep_t(), 0.0);
-            assert!(renderer.advance_levels(dock, false, false, at(730)));
-            assert_eq!(renderer.morph(), 1.0);
+            assert!(renderer.advance_levels(dock, true, true, at(230)));
+            assert!(renderer.advance_levels(dock, true, true, at(260)));
+            assert!(renderer.morph() > 1.0 - FOLD_DEPTH && renderer.morph() < 1.0);
             assert!(renderer.deep_t() > 0.0 && renderer.deep_t() < 1.0);
-            assert!(renderer.advance_levels(dock, false, false, at(860)));
-            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(!renderer.advance_levels(dock, true, true, at(600)));
+            assert_eq!((renderer.morph(), renderer.deep_t()), (1.0, 1.0));
+            assert!(renderer.advance_levels(dock, false, false, at(730)));
+            assert!(renderer.advance_levels(dock, false, false, at(800)));
+            assert!(renderer.advance_levels(dock, false, false, at(830)));
+            assert!(renderer.morph() > 0.0 && renderer.morph() < 1.0);
+            assert!(renderer.deep_t() > 0.0 && renderer.deep_t() < FOLD_DEPTH);
             assert!(!renderer.advance_levels(dock, false, false, at(1460)));
-            assert_eq!(renderer.morph(), 0.0);
+            assert_eq!((renderer.morph(), renderer.deep_t()), (0.0, 0.0));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn direct_deep_transitions_overlap_and_release_the_frame_clock() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(0.0)? };
+        for dock_mode in [DockMode::MiniRight, DockMode::IslandTop, DockMode::Strip] {
+            let c = Config { dock_mode, enable_todo: true, ..Default::default() };
+            r.reset_morph(false);
+            let start = Instant::now();
+            for (open, offset) in [(true, 0), (false, 500)] {
+                let mut overlap = false;
+                let mut previous = (r.morph(), r.deep_t());
+                for step in 0..=80 {
+                    let t = start + Duration::from_millis(offset + step * 6);
+                    let moving = r.advance_levels(dock_mode, open, open, t);
+                    let (m, d) = (r.morph(), r.deep_t());
+                    assert!(if open { m >= previous.0 && d >= previous.1 }
+                        else { m <= previous.0 && d <= previous.1 });
+                    overlap |= m > 0.0 && m < 1.0 && d > 0.0 && d < 1.0;
+                    previous = (m, d);
+                    let pace = r.music_pace(&c, None, None, None, moving, t);
+                    assert!(pace == if moving { Pace::High } else { Pace::Idle });
+                    if step >= 60 { assert!(!moving); }
+                }
+                assert!(overlap);
+                assert_eq!(previous, if open { (1.0, 1.0) } else { (0.0, 0.0) });
+            }
         }
         Ok(())
     }
@@ -649,7 +682,7 @@ mod tests {
         });
         assert!(!r.progress_due(&c, 96, &media, now + Duration::from_millis(250)));
         assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(80)));
-        r.depth.deep_t = 1.0;
+        r.depth.value = 1.0;
         assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(1)));
         Ok(())
     }
