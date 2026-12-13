@@ -7,7 +7,7 @@
 
 ## [未发布]
 
-目标版本：**v0.3.0**
+## [v0.3.0] - 2026-12-13
 
 ### 新增
 
@@ -61,7 +61,8 @@ Floatune 的首个公开版本，适用于 Windows 10 和 11（x64）。
 - 修复点击展开卡片时，若鼠标已在卡片外，卡片可能不自动收起的问题。
 - 修复圆形中心列重复混合造成的接缝。
 
-[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.2.1...feat/v0.3
+[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
 [v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1
 [v0.2.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.0
 [v0.1.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.1.0

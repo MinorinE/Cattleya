@@ -2,7 +2,7 @@
 
 Windows 10 / 11（x64）桌面音乐卡片。平时可以贴在任务栏或屏幕顶部，只留一行歌名或歌词；想换歌、勾掉待办或找回刚复制的文字时，展开同一张卡片即可。
 
-**本文对应 v0.3.0 开发分支，尚未正式发布。** 正式版本见 [GitHub Releases](https://github.com/MinorinE/Cattleya/releases)。版本差异见 [中文更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)。
+**本文对应 v0.3.0。** 可用版本见 [GitHub Releases](https://github.com/MinorinE/Cattleya/releases)。版本差异见 [中文更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)。
 
 ## 开始使用
 
