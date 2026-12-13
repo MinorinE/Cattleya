@@ -36,12 +36,38 @@ Windows 10 / 11（x64）桌面音乐卡片。平时可以贴在任务栏或屏�
 
 ### Agent 额度
 
-开启「Agent 额度」并应用，进入「额度配置」或在额度详情页点「配置」。选择 Codex、Claude、DeepSeek、Magpie、Antigravity 或自定义渠道，核对接口和认证方式，启用该渠道后点「保存并刷新」。
+在「设置 → 交互」启用并应用，再到「额度配置」选择来源，点「保存配置」。所有来源默认关闭。只有主动点额度标签、托盘入口或「刷新」才查询，冷却 5 分钟。悬停、滚轮经过、保存设置不会发起查询。进度条表示**剩余**，详情的重置倒计时按绘制时刻计算，不唤醒后台轮询。
 
-- 请使用有访问权限的**额度查询接口**。模型调用地址不一定能查余额，Cattleya 不会根据客户端登录态推算订阅额度。自定义渠道支持 GET/POST 和点分 JSON 路径。
-- 只有点击「读取本地配置」才尝试导入当前渠道支持的地址和配套开发者密钥。请先确认目标地址可信；不会读取浏览器登录态或 OAuth 令牌。自定义渠道从 `quota.ini` 的 `[custom]` 段读取。
-- 渠道设置写入 `quota.ini`，密钥用当前 Windows 用户的 DPAPI 加密到 `quota_secrets.dat`。不要把密钥写入网址或备注。更改接口、认证头或请求方法后需要重新填写密钥。
-- 进入额度页时，若没有缓存或已过冷却期（默认 5 分钟），会查询一次。也可手动刷新；不会在后台定时查询。
+- **Codex**：选择受信任的官方 `codex.exe`。刷新时通过 [App Server](https://developers.openai.com/codex/app-server/) 检查生效的官方配置与 ChatGPT 登录类型，读取用量窗口。配置无法验证、使用非 ChatGPT 登录等情况不会猜测额度。
+- **Antigravity**：选择受信任的 `agy.exe`，使用支持 [usage --json](https://antigravity.google/docs/cli/commands/usage/) 的版本及已登录的 Google 订阅。按 Gemini、Claude/GPT 分池，每池显示返回窗口中剩余比例最低的一项及该项重置时间。没有百分比时不按余额猜算。
+- **Claude Code**：只读自愿导出的[状态栏额度](https://code.claude.com/docs/en/statusline#rate-limit-usage)，不访问 OAuth、账号文件或网络。没有接入时提示配置快照，超过 24 小时或窗口已过期不显示旧额度。
+- **DeepSeek**：仅此项需要填写 API Key，使用固定的[官方余额接口](https://api-docs.deepseek.com/api/get-user-balance)。限流时保留上次余额，按服务端提供的等待秒数或延长冷却期处理，不自动重试。
+
+两个 CLI 必须由你选择本机可信的原生程序；刷新时会启动它们，登录和联网由官方客户端处理。请勿选用下载目录中的未知程序。路径和 DeepSeek 密钥经当前用户的 DPAPI 保护，随开关保存在 `%APPDATA%\Cattleya\quota-v4.dat`。旧版 `quota.ini` 和 `quota_secrets.dat` 不读取、不导入、不删除。
+
+<details>
+<summary>Claude Code：手动导出状态栏的两组数字（可选）</summary>
+
+若已有 PowerShell 状态栏脚本，在它解析标准输入 JSON 后加上以下片段（将 `$status` 换成脚本解析所得对象）。无需修改 Cattleya，也不要保存整份状态栏输入。未配置脚本时，先参阅上述官方状态栏文档；应用不会替你安装脚本或修改 Claude 设置。
+
+```powershell
+$usage = @{ captured_at = [DateTimeOffset]::UtcNow.ToUnixTimeSeconds() }
+foreach ($name in 'five_hour', 'seven_day') {
+    $window = $status.rate_limits.$name
+    if ($null -ne $window.used_percentage -and $null -ne $window.resets_at) {
+        $usage[$name] = @{
+            used_percentage = [double]$window.used_percentage
+            resets_at = [long]$window.resets_at
+        }
+    }
+}
+$dir = Join-Path $env:APPDATA Cattleya
+[void][IO.Directory]::CreateDirectory($dir)
+[IO.File]::WriteAllText((Join-Path $dir 'claude-usage.json'), ($usage | ConvertTo-Json -Compress))
+```
+
+只有可用的订阅窗口会出现。停用后如不需要导出，请移除此片段及快照文件。
+</details>
 
 ### 本机提醒与 Windows 通知
 

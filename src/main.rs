@@ -307,23 +307,6 @@ unsafe fn reload_quota_after_edit() {
     }
 }
 
-fn open_quota_config() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    let Some(owner) = MAIN_HWND.get() else { return };
-    let opened = quota::config_path().is_ok_and(|path| {
-        let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(owner, w!("open"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-        };
-        result.0 as isize > 32
-    });
-    if !opened {
-        unsafe { let _ = MessageBoxW(owner, w!("无法打开 quota.ini，请检查配置目录和文件关联。"), w!("Cattleya"), MB_ICONWARNING); }
-    }
-}
-
 // Only the UI thread resolves a live window or drains an owned queue. No
 // pointer or caller-supplied text is accepted through a window message.
 unsafe fn receive_notification(event: notifications::Event) {

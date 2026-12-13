@@ -328,7 +328,7 @@ macro_rules! config_fields {
         clipboard_limit: u32 = 30, (limit, MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT)
             => (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.), 24);
 
-        "\n# Agent 额度：在 quota.ini 配置平台，仅切入额度页或手动刷新时查询\n"
+        "\n# Agent 额度：在设置页启用数据源，仅主动进入或手动刷新时查询\n"
         enable_quota: bool = false, value => (EnableQuota, "Agent 额度", 2, Switch, 25);
 
         "\n# 任务栏闪烁和本机 --notify 提醒。仅保留 30 条内存历史；详情含窗口标题或推送正文。\n"

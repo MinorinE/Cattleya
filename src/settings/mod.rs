@@ -170,7 +170,7 @@ struct Page {
     scale: Cell<f32>,
     font: RefCell<Option<EditFont>>,
     edits: Vec<(Key, HWND)>,
-    quota_edits: [HWND; 2],
+    quota_secret: HWND,
     timer: Cell<u32>,
     resize_modal: Cell<bool>,
     refresh_hz: Cell<u32>,
@@ -480,7 +480,7 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             hwnd,
             main,
             edits,
-            quota_edits: input::create_quota_edits(hwnd, instance)?,
+            quota_secret: input::create_quota_secret(hwnd, instance)?,
             scale: Cell::new(s),
             font: RefCell::default(),
             ui: RefCell::new(Ui::new(config)),
@@ -543,10 +543,6 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
-        quota_page::READY => {
-            p.ui.borrow_mut().quota.receive(w.0);
-            p.request();
-        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as *mut _);
             SetBkMode(dc, TRANSPARENT);

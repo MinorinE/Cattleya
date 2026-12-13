@@ -1,5 +1,5 @@
 //! Quota is a read-only view of the already sanitized snapshot. No network,
-//! clocks, file access, or credential-bearing configuration on the paint path.
+//! polling, file access, or credential-bearing configuration on the paint path.
 use super::animation::Animation;
 use super::layout::content_rect;
 #[cfg(test)]
@@ -154,29 +154,14 @@ impl QuotaMasks {
     }
 }
 
-fn number(n: f64) -> String {
-    if n == 0.0 { return "0".to_owned(); }
-    if n.abs() >= 1e9 || n.abs() < 0.0001 { return format!("{n:.2e}"); }
-    let value = if n.abs() < 1.0 { format!("{n:.4}") } else { format!("{n:.2}") };
-    value.trim_end_matches('0').trim_end_matches('.').to_owned()
-}
-
-fn amount(row: &QuotaRow, deep: bool) -> (String, Option<f32>) {
-    let remaining = row.remaining.filter(|n| n.is_finite());
-    let total = row.total.filter(|n| n.is_finite() && *n > 0.0);
-    let fraction = remaining.zip(total).map(|(n, total)| (n / total).clamp(0.0, 1.0) as f32);
-    let mut value = if let Some(n) = remaining {
-        let mut value = number(n);
-        if let Some(t) = total.filter(|_| deep) { value.push_str(&format!(" / {}", number(t))); }
-        value
-    } else if let Some(n) = row.used.filter(|n| n.is_finite()) {
-        format!("已用 {}", number(n))
-    } else {
-        let value = if deep && row.error.is_some() { "—" } else { row.error.unwrap_or("待刷新") };
-        return (value.to_owned(), None);
-    };
-    if !row.unit.is_empty() { value.push(' '); value.push_str(&row.unit); }
-    (value, fraction)
+fn countdown(end: u64, now: u64) -> String {
+    let minutes = end.saturating_sub(now).div_ceil(60);
+    match minutes {
+        0 => "待刷新".to_owned(),
+        1..=59 => format!("{minutes}m"),
+        60..=1439 => format!("{}h {}m", minutes / 60, minutes % 60),
+        _ => format!("{}d {}h", minutes / 1440, minutes / 60 % 24),
+    }
 }
 
 impl Cache {
@@ -232,45 +217,68 @@ impl Cache {
             };
             text(surf, msg, g.list, 12.0, Style::Hint, t.mut_fg, 1.0)?;
         }
+        let now = crate::quota::unix_now();
         for (i, r) in g.rows() {
             let row = &rows[i];
             let right = r.right - if g.deep { 12.0 * s } else { 3.0 * s };
             let left = r.left + if g.deep { 12.0 * s } else { 3.0 * s };
-            let y = if g.deep { r.top + 17.0 * s } else { (r.top + r.bottom) * 0.5 - 3.0 * s };
+            let cy = (r.top + r.bottom) * 0.5;
+            let y = if g.deep { r.top + 15.0 * s } else { cy - 3.0 * s };
             if g.deep {
                 let tile = RectF { bottom: r.bottom - 5.0 * s, ..r };
                 surf.fill_rounded_rect(tile, 12.0 * s, t.fg, 0.052);
-                let mut note = if row.updated.is_empty() { String::new() } else { format!("更新 {}", row.updated) };
-                if let Some(err) = row.error.or(error) {
-                    if !note.is_empty() { note.push_str(" · "); }
-                    note.push_str(err);
-                    if err.contains("密钥") { note.push_str(" · 请点「配置」"); }
-                } else if let Some(reset) = &row.reset {
-                    if !note.is_empty() { note.push_str(" · "); }
-                    note.push_str("重置 ");
-                    note.push_str(reset);
-                }
-                let meta = rect(left, y + 9.0 * s, right, y + 27.0 * s);
-                text(surf, &note, meta, 11.0, Style::Meta, t.mut_fg, 1.0)?;
             }
-            let mid = left + (right - left) * if g.deep { 0.385 } else { 0.46 };
-            let name = rect(left, y - 10.0 * s, mid - 3.0 * s, y + 10.0 * s);
+            let mid = left + (right - left) * 0.41;
+            let name = rect(left, y - 10.0 * s, mid, y + 10.0 * s);
             let value = RectF { left: mid, right, ..name };
-            let (mut amount, fraction) = amount(row, g.deep);
-            if !g.deep {
-                if let Some(err) = row.error.or(error) { amount = err.to_owned(); }
+            let err = row.error.or(error);
+            let em = if g.deep { 13.0 } else { 11.5 };
+            text(surf, &row.name, name, em, Style::Name, t.fg, 1.)?;
+            let status = if let Some(message) = err {
+                if row.updated.is_empty() { message.to_owned() } else { format!("{message} · 缓存") }
+            } else if row.updated.is_empty() {
+                "待刷新".to_owned()
+            } else if row.cached {
+                format!("快照 · {}", row.updated)
+            } else {
+                format!("更新 {}", row.updated)
+            };
+            let ink = if err.is_some() { warning } else { t.mut_fg };
+            if row.windows.is_empty() {
+                let label = if row.balance.is_empty() || err.is_some() && !g.deep { &status } else { &row.balance };
+                text(surf, label, value, em, Style::Value, if err.is_some() { warning } else { t.fg }, 1.)?;
+                if g.deep && !row.balance.is_empty() {
+                    text(surf, &status, rect(left, y + 10.*s, right, y + 31.*s), 11., Style::Meta, ink, 1.)?;
+                }
+                continue;
             }
-            let ink = if row.error.is_some() || error.is_some() { t.mut_fg } else { t.fg };
-            let em = if g.deep { 13.0 } else { 12.0 };
-            text(surf, &row.name, name, em, Style::Name, t.fg, 1.0)?;
-            text(surf, &amount, value, em, Style::Value, ink, 1.0)?;
-            if let Some(f) = fraction {
-                let bottom = r.bottom - if g.deep { 14.0 * s } else { 3.0 * s };
-                let h = if g.deep { 4.0 * s } else { 2.5 * s };
-                let bar = rect(left, bottom - h, right, bottom);
-                surf.fill_rounded_rect(bar, h * 0.5, t.fg, 0.10);
-                let fill = RectF { right: left + (right - left) * f, ..bar };
-                surf.fill_rounded_rect(fill, h * 0.5, t.ac, 0.95);
+
+            if g.deep {
+                text(surf, &status, value, 11., Style::Value, ink, 1.)?;
+            } else {
+                let summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
+                    .collect::<Vec<_>>().join(" / ");
+                text(surf, &summary, value, em, Style::Value, t.fg, 1.)?;
+            }
+            let gap = 10. * s;
+            let width = (right - left + gap) / row.windows.len() as f32 - gap;
+            let bottom = r.bottom - if g.deep { 12. * s } else { 3. * s };
+            let bar_height = if g.deep { 3.5 * s } else { 2. * s };
+            for (j, w) in row.windows.iter().enumerate() {
+                let x = left + (width + gap) * j as f32;
+                if g.deep {
+                    let mut label = format!("{} {:.0}%", w.label, w.remaining);
+                    if let Some(end) = w.reset_at {
+                        label.push_str(" · ");
+                        label.push_str(&countdown(end, now));
+                    }
+                    text(surf, &label, rect(x, bottom - 24.*s, x + width, bottom - 5.*s),
+                        10.5, Style::Meta, t.fg, 0.9)?;
+                }
+                let bar = rect(x, bottom - bar_height, x + width, bottom);
+                surf.fill_rounded_rect(bar, bar_height * 0.5, t.fg, 0.10);
+                let fill = RectF { right: x + width * w.remaining as f32 / 100., ..bar };
+                if fill.right > x { surf.fill_rounded_rect(fill, bar_height * 0.5, t.ac, 0.95); }
             }
         }
         self.quota_masks.0.truncate(index);
@@ -359,20 +367,10 @@ mod tests {
     }
 
     #[test]
-    fn currency_is_not_a_percentage_and_progress_requires_a_known_total() {
-        let mut row = QuotaRow { remaining: Some(12.5), unit: "USD".into(), ..Default::default() };
-        assert_eq!(amount(&row, true), ("12.5 USD".into(), None));
-        row.total = Some(0.0);
-        assert_eq!(amount(&row, false).1, None);
-        row.total = Some(50.0);
-        assert_eq!(amount(&row, true), ("12.5 / 50 USD".into(), Some(0.25)));
-        row.remaining = Some(100.0);
-        assert_eq!(amount(&row, false).1, Some(1.0));
-        row.remaining = Some(-1.0);
-        assert_eq!(amount(&row, false).1, Some(0.0));
-        row.remaining = None;
-        row.error = Some("缺少密钥");
-        assert_eq!(amount(&row, false), ("缺少密钥".into(), None));
+    fn countdown_never_invents_credit_after_the_window_expires() {
+        assert_eq!(countdown(9100, 1000), "2h 15m");
+        assert_eq!(countdown(999, 1000), "待刷新");
+        assert_eq!(countdown(1001, 1000), "1m");
     }
 
     #[test]
