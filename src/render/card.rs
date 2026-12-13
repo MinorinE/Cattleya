@@ -13,7 +13,7 @@ use super::layout::buttons;
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
 use windows::core::Result;
-use windows::Win32::Foundation::{RECT, SIZE};
+use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::DirectWrite::{
     DWRITE_LINE_METRICS, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
     IDWriteFactory2,
