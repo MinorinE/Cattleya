@@ -2,7 +2,7 @@
 use super::*;
 use quota_page::Action;
 use widgets::{button, effects, PALETTE};
-use crate::quota::{AGY, CLAUDE, CODEX, DEEPSEEK, SOURCES};
+use crate::quota::SOURCES;
 
 pub(super) struct Layout {
     pub(super) targets: Vec<(Hit, Box2)>,
@@ -21,7 +21,6 @@ impl Ui {
         let mut add = |a, r| targets.push((Hit::Quota(a), r));
         for i in 0..SOURCES.len() {
             add(Enable(i), area(right - 34., y + 6., 28., 14.));
-            if matches!(i, CODEX | AGY) { add(Choose(i), area(right - 138., y, 86., 26.)); }
             y += 60.;
         }
         add(Input, area(h.x, y, width - 88., 30.));
@@ -66,17 +65,10 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
             Enable(i) => {
                 let enabled = u.quota.data.enabled[i];
                 widgets::toggle(g, surf, r, flag(enabled), effects(u, id));
-                let title = area(h.x, r.y - 6., r.x - h.x - 110., 26.);
+                let title = area(h.x, r.y - 6., r.x - h.x - 12., 26.);
                 g.text(surf, title, SOURCES[i], 0, LEFT, WHITE, 1.);
-                let hint = match i {
-                    CLAUDE => "仅导入 Claude Code 状态栏额度快照",
-                    DEEPSEEK => "仅查询 api.deepseek.com 官方余额",
-                    _ if u.quota.data.has(i) => "已选本机客户端 · 刷新时检查登录状态",
-                    CODEX => "选择可信的 codex.exe · 需登录 ChatGPT",
-                    _ => "选择可信的 agy.exe · 需登录 Google",
-                };
                 let status = area(h.x, r.y + 21., r.x - h.x + r.w, 21.);
-                g.text(surf, status, hint, 1, LEFT, PALETTE.label, 1.);
+                g.text(surf, status, u.quota.source_hint(i), 1, LEFT, PALETTE.label, 1.);
             }
             Input => {
                 let (hover, press, focus) = effects(u, id);
@@ -86,7 +78,6 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
                     g.text(surf, layout::edit_text(r), u.quota.secret_hint(), 0, LEFT, PALETTE.label, 1.);
                 }
             }
-            Choose(_) => button(g, surf, u, id, r, "选择程序", false),
             Clear => button(g, surf, u, id, r, "清除密钥", false),
             Save => button(g, surf, u, id, r, "保存配置", true),
         }
@@ -96,6 +87,7 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::quota::{AGY, CLAUDE, CODEX, DEEPSEEK};
     use Action::*;
 
     #[test]
@@ -107,6 +99,7 @@ mod tests {
             let targets = u.keyboard_targets();
             assert_eq!(targets.iter().filter(|t| matches!(t, Hit::Quota(Enable(_)))).count(), 4);
             assert_eq!(targets.iter().filter(|t| matches!(t, Hit::Quota(Input))).count(), 1);
+            assert_eq!(targets.iter().filter(|t| matches!(t, Hit::Quota(_))).count(), 7);
             assert!(u.scroll_limit() > 0.);
             for id in targets {
                 let Hit::Quota(action) = id else { continue };
@@ -132,10 +125,10 @@ mod tests {
         u.draft.enable_quota = true;
         u.change_page(QUOTA_PAGE);
         let targets = u.keyboard_targets();
-        for a in [Choose(CODEX), Choose(AGY), Input, Clear, Save] {
+        for a in [Enable(CODEX), Enable(CLAUDE), Enable(AGY), Enable(DEEPSEEK), Input, Clear, Save] {
             assert!(targets.contains(&Hit::Quota(a)));
         }
-        assert!(!targets.contains(&Hit::Quota(Choose(CLAUDE))));
+        assert_eq!(targets.iter().filter(|t| matches!(t, Hit::Quota(_))).count(), 7);
         assert!(!targets.contains(&Hit::Button(2)));
         assert!(!u.draft.settings_advanced);
     }

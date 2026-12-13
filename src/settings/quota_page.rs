@@ -1,11 +1,10 @@
-//! Four source toggles. A native client is selected explicitly, never via PATH.
+//! Four source toggles and the DPAPI-protected DeepSeek API key input.
 use super::*;
-use crate::quota::{self, Sensitive, Settings, AGY, CODEX, DEEPSEEK};
-use windows::{core::PWSTR, Win32::UI::Controls::Dialogs::*};
+use crate::quota::{local_status, Sensitive, Settings, AGY, CLAUDE, CODEX, DEEPSEEK};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
 pub(super) enum Action {
-    Enable(usize), Choose(usize), Input, Clear, Save,
+    Enable(usize), Input, Clear, Save,
 }
 
 impl Action {
@@ -17,29 +16,54 @@ pub(super) struct Form {
     pub(super) data: Settings,
     pub(super) editing: bool,
     pub(super) notice: &'static str,
+    statuses: [&'static str; 3],
     typed: Option<Sensitive<u16>>,
 }
 
 impl Form {
-    fn load() -> Self {
-        match Settings::load() {
-            Ok(data) => Self { data, notice: "保存后请手动刷新 · 冷却 5 分钟", ..Self::default() },
-            Err(notice) => Self { notice, ..Self::default() },
+    fn from_loaded(
+        loaded: std::result::Result<Settings, &'static str>,
+        statuses: [&'static str; 3],
+    ) -> Self {
+        match loaded {
+            Ok(data) => Self {
+                data,
+                notice: "保存后请手动刷新 · 冷却 5 分钟",
+                statuses,
+                ..Self::default()
+            },
+            Err(notice) => Self { notice, statuses, ..Self::default() },
         }
+    }
+
+    fn load() -> Self {
+        Self::from_loaded(
+            Settings::load(),
+            [local_status(CODEX), local_status(CLAUDE), local_status(AGY)],
+        )
+    }
+
+    pub(super) fn source_hint(&self, i: usize) -> &'static str {
+        if i == DEEPSEEK { "仅查询 api.deepseek.com 官方余额" } else { self.statuses[i] }
     }
 
     pub(super) fn secret_hint(&self) -> &'static str {
         if self.typed.is_some() { "新密钥待保存" }
-        else if self.data.has(DEEPSEEK) { "已加密保存（留空不变）" }
+        else if self.data.has_key() { "已加密保存（留空不变）" }
         else { "输入 DeepSeek API Key" }
     }
 
-    fn save(&mut self) -> std::result::Result<(), &'static str> {
+    fn stage_typed(&mut self) -> std::result::Result<(), &'static str> {
         if let Some(text) = &self.typed {
             if !text.0.iter().all(|&n| (33..=126).contains(&n)) { return Err("密钥格式不正确"); }
             let bytes = Sensitive(text.0.iter().map(|&n| n as u8).collect());
-            self.data.bind(DEEPSEEK, &bytes.0)?;
+            self.data.bind_key(&bytes.0)?;
         }
+        Ok(())
+    }
+
+    fn save(&mut self) -> std::result::Result<(), &'static str> {
+        self.stage_typed()?;
         self.data.save()?;
         self.typed = None;
         self.notice = "已保存 · 请在冷却结束后刷新";
@@ -84,43 +108,12 @@ impl Page {
         if !text.0.is_empty() { self.ui.borrow_mut().quota.typed = Some(text); }
     }
 
-    unsafe fn choose_cli(&self, i: usize) {
-        let mut buf = [0u16; 4096];
-        let mut dialog = OPENFILENAMEW {
-            lStructSize: std::mem::size_of::<OPENFILENAMEW>() as u32,
-            hwndOwner: self.hwnd,
-            lpstrFilter: if i == CODEX { w!("Codex\0codex.exe\0") } else { w!("Antigravity\0agy.exe\0") },
-            lpstrTitle: w!("仅选择你信任的官方客户端 · 刷新时将启动此程序"),
-            lpstrFile: PWSTR(buf.as_mut_ptr()),
-            nMaxFile: buf.len() as u32,
-            Flags: OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR | OFN_DONTADDTORECENT | OFN_PATHMUSTEXIST,
-            ..Default::default()
-        };
-        if !GetOpenFileNameW(&mut dialog).as_bool() { return; }
-        let Some(n) = buf.iter().position(|v| *v == 0) else { return };
-        let Ok(path) = String::from_utf16(&buf[..n]) else { return };
-        let mut u = self.ui.borrow_mut();
-        if u.page != QUOTA_PAGE { return; }
-        if !quota::native_path(i, std::path::Path::new(&path)) {
-            u.quota.notice = if i == AGY { "请选择本机 agy.exe" } else { "请选择本机 codex.exe" };
-            return;
-        }
-        u.quota.notice = match u.quota.data.bind(i, path.as_bytes()) {
-            Ok(()) => "已选择客户端，请保存",
-            Err(msg) => msg,
-        };
-    }
-
     pub(super) unsafe fn quota_action(&self, action: Action) {
         use Action::*;
         let mut u = self.ui.borrow_mut();
         if u.page != QUOTA_PAGE { return; }
         match action {
-            Enable(i) => u.quota.data.enabled[i] = !u.quota.data.enabled[i],
-            Choose(i) => {
-                drop(u);
-                self.choose_cli(i);
-            }
+            Enable(i) => u.quota.data.enabled[i] ^= true,
             Input => {
                 let Some(rect) = u.reveal_quota(Input) else { return };
                 u.quota.editing = true;
@@ -133,7 +126,7 @@ impl Page {
             }
             Clear => {
                 u.quota.typed = None;
-                u.quota.notice = match u.quota.data.bind(DEEPSEEK, &[]) {
+                u.quota.notice = match u.quota.data.bind_key(&[]) {
                     Ok(()) => "保存后清除 DeepSeek 密钥",
                     Err(msg) => msg,
                 };
@@ -173,5 +166,37 @@ mod tests {
         u.change_page(0);
         assert!(u.quota.typed.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn cached_local_statuses_and_deepseek_key_hints_stay_consistent() {
+        let mut form = Form::from_loaded(
+            Ok(Settings::default()),
+            ["已检测到登录文件", "未检测到 Claude 登录", "运行中"],
+        );
+        assert_eq!(form.source_hint(CODEX), "已检测到登录文件");
+        assert_eq!(form.source_hint(CLAUDE), "未检测到 Claude 登录");
+        assert_eq!(form.source_hint(AGY), "运行中");
+        assert_eq!(form.source_hint(DEEPSEEK), "仅查询 api.deepseek.com 官方余额");
+        assert_eq!(form.secret_hint(), "输入 DeepSeek API Key");
+
+        form.typed = Some(Sensitive("bad key".encode_utf16().collect()));
+        assert_eq!(form.stage_typed(), Err("密钥格式不正确"));
+        assert!(!form.data.has_key());
+
+        form.typed = Some(Sensitive("fixture-key".encode_utf16().collect()));
+        assert_eq!(form.secret_hint(), "新密钥待保存");
+        assert_eq!(form.stage_typed(), Ok(()));
+        form.typed = None;
+        assert!(form.data.has_key());
+        assert_eq!(form.secret_hint(), "已加密保存（留空不变）");
+
+        assert_eq!(form.data.bind_key(&[]), Ok(()));
+        assert!(!form.data.has_key());
+        assert_eq!(form.secret_hint(), "输入 DeepSeek API Key");
+
+        let err_form = Form::from_loaded(Err("额度配置损坏"), ["未检测到登录文件", "未检测到 Claude 登录", "未运行"]);
+        assert_eq!(err_form.notice, "额度配置损坏");
+        assert_eq!(err_form.source_hint(AGY), "未运行");
     }
 }

@@ -164,6 +164,15 @@ fn countdown(end: u64, now: u64) -> String {
     }
 }
 
+fn row_status(row: &QuotaRow, error: Option<&str>) -> String {
+    match error {
+        Some(msg) if row.cached => format!("{msg} · 缓存 {}", row.updated),
+        Some(msg) => msg.to_owned(),
+        None if row.updated.is_empty() => "待刷新".to_owned(),
+        None => format!("更新 {}", row.updated),
+    }
+}
+
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_quota(
@@ -228,27 +237,23 @@ impl Cache {
                 let tile = RectF { bottom: r.bottom - 5.0 * s, ..r };
                 surf.fill_rounded_rect(tile, 12.0 * s, t.fg, 0.052);
             }
-            let mid = left + (right - left) * 0.41;
+            let mid = left + (right - left) * if g.deep { 0.41 } else { 0.36 };
             let name = rect(left, y - 10.0 * s, mid, y + 10.0 * s);
             let value = RectF { left: mid, right, ..name };
             let err = row.error.or(error);
             let em = if g.deep { 13.0 } else { 11.5 };
             text(surf, &row.name, name, em, Style::Name, t.fg, 1.)?;
-            let status = if let Some(message) = err {
-                if row.updated.is_empty() { message.to_owned() } else { format!("{message} · 缓存") }
-            } else if row.updated.is_empty() {
-                "待刷新".to_owned()
-            } else if row.cached {
-                format!("快照 · {}", row.updated)
-            } else {
-                format!("更新 {}", row.updated)
-            };
+            let status = row_status(row, err);
             let ink = if err.is_some() { warning } else { t.mut_fg };
             if row.windows.is_empty() {
-                let label = if row.balance.is_empty() || err.is_some() && !g.deep { &status } else { &row.balance };
-                text(surf, label, value, em, Style::Value, if err.is_some() { warning } else { t.fg }, 1.)?;
-                if g.deep && !row.balance.is_empty() {
+                if !row.balance.is_empty() {
+                    text(surf, &row.balance, value, em, Style::Value, t.fg, 1.)?;
+                }
+                if g.deep {
                     text(surf, &status, rect(left, y + 10.*s, right, y + 31.*s), 11., Style::Meta, ink, 1.)?;
+                } else if row.balance.is_empty() || err.is_some() {
+                    let area = if row.balance.is_empty() { value } else { rect(left, cy + 4.*s, right, r.bottom) };
+                    text(surf, &status, area, 10., Style::Value, ink, 1.)?;
                 }
                 continue;
             }
@@ -256,9 +261,11 @@ impl Cache {
             if g.deep {
                 text(surf, &status, value, 11., Style::Value, ink, 1.)?;
             } else {
-                let summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
+                let mut summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
                     .collect::<Vec<_>>().join(" / ");
-                text(surf, &summary, value, em, Style::Value, t.fg, 1.)?;
+                if let Some(msg) = err { summary = format!("{msg} · {summary}"); }
+                text(surf, &summary, value, if err.is_some() { 10. } else { em }, Style::Value,
+                    if err.is_some() { warning } else { t.fg }, 1.)?;
             }
             let gap = 10. * s;
             let width = (right - left + gap) / row.windows.len() as f32 - gap;
@@ -269,8 +276,14 @@ impl Cache {
                 if g.deep {
                     let mut label = format!("{} {:.0}%", w.label, w.remaining);
                     if let Some(end) = w.reset_at {
-                        label.push_str(" · ");
-                        label.push_str(&countdown(end, now));
+                        let reset = countdown(end, now);
+                        if w.label.len() > 5 && width < 138. * s {
+                            label.push(' ');
+                            label.push_str(reset.split_once(' ').map_or(reset.as_str(), |(major, _)| major));
+                        } else {
+                            label.push_str(" · ");
+                            label.push_str(&reset);
+                        }
                     }
                     text(surf, &label, rect(x, bottom - 24.*s, x + width, bottom - 5.*s),
                         10.5, Style::Meta, t.fg, 0.9)?;
@@ -300,6 +313,14 @@ mod tests {
     use super::*;
     use crate::config::{CardStyle, DockMode, MIN_HEIGHT, MIN_WIDTH};
     use crate::quota::QuotaSnapshot;
+
+    #[test]
+    fn a_blocked_window_is_not_a_cached_response() {
+        let mut row = QuotaRow { updated: "12:04".into(), ..Default::default() };
+        assert_eq!(row_status(&row, Some("暂不可用")), "暂不可用");
+        row.cached = true;
+        assert_eq!(row_status(&row, Some("限流中")), "限流中 · 缓存 12:04");
+    }
 
     fn sample() -> Config {
         Config {

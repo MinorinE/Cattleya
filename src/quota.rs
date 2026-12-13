@@ -24,8 +24,12 @@ use crate::config::{app_data_dir, write_atomic};
 #[path = "quota_local.rs"]
 mod local;
 
-use local::read_local;
-pub(crate) use local::native_path;
+#[path = "quota_probe.rs"]
+mod probe;
+#[path = "quota_http.rs"]
+mod http;
+
+pub(crate) use local::local_status;
 
 pub(crate) const WM_QUOTA_READY: u32 = WM_APP + 9;
 const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
@@ -35,7 +39,7 @@ const KEY_ERROR: &str = "请重新配置密钥";
 const NETWORK: &str = "请求失败";
 const TIMEOUT: &str = "请求超时";
 const BAD_RESPONSE: &str = "响应格式不符";
-const LIMITED: &str = "429 限流";
+const LIMITED: &str = "限流中";
 type Checked<T> = Result<T, &'static str>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -69,26 +73,21 @@ pub(crate) const CODEX: usize = 0;
 pub(crate) const CLAUDE: usize = 1;
 pub(crate) const AGY: usize = 2;
 pub(crate) const DEEPSEEK: usize = 3;
-const BINDING: [&str; 4] = ["Cattleya/4/codex.exe", "", "Cattleya/4/agy.exe",
-    "Cattleya/4/GET https://api.deepseek.com/user/balance"];
+const BINDING: &str = "Cattleya/4/GET https://api.deepseek.com/user/balance";
 
-// Versioned, atomic profile. Never import old routing rules, opt-ins or secrets.
-// CLI paths are explicitly selected and bound independently from the API key.
 #[derive(Default)]
 pub(crate) struct Settings {
     pub(crate) enabled: [bool; 4],
-    sealed: [Vec<u8>; 4],
+    sealed: Vec<u8>,
 }
 
 impl Settings {
-    pub(crate) fn has(&self, i: usize) -> bool { !self.sealed[i].is_empty() }
+    pub(crate) fn has_key(&self) -> bool { !self.sealed.is_empty() }
 
-    pub(crate) fn bind(&mut self, i: usize, data: &[u8]) -> Checked<()> {
-        if i == DEEPSEEK && (data.len() > 4096 || !data.iter().all(u8::is_ascii_graphic)) {
-            return Err(KEY_ERROR);
-        }
-        self.sealed[i] = if data.is_empty() { Vec::new() }
-            else { dpapi(data, BINDING[i], true)?.0.clone() };
+    pub(crate) fn bind_key(&mut self, data: &[u8]) -> Checked<()> {
+        if data.len() > 4096 || !data.iter().all(u8::is_ascii_graphic) { return Err(KEY_ERROR); }
+        self.sealed = if data.is_empty() { Vec::new() }
+            else { std::mem::take(&mut dpapi(data, BINDING, true)?.0) };
         Ok(())
     }
 
@@ -109,8 +108,10 @@ impl Settings {
                 .ok_or(INI_ERROR)?;
             let (flag, hex) = rest.split_once(':').ok_or(INI_ERROR)?;
             settings.enabled[i] = flag.parse().map_err(|_| INI_ERROR)?;
+            // Ignore obsolete path payloads without decrypting or re-saving them.
+            if i != DEEPSEEK { continue; }
             if !hex.is_ascii() || hex.len() > 32768 || hex.len() % 2 != 0 { return Err(INI_ERROR); }
-            settings.sealed[i] = (0..hex.len()).step_by(2)
+            settings.sealed = (0..hex.len()).step_by(2)
                 .map(|j| u8::from_str_radix(&hex[j..j + 2], 16).map_err(|_| INI_ERROR))
                 .collect::<Checked<_>>()?;
         }
@@ -122,7 +123,9 @@ impl Settings {
         let mut text = String::new();
         for (i, name) in SOURCES.iter().enumerate() {
             let _ = write!(text, "{name}={}:", self.enabled[i]);
-            for b in &self.sealed[i] { let _ = write!(text, "{b:02x}"); }
+            if i == DEEPSEEK {
+                for b in &self.sealed { let _ = write!(text, "{b:02x}"); }
+            }
             text.push('\n');
         }
         text
@@ -147,9 +150,29 @@ pub(crate) fn unix_now() -> u64 {
     std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs()
 }
 
-// A server's Retry-After outlives switching away and even dropping the module.
-// Only the fixed DeepSeek HTTP provider owns this state, never the other rows.
-static BACKOFF: AtomicU64 = AtomicU64::new(0);
+// Server deadlines are independent and survive leaving the page or disabling the module.
+static BACKOFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+fn merge_row(row: &mut QuotaRow, result: Checked<QuotaRow>, cached: &[QuotaRow]) {
+    match result {
+        Ok(mut fresh) => {
+            fresh.id = row.id;
+            fresh.name = std::mem::take(&mut row.name);
+            let t = unsafe { GetLocalTime() };
+            fresh.updated = format!("{:02}:{:02}", t.wHour, t.wMinute);
+            *row = fresh;
+        }
+        Err(err) => {
+            if err == LIMITED {
+                if let Some(previous) = cached.iter().find(|old| old.id == row.id && !old.updated.is_empty()) {
+                    *row = previous.clone();
+                    row.cached = true;
+                }
+            }
+            row.error = Some(err);
+        }
+    }
+}
 
 type Reply = (u64, QuotaSnapshot);
 
@@ -169,12 +192,14 @@ impl Drop for Permit {
     fn drop(&mut self) { WORKERS.fetch_sub(1, Ordering::AcqRel); }
 }
 
-// The worker owns only encrypted settings. DPAPI and request header plaintext
-// are scoped to adding a single header, not the potentially slow response.
+// The UI thread owns the cooldown even if the module is disabled and re-created.
+thread_local! {
+    static LAST_REQUEST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+}
+
 #[derive(Default)]
 pub(crate) struct Quota {
     snapshot: Rc<QuotaSnapshot>,
-    last: Option<Instant>,
     generation: Arc<AtomicU64>,
     inbox: Option<mpsc::Receiver<Reply>>,
 }
@@ -193,7 +218,7 @@ impl Quota {
     }
 
     fn should_refresh(&self, now: Instant) -> bool {
-        !self.snapshot.loading && self.last.is_none_or(|at|
+        !self.snapshot.loading && LAST_REQUEST.get().is_none_or(|at|
             now.saturating_duration_since(at) >= DEFAULT_COOLDOWN)
     }
 
@@ -206,7 +231,7 @@ impl Quota {
         view.loading = true;
         view.error = None;
         self.inbox = Some(rx);
-        self.last = Some(now); // charge dispatch, not completion; leaving is not a bypass
+        LAST_REQUEST.set(Some(now));
         Some((id, tx))
     }
 
@@ -228,28 +253,12 @@ impl Quota {
                     for row in &mut snapshot.rows {
                         if !current() { return; }
                         let i = row.id as usize;
-                        let result = if i == DEEPSEEK {
-                            fetch(&settings.sealed[i], &current)
+                        let result = if unix_now() < BACKOFF[i].load(Ordering::Relaxed) {
+                            Err(LIMITED)
                         } else {
-                            read_local(i, &settings.sealed[i], &current)
+                            http::fetch(i, &settings.sealed, &current)
                         };
-                        match result {
-                            Ok(fresh) => {
-                                row.windows = fresh.windows;
-                                row.balance = fresh.balance;
-                                row.cached = fresh.cached;
-                                let t = unsafe { GetLocalTime() };
-                                row.updated = format!("{:02}:{:02}", t.wHour, t.wMinute);
-                            }
-                            Err(err) => {
-                                if err == LIMITED {
-                                    if let Some(old) = cached.iter().find(|old| old.id == row.id) {
-                                        *row = old.clone();
-                                    }
-                                }
-                                row.error = Some(err);
-                            }
-                        }
+                        merge_row(row, result, &cached);
                     }
                 }
                 Err(error) => snapshot.error = Some(error),
@@ -260,7 +269,7 @@ impl Quota {
         });
         if job.is_err() {
             self.inbox = None;
-            self.last = None;
+            LAST_REQUEST.set(None);
             let view = Rc::make_mut(&mut self.snapshot);
             view.loading = false;
             view.error = Some("无法启动刷新");
@@ -273,7 +282,6 @@ impl Quota {
         else { return false };
         if self.generation.load(Ordering::Acquire) != id { return false; }
         self.inbox = None;
-        self.last.get_or_insert_with(Instant::now);
         snapshot.epoch = id;
         self.snapshot = Rc::new(snapshot);
         true
@@ -287,11 +295,7 @@ impl Quota {
     }
 
     pub(crate) fn invalidate_profile(&mut self) {
-        // Saving configuration is neither consent for a new fetch nor a
-        // way to reset cooldown. Only an actual disable releases everything.
-        let timing = self.last;
         self.clear_and_shrink();
-        self.last = timing;
         self.prepare();
         Rc::make_mut(&mut self.snapshot).epoch = self.generation.load(Ordering::Acquire);
     }
@@ -299,16 +303,7 @@ impl Quota {
     pub(crate) fn clear_and_shrink(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.inbox = None;
-        if let Some(view) = Rc::get_mut(&mut self.snapshot) {
-            view.epoch = 0;
-            view.rows.clear();
-            view.rows.shrink_to_fit();
-            view.loading = false;
-            view.error = None;
-        } else {
-            self.snapshot = Rc::default();
-        }
-        self.last = None;
+        self.snapshot = Rc::default();
     }
 }
 
@@ -343,120 +338,13 @@ fn dpapi(bytes: &[u8], binding: &str, protect: bool) -> Checked<Sensitive<u8>> {
     }
 }
 
-type Raw = *mut c_void;
-#[link(name = "winhttp")]
-extern "system" {
-    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> Raw;
-    fn WinHttpSetTimeouts(h: Raw, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
-    fn WinHttpConnect(session: Raw, host: *const u16, port: u16, reserved: u32) -> Raw;
-    fn WinHttpOpenRequest(conn: Raw, method: *const u16, path: *const u16, version: *const u16,
-        referer: *const u16, types: *const *const u16, flags: u32) -> Raw;
-    fn WinHttpSetOption(h: Raw, option: u32, value: Raw, len: u32) -> i32;
-    fn WinHttpAddRequestHeaders(req: Raw, headers: *const u16, len: u32, modifiers: u32) -> i32;
-    fn WinHttpSendRequest(req: Raw, headers: *const u16, len: u32, data: Raw, n: u32, total: u32, context: usize) -> i32;
-    fn WinHttpReceiveResponse(req: Raw, reserved: Raw) -> i32;
-    fn WinHttpQueryHeaders(req: Raw, info: u32, header: *const u16, data: Raw, len: *mut u32, index: *mut u32) -> i32;
-    fn WinHttpReadData(req: Raw, data: Raw, len: u32, read: *mut u32) -> i32;
-    fn WinHttpCloseHandle(h: Raw) -> i32;
-}
-
-struct Http(Raw);
-
-impl Drop for Http {
-    fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } }
-}
-
-fn winhttp_error(code: Option<i32>) -> &'static str {
-    if code == Some(12002) { TIMEOUT } else { NETWORK }
-}
-
-fn check(ok: i32) -> Checked<()> {
-    if ok == 0 { Err(winhttp_error(io::Error::last_os_error().raw_os_error())) } else { Ok(()) }
-}
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
-impl Http {
-    fn open(handle: Raw) -> Checked<Self> {
-        if handle.is_null() { Err(NETWORK) } else { Ok(Self(handle)) }
-    }
-
-    fn authenticate(&self, sealed: &[u8]) -> Checked<()> {
-        let prefix = "Authorization: Bearer ";
-        let key = dpapi(sealed, BINDING[DEEPSEEK], false)?;
-        if key.0.is_empty() || !key.0.iter().all(u8::is_ascii_graphic) { return Err(KEY_ERROR); }
-        let mut value = Sensitive(Vec::with_capacity(prefix.len() + key.0.len() + 2));
-        value.0.extend(prefix.encode_utf16());
-        value.0.extend(key.0.iter().copied().map(u16::from));
-        value.0.extend([13, 10]);
-        // WINHTTP_ADDREQ_FLAG_ADD. WinHTTP takes a copy; drop and zero our two buffers now.
-        unsafe { check(WinHttpAddRequestHeaders(self.0, value.0.as_ptr(), value.0.len() as u32, 0x20000000)) }
-    }
-}
-
-fn backoff(seconds: Option<u64>) -> u64 {
-    seconds.unwrap_or(900).max(DEFAULT_COOLDOWN.as_secs())
-}
-
-fn fetch(sealed: &[u8], current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
-    if sealed.is_empty() { return Err("请配置密钥"); }
-    if unix_now() < BACKOFF.load(Ordering::Relaxed) { return Err(LIMITED); }
-    let until = Instant::now() + Duration::from_secs(9);
-    let active = || if current() && Instant::now() < until { Ok(()) } else { Err(TIMEOUT) };
-    unsafe {
-        active()?;
-        let session = Http::open(WinHttpOpen(wide("Cattleya/0.4").as_ptr(), 1, null(), null(), 0))?;
-        check(WinHttpSetTimeouts(session.0, 1500, 2000, 2000, 3500))?;
-        let conn = Http::open(WinHttpConnect(session.0, wide("api.deepseek.com").as_ptr(), 443, 0))?;
-        let req = Http::open(WinHttpOpenRequest(conn.0, wide("GET").as_ptr(), wide("/user/balance").as_ptr(),
-            null(), null(), null(), 0x00800000))?;
-        let mut disable = 7u32; // cookies, redirects, automatic authentication
-        check(WinHttpSetOption(req.0, 63, (&mut disable as *mut u32).cast(), 4))?;
-        req.authenticate(sealed)?;
-        let headers = wide("Accept: application/json\r\nContent-Type: application/json\r\n");
-        active()?;
-        check(WinHttpSendRequest(req.0, headers.as_ptr(), (headers.len() - 1) as u32, null_mut(), 0, 0, 0))?;
-        check(WinHttpReceiveResponse(req.0, null_mut()))?;
-        let (mut status, mut len) = (0u32, 4u32);
-        check(WinHttpQueryHeaders(req.0, 19 | 0x20000000, null(), (&mut status as *mut u32).cast(),
-            &mut len, null_mut()))?;
-        match status {
-            200 => {}
-            401 | 403 => return Err("认证失败"),
-            408 | 504 => return Err(TIMEOUT),
-            429 => {
-                let mut secs = 0u32;
-                let ok = WinHttpQueryHeaders(req.0, 36 | 0x20000000, null(), (&mut secs as *mut u32).cast(),
-                    &mut len, null_mut());
-                let wait = backoff((ok != 0).then_some(secs as u64));
-                BACKOFF.fetch_max(unix_now().saturating_add(wait), Ordering::Relaxed);
-                return Err(LIMITED);
-            }
-            _ => return Err(NETWORK),
-        }
-
-        // Bound even an erroneous reply and never put a raw server error in the UI/log.
-        const LIMIT: usize = 256 * 1024;
-        let mut bytes = Sensitive(Vec::with_capacity(LIMIT));
-        let mut buf = Sensitive(vec![0u8; 8192]);
-        loop {
-            active()?;
-            let mut n = 0;
-            check(WinHttpReadData(req.0, buf.0.as_mut_ptr().cast(), buf.0.len() as u32, &mut n))?;
-            if n == 0 { break; }
-            if bytes.0.len() + n as usize > LIMIT { return Err(BAD_RESPONSE); }
-            bytes.0.extend_from_slice(&buf.0[..n as usize]);
-        }
-        balance(std::str::from_utf8(&bytes.0).map_err(|_| BAD_RESPONSE)?)
-    }
-}
-
 // Borrow scalar text from the bounded response. No API-specific substring
 // searches: a path cannot match an error message or another array element.
 enum Json<'a> {
     Object(Vec<(&'a str, Self)>),
     Array(Vec<Self>),
     Value(&'a str),
+    Number(&'a str),
     Flag(bool),
     Null,
 }
@@ -512,7 +400,7 @@ impl<'a> Json<'a> {
                             || abs.ends_with('.') || abs.contains(".e") || abs.contains(".E")
                             || !word.parse::<f64>().is_ok_and(f64::is_finite)
                         { return None; }
-                        Some(Self::Value(word))
+                        Some(Self::Number(word))
                     }
                 }
             }
@@ -538,7 +426,10 @@ impl<'a> Json<'a> {
     }
 
     fn text(&self, path: &str) -> Option<&'a str> {
-        if let Self::Value(value) = self.get(path)? { Some((*value).trim()) } else { None }
+        match self.get(path)? {
+            Self::Value(value) | Self::Number(value) => Some((*value).trim()),
+            _ => None,
+        }
     }
 
     fn number(&self, path: &str) -> Option<f64> {
@@ -590,28 +481,31 @@ mod tests {
         assert!(Settings::decode("[deepseek]\nenabled=true").is_err());
         let mut s = Settings::default();
         assert!(s.rows().is_empty());
-        assert_eq!(fetch(&[], &|| true), Err("请配置密钥"));
+        assert_eq!(http::fetch(DEEPSEEK, &[], &|| true), Err("请配置密钥"));
         s.enabled[DEEPSEEK] = true;
-        assert!(s.bind(DEEPSEEK, b"bad\r\nheader").is_err());
-        s.bind(DEEPSEEK, b"fixture-only")?;
+        assert!(s.bind_key(b"bad\r\nheader").is_err());
+        s.bind_key(b"fixture-only")?;
         let file = s.encode();
         assert!(!file.contains("fixture-only"));
-        let copy = Settings::decode(&file)?;
-        let encrypted = &copy.sealed[DEEPSEEK];
-        assert_eq!(dpapi(encrypted, BINDING[DEEPSEEK], false)?.0.as_slice(), b"fixture-only");
-        assert!(dpapi(encrypted, BINDING[CODEX], false).is_err());
+        let upgraded = file.replace("Codex=false:", "Codex=false:deadbeef")
+            .replace("Antigravity=false:", "Antigravity=false:0102");
+        let copy = Settings::decode(&upgraded)?;
+        assert_eq!(copy.encode(), file);
+        let encrypted = &copy.sealed;
+        assert_eq!(dpapi(encrypted, BINDING, false)?.0.as_slice(), b"fixture-only");
+        assert!(dpapi(encrypted, "other binding", false).is_err());
         Ok(())
     }
 
     #[test]
-    fn deepseek_does_not_guess_balances_or_retry_rate_limits() -> Checked<()> {
+    fn deepseek_validates_balances_and_currencies() -> Checked<()> {
         let row = balance(r#"{"balance_infos":[{"currency":"CNY","total_balance":"12.3400"}]}"#)?;
         assert_eq!(row.balance, "12.3400 CNY");
         for invalid in [r#"{"data":{"balance":5}}"#, r#"{"balance_infos":[]}"#,
             r#"{"balance_infos":[{"currency":"USD","total_balance":"NaN"}]}"#] {
             assert!(balance(invalid).is_err());
         }
-        assert_eq!((backoff(Some(3600)), backoff(None), backoff(Some(1))), (3600, 900, 300));
+        assert_eq!(balance(r#"{"balance_infos":[{"currency":"USD","total_balance":1.5}]}"#)?.balance, "1.5 USD");
         Ok(())
     }
 
@@ -636,8 +530,17 @@ mod tests {
         let result = QuotaSnapshot { rows: vec![QuotaRow { id: 73, ..Default::default() }], ..Default::default() };
         assert!(tx.send((current, result)).is_ok() && q.take_ready());
         assert_eq!((q.snapshot().rows[0].id, q.epoch()), (73, current));
+        let later = now + DEFAULT_COOLDOWN * 2;
+        let Some((pending, late)) = q.begin(later) else { panic!("missing request before disable") };
+        let queued = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
+        assert!(late.send((pending, queued)).is_ok());
         q.clear_and_shrink();
+        assert!(!q.take_ready());
         assert_eq!(q.snapshot().rows.capacity(), 0);
+        assert!(late.send((pending, QuotaSnapshot::default())).is_err());
+        let mut replacement = Quota::default();
+        assert!(replacement.begin(later).is_none());
+        assert!(replacement.begin(later + DEFAULT_COOLDOWN).is_some());
         let mut bytes = *b"temporary";
         wipe(&mut bytes);
         assert!(bytes.iter().all(|b| *b == 0));
