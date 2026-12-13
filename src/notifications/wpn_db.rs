@@ -15,6 +15,7 @@ use std::path::{Component, Path, PathBuf, Prefix};
 use std::ptr::{null, null_mut};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
 
 use windows::{
     core::{Error, HRESULT, PCSTR, PCWSTR, Result},
@@ -31,7 +32,7 @@ use windows::{
             IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED},
             LibraryLoader::{GetProcAddress, LoadLibraryExW, LOAD_LIBRARY_SEARCH_SYSTEM32},
             SystemInformation::GetSystemDirectoryW,
-            Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects, INFINITE},
+            Threading::{CreateEventW, ResetEvent, SetEvent, WaitForMultipleObjects},
         },
         UI::{
             Shell::{SHGetKnownFolderPath, FOLDERID_LocalAppData, KF_FLAG_DEFAULT},
@@ -40,6 +41,7 @@ use windows::{
     },
 };
 
+const PROBE_INTERVAL: Duration = Duration::from_millis(1500);
 const DB: &str = "wpndatabase.db";
 const WAL: &str = "wpndatabase.db-wal";
 const SHM: &str = "wpndatabase.db-shm";
@@ -173,37 +175,101 @@ fn check_directory(dir: &Path) -> ReadResult<()> {
     Ok(())
 }
 
+// Capture before the snapshot: a commit racing the query must remain visible
+// to the next probe. The first 48 SHM bytes cover iChange/mxFrame, not the
+// read marks touched by a reader. Only this worker retains the fingerprint.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Fingerprint {
+    file: FileId,
+    db: [u8; 100],
+    wal: Option<([u8; 32], u64)>,
+    shm: Option<[u8; 48]>,
+}
+
+#[derive(Default)]
+enum Probe {
+    #[default]
+    Initial,
+    Settled(Fingerprint),
+    Retry(Fingerprint),
+}
+
+impl Probe {
+    fn needs_read(&self, current: &Fingerprint) -> bool {
+        !matches!(self, Self::Settled(previous) if previous == current)
+    }
+
+    fn finish(&mut self, current: Fingerprint, transient: bool) {
+        // A busy writer may outlast the short retries. Defer once per change;
+        // a persistently locked or incompatible DB must not become a SQL poll.
+        *self = if transient && !matches!(self, Self::Retry(prior) if *prior == current) {
+            Self::Retry(current)
+        } else {
+            Self::Settled(current)
+        };
+    }
+}
+
 fn monitor(dir: &Path, stop: &Event, show: bool, post: impl Fn(Update)) -> ReadResult<()> {
     check_directory(dir)?;
-    let mut watch = Watch::open(dir).map_err(|_| WATCH_FAILED)?;
-    let sql = Sqlite::load().ok_or("系统 SQLite 不可用")?;
+    let watch = Watch::open(dir).map_err(|_| WATCH_FAILED)?;
+    monitor_with_watch(dir, watch, stop, show, post)
+}
+
+fn monitor_with_watch(
+    dir: &Path, mut watch: Watch, stop: &Event, show: bool, post: impl Fn(Update),
+) -> ReadResult<()> {
     let mut base = Baseline::default();
+    let mut probe = Probe::default();
     let mut last_status = "";
+    let mut dirty = false;
     loop {
         if wait(stop, None, 0) == Wake::Stop { return Ok(()); }
-        let mut result = sql.read(dir, &mut base, show);
-        // No SQLite busy timeout. A short, cancellable retry only follows a
-        // real lock conflict, never an empty snapshot or an idle timer.
-        for _ in 0..2 {
-            if !matches!(result, Err(BUSY)) { break; }
-            if wait(stop, None, 40) == Wake::Stop { return Ok(()); }
-            result = sql.read(dir, &mut base, show);
-        }
-        let (status, rows) = match result {
-            Ok(rows) => (READY, rows),
-            Err(reason) => (reason, Vec::new()),
+        let result = match fingerprint(dir) {
+            Ok(before) if dirty || probe.needs_read(&before) => {
+                if wait(stop, None, 0) == Wake::Stop { return Ok(()); }
+                let sql = Sqlite::load().ok_or("系统 SQLite 不可用")?;
+                let mut rows = sql.read(dir, &mut base, show);
+                for _ in 0..2 {
+                    if !matches!(rows, Err(BUSY)) { break; }
+                    if wait(stop, None, 40) == Wake::Stop { return Ok(()); }
+                    rows = sql.read(dir, &mut base, show);
+                }
+                probe.finish(before, matches!(rows, Err(BUSY | UNAVAILABLE)));
+                Some(rows)
+            }
+            Ok(_) => None,
+            Err(reason) => {
+                probe = Probe::Initial;
+                Some(Err(reason))
+            }
         };
-        if last_status != status || !rows.is_empty() {
-            post(Update { status, rows });
-            last_status = status;
+        if let Some(result) = result {
+            let (status, rows) = match result {
+                Ok(rows) => (READY, rows),
+                Err(reason) => (reason, Vec::new()),
+            };
+            if last_status != status || !rows.is_empty() {
+                post(Update { status, rows });
+                last_status = status;
+            }
         }
 
-        // Re-arm before a short coalescing window. A burst costs one snapshot.
+        // Unrelated directory activity cannot postpone the fallback forever.
+        dirty = false;
+        let deadline = Instant::now() + PROBE_INTERVAL;
         loop {
-            if wait(stop, Some(&watch.event), INFINITE) != Wake::Change { return Ok(()); }
+            let left = deadline.saturating_duration_since(Instant::now());
+            if left.is_zero() { break; }
+            match wait(stop, Some(&watch.event), left.as_millis() as u32) {
+                Wake::Stop => return Ok(()),
+                Wake::Timeout => break,
+                Wake::Change => {}
+            }
             let hint = watch.consume().map_err(|_| WATCH_FAILED)?;
             if hint == Hint::Ignore { continue; }
             if hint == Hint::Reset { base = Baseline::default(); }
+            dirty = true;
             if wait(stop, None, 70) == Wake::Stop { return Ok(()); }
             if wait(stop, Some(&watch.event), 0) == Wake::Change
                 && watch.consume().map_err(|_| WATCH_FAILED)? == Hint::Reset {
@@ -343,6 +409,38 @@ fn present(path: &Path) -> ReadResult<bool> {
     }
 }
 
+// All inputs are direct children of the checked directory. Do not follow
+// reparse points, request write access or keep file handles between probes.
+fn header<const N: usize>(path: &Path) -> ReadResult<(FileId, [u8; N], u64)> {
+    let mut file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
+        .open(path).map_err(|_| UNAVAILABLE)?;
+    let mut info = BY_HANDLE_FILE_INFORMATION::default();
+    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
+        .map_err(|_| UNAVAILABLE)?;
+    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 { return Err(UNSAFE_PATH); }
+    let id = (info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow);
+    let size = (u64::from(info.nFileSizeHigh) << 32) | u64::from(info.nFileSizeLow);
+    let mut bytes = [0; N];
+    // A checkpoint can truncate the WAL to zero bytes.
+    let n = size.min(N as u64) as usize;
+    file.read_exact(&mut bytes[..n]).map_err(|_| UNAVAILABLE)?;
+    Ok((id, bytes, size))
+}
+
+fn fingerprint(dir: &Path) -> ReadResult<Fingerprint> {
+    check_directory(dir)?;
+    if !present(&dir.join(DB))? { return Err("等待通知库"); }
+    let (file, db, _) = header(&dir.join(DB))?;
+    let wal = if present(&dir.join(WAL))? {
+        let (_, bytes, size) = header(&dir.join(WAL))?;
+        Some((bytes, size))
+    } else { None };
+    let shm = if present(&dir.join(SHM))? {
+        Some(header(&dir.join(SHM))?.1)
+    } else { None };
+    Ok(Fingerprint { file, db, wal, shm })
+}
+
 // SQLite 3.22+: a read-only WAL connection may still create missing sidecars
 // and use existing shared-memory read marks. Never request creation. An ordinary
 // rollback database needs neither file. See sqlite.org/wal.html §5 and
@@ -353,21 +451,14 @@ fn preflight(dir: &Path) -> ReadResult<FileId> {
     let wal = present(&dir.join(WAL))?;
     let shm = present(&dir.join(SHM))?;
     present(&dir.join("wpndatabase.db-journal"))?;
-    let mut file = OpenOptions::new().read(true).custom_flags(FILE_FLAG_OPEN_REPARSE_POINT.0)
-        .open(dir.join(DB)).map_err(|_| UNAVAILABLE)?;
-    let mut info = BY_HANDLE_FILE_INFORMATION::default();
-    unsafe { GetFileInformationByHandle(HANDLE(file.as_raw_handle()), &mut info) }
-        .map_err(|_| UNAVAILABLE)?;
-    if info.dwFileAttributes & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 { return Err(UNSAFE_PATH); }
-    let mut header = [0; 20];
-    file.read_exact(&mut header).map_err(|_| UNAVAILABLE)?;
+    let (id, header, _) = header::<20>(&dir.join(DB))?;
     if &header[..16] != b"SQLite format 3\0" { return Err(UNAVAILABLE); }
     match (header[18], header[19]) {
         (2, 2) if !wal || !shm => return Err(NO_WAL),
         (1, 1) | (2, 2) => {}
         _ => return Err(UNAVAILABLE),
     }
-    Ok((info.dwVolumeSerialNumber, info.nFileIndexHigh, info.nFileIndexLow))
+    Ok(id)
 }
 
 // Keep DLL, connection and cursor alive in reverse destruction order.
@@ -462,11 +553,11 @@ impl Sqlite {
             "SELECT n.Id,h.PrimaryId,n.ArrivalTime,n.HandlerId, \
              CASE WHEN length(n.Payload)<=65536 THEN n.Payload END \
              FROM Notification n JOIN NotificationHandler h ON h.RecordId=n.HandlerId \
-             WHERE n.Type='toast' ORDER BY n.Id DESC LIMIT 30\0"
+             WHERE LOWER(n.Type)='toast' ORDER BY n.ArrivalTime DESC,n.Id DESC,n.HandlerId DESC LIMIT 30\0"
         } else {
             "SELECT n.Id,h.PrimaryId,n.ArrivalTime,n.HandlerId \
              FROM Notification n JOIN NotificationHandler h ON h.RecordId=n.HandlerId \
-             WHERE n.Type='toast' ORDER BY n.Id DESC LIMIT 30\0"
+             WHERE LOWER(n.Type)='toast' ORDER BY n.ArrivalTime DESC,n.Id DESC,n.HandlerId DESC LIMIT 30\0"
         };
         let mut stmt = Cursor(null_mut(), self.finalize);
         let rc = unsafe { (self.prepare)(db.0, query.as_ptr().cast(), -1, &mut stmt.0, null_mut()) };
@@ -569,7 +660,6 @@ fn entities(mut input: &str) -> Option<String> {
 mod tests {
     use super::*;
     use std::sync::{atomic::{AtomicUsize, Ordering}, mpsc};
-    use std::time::Duration;
 
     type TestResult = std::result::Result<(), Box<dyn std::error::Error>>;
 
@@ -611,6 +701,108 @@ mod tests {
         let mut code = unsafe { (sql.step)(stmt.0) };
         while code == 100 { code = unsafe { (sql.step)(stmt.0) }; }
         assert_eq!(code, 101);
+    }
+
+    #[test]
+    fn probe_detects_header_only_changes_but_not_read_marks_or_idle_ticks() -> TestResult {
+        let tmp = Scratch::new()?;
+        let sample = || fingerprint(&tmp.0);
+        let mut db = [0; 100];
+        let mut wal = [0; 64];
+        let mut shm = [0; 160];
+        fs::write(tmp.0.join(DB), db)?;
+        fs::write(tmp.0.join(WAL), wal)?;
+        fs::write(tmp.0.join(SHM), shm)?;
+        let mut probe = Probe::default();
+        assert!(probe.needs_read(&sample()?));
+        probe.finish(sample()?, false);
+        assert!(!probe.needs_read(&sample()?));
+
+        shm[105] = 1; // A reader mark lies beyond the first WAL-index header.
+        fs::write(tmp.0.join(SHM), shm)?;
+        assert!(!probe.needs_read(&sample()?));
+        shm[8] = 1;
+        fs::write(tmp.0.join(SHM), shm)?;
+        assert!(probe.needs_read(&sample()?));
+        probe.finish(sample()?, false);
+        assert!(!probe.needs_read(&sample()?));
+
+        wal[31] = 2;
+        fs::write(tmp.0.join(WAL), wal)?;
+        assert!(probe.needs_read(&sample()?));
+        probe.finish(sample()?, false);
+        fs::write(tmp.0.join(WAL), &wal[..48])?;
+        assert!(probe.needs_read(&sample()?));
+        let before = sample()?;
+        db[27] = 3; // A commit after the sample cannot be acknowledged by mistake.
+        fs::write(tmp.0.join(DB), db)?;
+        probe.finish(before, false);
+        assert!(probe.needs_read(&sample()?));
+        probe.finish(sample()?, true);
+        assert!(probe.needs_read(&sample()?));
+        probe.finish(sample()?, true);
+        assert!(!probe.needs_read(&sample()?));
+        fs::write(tmp.0.join(WAL), [])?;
+        assert!(probe.needs_read(&sample()?));
+        Ok(())
+    }
+
+    #[test]
+    fn mixed_case_toasts_use_arrival_order_before_limiting_both_queries() -> TestResult {
+        let tmp = Scratch::new()?;
+        let sql = Sqlite::load().ok_or("winsqlite3")?;
+        let db = tmp.create(&sql);
+        exec(&sql, &db, "WITH RECURSIVE seq(n) AS (SELECT 10 UNION ALL SELECT n+1 FROM seq WHERE n<45)
+             INSERT INTO Notification SELECT n,1,n,'toast',NULL FROM seq");
+        let mut base = Baseline::default();
+        assert!(sql.read(&tmp.0, &mut base, true)?.is_empty());
+        assert_eq!(base.newest.map(|k| k.id), Some(1));
+        exec(&sql, &db, "INSERT INTO Notification VALUES(2,1,101,'ToAsT','<text>new</text>')");
+        let fresh = sql.read(&tmp.0, &mut base, true)?;
+        assert_eq!(fresh.len(), 1);
+        assert_eq!(fresh[0].body.as_deref(), Some("new"));
+        exec(&sql, &db, "INSERT INTO Notification VALUES(3,1,101,'TOAST','<text>private</text>')");
+        let private = sql.read(&tmp.0, &mut base, false)?;
+        assert_eq!(private.len(), 1);
+        assert_eq!(private[0].key.id, 3);
+        assert!(private[0].body.is_none());
+        assert!(sql.read(&tmp.0, &mut base, true)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
+    fn silent_watch_recovers_committed_wal_before_writer_closes() -> TestResult {
+        let tmp = Scratch::new()?;
+        let sql = Sqlite::load().ok_or("winsqlite3")?;
+        let db = tmp.create(&sql);
+        exec(&sql, &db, "PRAGMA journal_mode=WAL");
+        exec(&sql, &db, "INSERT INTO Notification VALUES(2,1,101,'toast',NULL)");
+        let stop = Arc::new(Event::new(true)?);
+        let cancel = stop.clone();
+        let dir = tmp.0.clone();
+        let silent = dir.join("silent");
+        fs::create_dir(&silent)?;
+        let (tx, rx) = mpsc::channel();
+        let worker = thread::spawn(move || {
+            // No event from a sibling file can reach this watch. Exercise the
+            // real timeout route regardless of the runner's NTFS flush timing.
+            let Ok(watch) = Watch::open(&silent) else { panic!("test watch") };
+            let result = monitor_with_watch(&dir, watch, &cancel, false, |u| { let _ = tx.send(u); });
+            assert!(result.is_ok());
+        });
+        let reader = Reader { generation: 8, stop, worker: Some(worker), pending: Arc::new(Mutex::new(None)) };
+        let baseline = rx.recv_timeout(Duration::from_secs(5))?;
+        assert_eq!(baseline.status, READY);
+        assert!(baseline.rows.is_empty());
+        exec(&sql, &db, "INSERT INTO Notification VALUES(3,1,102,'Toast','<text>private</text>')");
+        let update = rx.recv_timeout(Duration::from_secs(6))?;
+        assert_eq!(update.status, READY);
+        assert_eq!(update.rows.len(), 1);
+        assert_eq!(update.rows[0].key.id, 3);
+        assert!(update.rows[0].body.is_none());
+        drop(reader);
+        assert!(matches!(rx.try_recv(), Err(mpsc::TryRecvError::Disconnected)));
+        Ok(())
     }
 
     #[test]
