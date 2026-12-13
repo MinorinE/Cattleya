@@ -2,6 +2,8 @@
 
 mod audio;
 mod clipboard;
+#[cfg(test)]
+mod startup_tests;
 mod config;
 mod desktop;
 mod frame;
@@ -10,6 +12,7 @@ mod interaction;
 mod lyrics;
 mod netease_cdp;
 mod netease_log;
+mod notice;
 mod notifications;
 mod quota;
 mod render;
@@ -78,6 +81,14 @@ pub(crate) fn log(message: std::fmt::Arguments<'_>) {
     }
 }
 
+// Session-local identity follows a row across insertions, sorts and snapshots.
+// It is never derived from private text or added to the on-disk format.
+fn next_row_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 // A frame may hold the old vector across a reentrant Win32 callback. Detach
 // instead of cloning its strings just to free them.
 fn clear_rows<T>(rows: &mut std::rc::Rc<Vec<T>>) {
@@ -87,6 +98,10 @@ fn clear_rows<T>(rows: &mut std::rc::Rc<Vec<T>>) {
     } else {
         *rows = Default::default();
     }
+}
+
+fn diagnostics_enabled(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
+    args.eq([std::ffi::OsString::from("--diagnostics")])
 }
 
 fn init_log() -> io::Result<()> {
@@ -101,20 +116,21 @@ fn init_log() -> io::Result<()> {
     };
     let _ = LOG.set(Mutex::new(file));
     std::panic::set_hook(Box::new(|info| {
-        // PanicHookInfo's Display includes file:line:column and the panic message.
-        log(format_args!("PANIC {info}"));
+        if let Some(at) = info.location() {
+            log(format_args!("PANIC {}:{}", at.file(), at.line()));
+        }
     }));
     if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
-    log(format_args!("Starting Cattleya {} PID={} exe={}", updater::TAG, std::process::id(), exe.display()));
+    log(format_args!("Starting Cattleya {} PID={}", updater::TAG, std::process::id()));
     Ok(())
 }
 
 fn main() -> ExitCode {
     if let Some(code) = notifications::cli() { return code; }
     let Ok(backup) = updater::resume() else { return ExitCode::FAILURE };
-    if let Err(error) = init_log() {
-        eprintln!("Cannot initialize debug.log: {error}");
-        return ExitCode::FAILURE;
+    if diagnostics_enabled(std::env::args_os().skip(1)) {
+        // Installation folders are often read-only. Logging is never required.
+        let _ = init_log();
     }
     match unsafe { run(backup) } {
         Ok(()) => {
@@ -239,6 +255,7 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
 
 pub(crate) fn select_module(requested: ActiveModule) {
     let module = CONFIG.with(|slot| requested.resolve(&slot.borrow()));
+    if inline_edit::is_open() && module != MODULE.get() { return; }
     if module == ActiveModule::Todo {
         TODOS.with(|slot| {
             if slot.borrow().is_none() {
@@ -250,52 +267,43 @@ pub(crate) fn select_module(requested: ActiveModule) {
         });
     }
     if MODULE.replace(module) != module {
-        if module == ActiveModule::Quota { refresh_quota(false); }
+        QUOTA.with(|slot| {
+            if let Some(engine) = slot.borrow_mut().as_mut() { engine.cancel_pending(); }
+        });
         interaction::list_changed(true);
-        unsafe { inline_edit::hide(); }
         interaction::HOVER.set(None);
         sync_audio();
     }
 }
 
-// Only page entry and explicit UI actions reach this function. No timer.
-fn refresh_quota(force: bool) -> bool {
+// Only a clicked tab or tray command enters a task. Wheel navigation and
+// presentation restoration use select_module, which never starts a request.
+pub(crate) fn enter_module(requested: ActiveModule) {
+    select_module(requested);
+    if requested == ActiveModule::Quota && MODULE.get() == requested && refresh_quota() {
+        interaction::list_changed(false);
+    }
+}
+
+fn refresh_quota() -> bool {
     let Some(hwnd) = MAIN_HWND.get() else { return false };
-    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, force)))
+    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd)))
 }
 
 // Saving a profile replaces the entire request generation, even during a fetch.
 // Only apply_modules may create an engine; editing cannot opt a user into quota.
-unsafe fn reload_quota_after_edit(refresh: bool) {
+unsafe fn reload_quota_after_edit() {
     QUOTA.with(|slot| {
         if let Some(engine) = slot.borrow_mut().as_mut() {
-            engine.clear_and_shrink();
+            engine.invalidate_profile();
         }
     });
     runtime::try_update_renderer(render::Renderer::invalidate_quota);
-    if refresh { refresh_quota(true); }
     if MODULE.get() == ActiveModule::Quota {
         interaction::list_changed(true);
         if let Some(hwnd) = MAIN_HWND.get().filter(|_| MORPH.get() > 0.0) {
             warn("quota profile changed", redraw(hwnd));
         }
-    }
-}
-
-fn open_quota_config() {
-    use std::os::windows::ffi::OsStrExt;
-    use windows::core::PCWSTR;
-    use windows::Win32::UI::Shell::ShellExecuteW;
-    let Some(owner) = MAIN_HWND.get() else { return };
-    let opened = quota::config_path().is_ok_and(|path| {
-        let file: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        let result = unsafe {
-            ShellExecuteW(owner, w!("open"), PCWSTR(file.as_ptr()), PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL)
-        };
-        result.0 as isize > 32
-    });
-    if !opened {
-        unsafe { let _ = MessageBoxW(owner, w!("无法打开 quota.ini，请检查配置目录和文件关联。"), w!("Cattleya"), MB_ICONWARNING); }
     }
 }
 
@@ -311,17 +319,17 @@ unsafe fn receive_notification(event: notifications::Event) {
         // A database status change is not a new notification.
         let snapshot = engine.snapshot();
         let badge = if before != snapshot.rows.first().map(|r| r.id)
-            && CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
+            && CONFIG.with(|c| notice::eligible(&c.borrow()))
             && IsWindowVisible(hwnd).as_bool() && engine.session_unlocked()
         {
-            snapshot.rows.first().map(render::island_badge)
+            snapshot.rows.first().map(|row| (row.id, render::island_badge(row)))
         } else { None };
         Some(badge)
     });
     let Some(badge) = change else { return };
-    let mut repaint = false;
-    if let Some(text) = badge {
-        frame::show_notification(text, std::time::Instant::now());
+    let mut repaint = notice::active(); // The active ID could have fallen out of the history.
+    if let Some((id, text)) = badge {
+        notice::show(id, text, std::time::Instant::now());
         repaint = true;
     }
     if MODULE.get() == ActiveModule::Notifications {
@@ -363,7 +371,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || c.netease_log_progress != old.netease_log_progress || c.netease_cdp_port != old.netease_cdp_port
         || c.favorite_hotkey != old.favorite_hotkey;
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
-        inline_edit::hide();
+        runtime::try_update_renderer(render::Renderer::clear_static_cache);
         interaction::discard_pointer(hwnd);
     }
     if dock_changed {
@@ -423,8 +431,25 @@ unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if desktop::on_taskbar_created(hwnd, message) { return LRESULT(0); }
+    if message == WM_KEYDOWN && wparam.0 == VK_ESCAPE_KEY {
+        // Normally the owned EDIT gets the key. Never tear down its IME session.
+        if inline_edit::is_open() || lparam.0 & (1 << 30) != 0 { return LRESULT(0); }
+    }
     if let Some(value) = interaction::pointer_message(hwnd, message, wparam, lparam) { return value; }
-    let reason = match message {
+    match message {
+        // Deliver this same click to the card; keep the owned EDIT out of the
+        // activation exchange while its draft is being committed.
+        WM_MOUSEACTIVATE if inline_edit::is_open() => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN if inline_edit::is_open() => {
+            inline_edit::finish(false);
+            warn("finish todo", redraw(hwnd));
+            return LRESULT(0);
+        }
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
+            inline_edit::suspend();
+            return DefWindowProcW(hwnd, message, wparam, lparam);
+        }
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
@@ -451,11 +476,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         inline_edit::WM_TODO_SUBMIT => {
-            if let Some(text) = inline_edit::take_submission() {
-                if MODULE.get() == ActiveModule::Todo && interaction::submit_todo(&text) {
-                    warn("add todo", redraw(hwnd));
-                }
-            }
+            let saved = inline_edit::take_submission().is_some_and(|text|
+                MODULE.get() == ActiveModule::Todo && CONFIG.with(|c| c.borrow().enable_todo)
+                    && interaction::submit_todo(&text));
+            return LRESULT(saved as isize);
+        }
+        inline_edit::WM_TODO_REDRAW => {
+            warn("refresh todo", redraw(hwnd));
             return LRESULT(0);
         }
         WM_APP_TRAY => {
@@ -463,6 +490,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DPICHANGED => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
             if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
                 if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
@@ -482,6 +510,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
@@ -527,36 +556,49 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         lyrics::WM_LYRICS_READY => {
             let ready = LYRICS.with(|slot| slot.borrow_mut().as_mut().is_some_and(lyrics::Lyrics::take_ready));
-            if ready { warn("lyrics ready", redraw(hwnd)); }
+            if ready {
+                settings::on_media_update();
+                warn("lyrics ready", redraw(hwnd));
+            }
             return LRESULT(0);
         }
         WM_APP_MEDIA_UPDATE => {
-            sync_lyrics(hwnd);
-            sync_audio();
-            smtc::log_update(wparam.0 as u64);
-            desktop::update_tray(hwnd);
-            settings::on_media_update();
-            if let Err(err) = redraw(hwnd) { log(format_args!("WARN media redraw: {err}")); }
+            use smtc::Change;
+            match smtc::take_update() {
+                Change::None => {}
+                Change::Track | Change::Playback => {
+                    sync_lyrics(hwnd);
+                    sync_audio();
+                    smtc::log_update();
+                    desktop::update_tray(hwnd);
+                    settings::on_media_update();
+                    warn("media redraw", redraw(hwnd));
+                }
+                change => {
+                    // The log can supply the NCM ID after the native clock.
+                    if change == Change::Clock {
+                        sync_lyrics(hwnd);
+                        settings::on_media_update();
+                    }
+                    warn("timeline redraw", frame::timeline_changed(hwnd, change));
+                }
+            }
             return LRESULT(0);
         }
-        WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
-        WM_KILLFOCUS if inline_edit::is_open() => {
-            // The owned EDIT takes focus synchronously during ShowWindow.
+        WM_RBUTTONUP => { if !inline_edit::is_open() && on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
+        WM_KILLFOCUS | WM_ACTIVATEAPP if inline_edit::is_open() => {
+            // Showing the owned EDIT and switching IME candidates can both move focus.
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
-            inline_edit::hide();
             if interaction::dismiss_deep() { warn("leave deep card", redraw(hwnd)); }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY && lparam.0 & (1 << 30) == 0 => {
-            if interaction::dismiss_deep() || DEEP_T.get() > 0.0 {
-                warn("collapse deep card", redraw(hwnd));
-                return LRESULT(0);
-            }
-            "Escape"
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => {
+            if interaction::escape() { warn("return to card", redraw(hwnd)); }
+            return LRESULT(0);
         }
-        WM_CLOSE => "WM_CLOSE",
+        WM_CLOSE => (),
         WM_DESTROY => {
             stop_notifications();
             inline_edit::shutdown();
@@ -576,7 +618,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };
     if updater::installing() { return LRESULT(0); }
-    log(format_args!("Close requested: {reason}"));
+    log(format_args!("Close requested: WM_CLOSE"));
     if let Err(error) = DestroyWindow(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));
     }

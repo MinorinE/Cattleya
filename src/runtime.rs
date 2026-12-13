@@ -115,7 +115,8 @@ pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
         && CONFIG.with(|slot| {
             let c = slot.borrow();
-            c.spectrum_enabled && (MORPH.get() < 1.0 || MODULE.get() == ActiveModule::Music)
+            c.spectrum_enabled && (MORPH.get() < 1.0
+                || interaction::shown_page().0 == ActiveModule::Music && !crate::notice::active())
                 && (MORPH.get() > 0.0 || match c.dock_mode {
                 DockMode::Strip => false,
                 DockMode::MiniLeft | DockMode::MiniRight => c.mini_style == MiniStyle::Capsule,
@@ -151,10 +152,10 @@ pub(super) fn stop_lyrics() {
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
 pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let (changed, closing, start_lyrics, reset_notifications) = CONFIG.with(|slot| {
+    let (changed, closing, lyrics_changed, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
-            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
+            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics);
         let notification_options = |v: &config::Config|
             (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
         let reset_notifications = notification_options(&shown) != notification_options(c);
@@ -164,10 +165,13 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
             || (shown.enable_clipboard && !c.enable_clipboard)
             || (shown.enable_quota && !c.enable_quota)
             || (shown.enable_lyrics && !c.enable_lyrics);
-        let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
+        let lyrics_changed = shown.enable_lyrics != c.enable_lyrics;
         shown.copy_modules_from(c);
-        (changed, closing, start_lyrics, reset_notifications)
+        shown.karaoke_lyrics = c.karaoke_lyrics;
+        (changed, closing, lyrics_changed, reset_notifications)
     });
+    interaction::release_disabled(c);
+    if !c.enable_todo { crate::inline_edit::hide(); }
     if reset_notifications || !c.enable_notifications { stop_notifications(); }
     if closing { try_update_renderer(render::Renderer::release_modules); }
     if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
@@ -186,8 +190,12 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     } else {
         stop_quota();
     }
-    if !c.enable_lyrics { stop_lyrics(); }
-    if start_lyrics { sync_lyrics(hwnd); }
+    if lyrics_changed {
+        WORKER.with(|slot| {
+            if let Some(worker) = slot.borrow().as_ref() { worker.configure(c); }
+        });
+        if c.enable_lyrics { sync_lyrics(hwnd); } else { stop_lyrics(); }
+    }
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
     if !c.enable_todo {
         if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }

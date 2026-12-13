@@ -14,7 +14,9 @@ fn expanded_islands_only_slide_even_after_a_vertical_or_large_drag() {
             let window = RECT { left: -1120, top: if dock_mode == DockMode::IslandTop { work.top } else { 320 },
                 ..Default::default() };
             c.island_offset_x = window.left - base;
-            let press = CardPress::new(&c, 96, window, POINT { x: 48, y: 56 }, 1.0, depth);
+            let card = render::CardManifest::sample(&c, render::ActiveModule::Music,
+                1.0, 1.0, depth, Default::default());
+            let press = CardPress::new(&c, 96, window, POINT { x: 48, y: 56 }, 1.0, card.bounds);
             let DragTarget::Island { top, offset } = press.target else { panic!("island detached") };
             assert_eq!(top, window.top);
             for (dx, dy) in [(4, 0), (0, 4), (-5, 100), (4000, 600), (-4000, -600)] {

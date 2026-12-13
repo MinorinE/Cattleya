@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotificationHit {
-    Activate(u64), // Stable local ID; only flashing windows have a target.
+    Activate(u64), // Stable local ID, never the label or payload.
     ClearOne(u64),
     ClearAll,
 }
@@ -42,8 +42,9 @@ fn preview(entry: &Entry, show_body: bool) -> String {
     }
 }
 
-struct Row<'a> {
-    entry: &'a Entry,
+struct Row {
+    id: u64,
+    activatable: bool,
     tile: RectF,
     name: RectF,
     time: RectF,
@@ -51,8 +52,9 @@ struct Row<'a> {
     clear: Option<RectF>,
 }
 
-pub(crate) struct NotificationLayout<'a> {
-    entries: &'a [Entry],
+pub(super) struct NotificationLayout {
+    rows: Vec<Row>,
+    total: usize,
     body: RectF,
     heading: RectF,
     clear_all: Option<RectF>,
@@ -60,17 +62,20 @@ pub(crate) struct NotificationLayout<'a> {
     deep: bool,
     interactive: bool,
     actions_visible: bool,
-    s: f32,
-    first: usize,
+    pub(super) first: usize,
     capacity: usize,
-    pitch: f32,
 }
 
-impl<'a> NotificationLayout<'a> {
-    pub(crate) fn new(c: &Config, s: f32, morph: f32, deep_t: f32, view: ModuleView<'a>) -> Self {
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
-        let entries = view.notifications.filter(|_| c.enable_notifications)
-            .map_or(&[][..], |snapshot| snapshot.rows.as_slice());
+impl NotificationLayout {
+    #[cfg(test)]
+    fn new(c: &Config, s: f32, morph: f32, deep_t: f32, view: ModuleView<'_>) -> Self {
+        Self::for_card(c, card_rect_at(c, morph, deep_t, s), s, morph, deep_t, view)
+    }
+
+    pub(super) fn for_card(c: &Config, card: windows::Win32::Foundation::RECT, s: f32,
+        morph: f32, deep_t: f32, view: ModuleView<'_>) -> Self {
+        let body = content_rect(c, card, s);
+        let entries = view.notifications.map_or(&[][..], |snapshot| snapshot.rows.as_slice());
         let deep = deep_t >= 0.5;
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let left = (body.left + pad).round();
@@ -85,36 +90,21 @@ impl<'a> NotificationLayout<'a> {
         let height = list.bottom - list.top;
         let capacity = if deep { (height / (54.0 * s)).floor() as usize } else { 2 };
         let pitch = (height / capacity.max(1) as f32).min(if deep { 64.0 * s } else { 48.0 * s });
-        let first = if deep && capacity > 0 { view.scroll.min(entries.len().saturating_sub(capacity)) } else { 0 };
-        Self {
-            entries, body, heading, clear_all, list, deep, s, first, capacity, pitch,
-            actions_visible: detail_alpha(deep_t) >= 0.5,
-            interactive: c.enable_notifications && morph >= 0.90,
-        }
-    }
-
-    pub(crate) fn max_scroll(&self) -> usize {
-        if self.deep && self.capacity > 0 { self.entries.len().saturating_sub(self.capacity) } else { 0 }
-    }
-
-    pub(crate) fn in_list(&self, x: i32, y: i32) -> bool {
-        self.interactive && self.deep && inside(self.list, x, y)
-    }
-
-    fn rows(&self) -> impl Iterator<Item = Row<'a>> + '_ {
-        let s = self.s;
-        let list = self.list;
-        let n = self.capacity.min(self.entries.len() - self.first);
-        let slack = list.bottom - list.top - self.pitch * n as f32;
-        let start = list.top + if self.deep { 0.0 } else { slack.max(0.0) * 0.5 };
-        let inset = if self.deep { 10.0 * s } else { 3.0 * s };
-        let entries = self.entries;
-        entries[self.first..self.first + n].iter().enumerate().map(move |(i, entry)| {
-            let top = start + i as f32 * self.pitch;
-            let bottom = top + self.pitch - if self.deep { 5.0 * s } else { 0.0 };
+        let total = entries.len();
+        let first = if deep && capacity > 0 {
+            view.resolve(super::ActiveModule::Notifications, total).unwrap_or(view.scroll)
+                .min(total.saturating_sub(capacity))
+        } else { 0 };
+        let n = capacity.min(total - first);
+        let slack = list.bottom - list.top - pitch * n as f32;
+        let start = list.top + if deep { 0.0 } else { slack.max(0.0) * 0.5 };
+        let inset = if deep { 10.0 * s } else { 3.0 * s };
+        let rows = entries[first..first + n].iter().enumerate().map(|(i, entry)| {
+            let top = start + i as f32 * pitch;
+            let bottom = top + pitch - if deep { 5.0 * s } else { 0.0 };
             let tile = rect(list.left, top, list.right, bottom);
             let y = (top + bottom) * 0.5;
-            let clear = self.deep.then(|| rect(list.right - 32.0 * s, y - 14.0 * s,
+            let clear = deep.then(|| rect(list.right - 32.0 * s, y - 14.0 * s,
                 list.right - 4.0 * s, y + 14.0 * s));
             let left = list.left + inset;
             let right = clear.map_or(list.right - inset, |r| r.left - 2.0 * s);
@@ -122,8 +112,21 @@ impl<'a> NotificationLayout<'a> {
             let time = rect(right - 38.0 * s, y - line, right, y);
             let name = rect(left, y - line, time.left - 2.0 * s, y);
             let body = rect(left, y, right, y + line);
-            Row { entry, tile, name, time, body, clear }
-        })
+            Row { id: entry.id, activatable: entry.target.is_some(), tile, name, time, body, clear }
+        }).collect();
+        Self {
+            rows, total, body, heading, clear_all, list, deep, first, capacity,
+            actions_visible: detail_alpha(deep_t) >= 0.5,
+            interactive: c.enable_notifications && morph >= 0.90,
+        }
+    }
+
+    pub(super) fn max_scroll(&self) -> usize {
+        if self.deep && self.capacity > 0 { self.total.saturating_sub(self.capacity) } else { 0 }
+    }
+
+    pub(super) fn in_list(&self, x: i32, y: i32) -> bool {
+        self.interactive && self.deep && inside(self.list, x, y)
     }
 
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<NotificationHit> {
@@ -132,12 +135,23 @@ impl<'a> NotificationLayout<'a> {
             return Some(NotificationHit::ClearAll);
         }
         if !inside(self.list, x, y) { return None; }
-        let row = self.rows().find(|r| inside(r.tile, x, y))?;
+        let row = self.rows.iter().find(|r| inside(r.tile, x, y))?;
         if row.clear.is_some_and(|r| inside(r, x, y)) {
-            return Some(NotificationHit::ClearOne(row.entry.id));
+            return Some(NotificationHit::ClearOne(row.id));
         }
-        row.entry.target.map(|_| NotificationHit::Activate(row.entry.id))
+        row.activatable.then_some(NotificationHit::Activate(row.id))
     }
+}
+
+fn activity_button(c: &Config, s: f32, morph: f32) -> RectF {
+    let card = card_rect_at(c, morph, 0.0, s);
+    let right = card.right as f32 - 13.0 * s;
+    let top = card.top as f32 + 9.0 * s;
+    rect(right - 54.0 * s, top, right, top + 26.0 * s)
+}
+
+pub(crate) fn notice_back_hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) -> bool {
+    morph >= 0.90 && inside(activity_button(c, super::effective_scale(c, dpi), morph), x, y)
 }
 
 impl Cache {
@@ -145,11 +159,10 @@ impl Cache {
     pub(super) unsafe fn draw_notifications(
         &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
         fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
-        morph: f32, view: ModuleView<'_>, opacity: f32,
+        morph: f32, view: ModuleView<'_>, g: &NotificationLayout, opacity: f32,
     ) -> Result<()> {
         use NotificationHit::*;
         if !c.enable_notifications { return Ok(()); }
-        let g = NotificationLayout::new(c, s, morph, a.deep_t, view);
         let hot = |hit| view.hovered == Some(ModuleHit::Notifications(hit));
         let text = |surf: &mut Surface<'_>, value: &str, r: RectF, em: f32,
                     centered: bool, ink: u32| -> Result<()> {
@@ -157,6 +170,33 @@ impl Cache {
             surf.draw_card_mask(&glyph, r.left, r.top, r, ink, 1.0, c.bg_alpha == 0);
             Ok(())
         };
+        if let Some((row, opened)) = view.activity {
+            use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP};
+            let card = card_rect_at(c, morph, 0.0, s);
+            let action = activity_button(c, s, morph);
+            let left = card.left as f32 + 14.0 * s;
+            let header = rect(left, action.top, action.left - 4.0 * s, action.bottom);
+            let title = rect(left, action.bottom + 3.0 * s, action.right, action.bottom + 26.0 * s);
+            let body = rect(left, title.bottom + 2.0 * s, action.right, card.bottom as f32 - 10.0 * s);
+            text(surf, &format!("通知 · {}", row.time), header, 11.0, false, t.mut_fg)?;
+            surf.fill_rounded_rect(action, 13.0 * s, t.ac, 0.15);
+            text(surf, if opened { "返回" } else { "查看" }, action, 12.0, true, t.ac)?;
+            text(surf, &island_badge(row), title, 14.0, false, t.fg)?;
+            if !opened {
+                let hint = if row.target.is_some() { "点击打开来源应用" } else { "点击查看这条通知" };
+                return text(surf, hint, body, 12.0, false, t.mut_fg);
+            }
+            let (w, h) = (body.right - body.left, body.bottom - body.top);
+            if w > 0.0 && h > 0.0 {
+                let units: Vec<_> = preview(row, c.notifications_show_body).encode_utf16().collect();
+                let layout = fonts.artist.layout(write, &units, w, h)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                layout.SetFontSize(13.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
+                let glyph = super::text::rasterize_layout(write, &layout, w, h)?;
+                surf.draw_card_mask(&glyph, body.left, body.top, body, t.fg, 1.0, c.bg_alpha == 0);
+            }
+            return Ok(());
+        }
         surf.set_clip(g.body);
         surf.set_opacity(opacity * detail_alpha(a.deep_t));
         let status = view.notifications.map_or("正在启动", |n| n.status);
@@ -170,20 +210,21 @@ impl Cache {
         }
 
         surf.set_clip(g.list);
-        if g.entries.is_empty() {
+        if g.total == 0 {
             text(surf, "暂无新通知", g.list, 12.0, true, t.mut_fg)?;
         }
-        for row in g.rows() {
-            if row.entry.target.is_some() && hot(Activate(row.entry.id)) {
+        let entries = view.notifications.map_or(&[][..], |n| n.rows.as_slice());
+        for (row, entry) in g.rows.iter().zip(&entries[g.first..]) {
+            if row.activatable && hot(Activate(row.id)) {
                 surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12);
             } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052); }
-            let name = island_badge(row.entry);
+            let name = island_badge(entry);
             text(surf, &name, row.name, if g.deep { 13.0 } else { 12.0 }, false, t.fg)?;
-            text(surf, &row.entry.time, row.time, 11.0, true, t.mut_fg)?;
-            let body = preview(row.entry, c.notifications_show_body);
+            text(surf, &entry.time, row.time, 11.0, true, t.mut_fg)?;
+            let body = preview(entry, c.notifications_show_body);
             text(surf, &body, row.body, if g.deep { 12.0 } else { 11.0 }, false, t.mut_fg)?;
             if let Some(r) = row.clear {
-                let hover = hot(ClearOne(row.entry.id));
+                let hover = hot(ClearOne(row.id));
                 let x = (r.left + r.right) * 0.5;
                 let y = (r.top + r.bottom) * 0.5;
                 if hover { surf.fill_circle(x, y, 11.0 * s, t.fg, 0.10); }
@@ -197,7 +238,7 @@ impl Cache {
         surf.set_clip(g.body);
         if g.max_scroll() > 0 {
             let h = g.list.bottom - g.list.top;
-            let thumb = (h * g.capacity as f32 / g.entries.len() as f32).max(12.0 * s).min(h);
+            let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
             let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
             surf.fill_rounded_rect(rect(g.list.right + 4.0 * s, y, g.list.right + 6.5 * s, y + thumb),
                 1.25 * s, t.mut_fg, 0.48);
@@ -251,10 +292,10 @@ mod tests {
         let n = sample(30);
         let view = ModuleView { notifications: Some(&n), scroll: usize::MAX, ..Default::default() };
         let g = NotificationLayout::new(&config(), 1.25, 1.0, 0.0, view);
-        assert_eq!(g.rows().map(|row| row.entry.id).collect::<Vec<_>>(), [130, 129]);
+        assert_eq!(g.rows.iter().map(|row| row.id).collect::<Vec<_>>(), [130, 129]);
         assert_eq!(g.max_scroll(), 0);
         assert!(g.clear_all.is_none());
-        for row in g.rows() {
+        for row in g.rows.iter() {
             assert!(row.clear.is_none() && row.name.right > row.name.left);
             let (x, y) = center(row.tile);
             assert!(!g.in_list(x, y));
@@ -265,17 +306,17 @@ mod tests {
     #[test]
     fn only_flash_rows_activate_and_delete_takes_precedence() {
         let mut n = sample(2);
-        n.rows[0].target = Some(Default::default());
+        n.rows[0].target = Some(crate::notifications::Target::Flash(Default::default()));
         for depth in [0.0, 1.0] {
             let view = ModuleView { notifications: Some(&n), ..Default::default() };
             let g = NotificationLayout::new(&config(), 1.0, 1.0, depth, view);
-            for row in g.rows() {
+            for row in g.rows.iter() {
                 let (x, y) = center(row.tile);
-                let expected = row.entry.target.map(|_| NotificationHit::Activate(row.entry.id));
+                let expected = (row.id == n.rows[0].id).then_some(NotificationHit::Activate(row.id));
                 assert_eq!(g.hit_test(x, y), expected);
                 if let Some(button) = row.clear {
                     let (x, y) = center(button);
-                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.entry.id)));
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.id)));
                 }
             }
         }
@@ -291,18 +332,18 @@ mod tests {
                 let g = NotificationLayout::new(&c, s, 1.0, 1.0, view);
                 assert!(g.max_scroll() > 0);
                 assert_eq!(g.first, g.max_scroll());
-                assert_eq!(g.rows().last().map(|r| r.entry.id), Some(101));
+                assert_eq!(g.rows.iter().last().map(|r| r.id), Some(101));
                 let Some(all) = g.clear_all else { panic!("missing clear-all button") };
                 let (x, y) = center(all);
                 assert!(!g.in_list(x, y));
                 assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearAll));
-                for row in g.rows() {
+                for row in g.rows.iter() {
                     let Some(button) = row.clear else { panic!("missing row button") };
                     assert!(row.name.right > row.name.left && row.time.right < button.left);
                     assert!(row.tile.top >= g.list.top && row.tile.bottom <= g.list.bottom);
                     let (x, y) = center(button);
                     assert!(g.in_list(x, y));
-                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.entry.id)));
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.id)));
                     let (x, y) = center(row.body);
                     assert_eq!(g.hit_test(x, y), None);
                 }
@@ -320,7 +361,7 @@ mod tests {
             let Some(all) = g.clear_all else { panic!("missing toolbar") };
             let (x, y) = center(all);
             assert_eq!(g.hit_test(x, y), None);
-            for button in g.rows().filter_map(|r| r.clear) {
+            for button in g.rows.iter().filter_map(|r| r.clear) {
                 let (x, y) = center(button);
                 assert_eq!(g.hit_test(x, y), None);
             }
@@ -328,9 +369,26 @@ mod tests {
         let g = NotificationLayout::new(&c, 1.0, 1.0, 1.0, ModuleView::default());
         let (x, y) = center(g.list);
         assert!(g.in_list(x, y));
-        assert!(g.clear_all.is_none() && g.rows().next().is_none());
+        assert!(g.clear_all.is_none() && g.rows.iter().next().is_none());
         assert_eq!(g.max_scroll(), 0);
         assert_eq!(g.hit_test(x, y), None);
+    }
+
+    #[test]
+    fn activity_return_target_tracks_dpi_and_never_appears_while_folded() {
+        for mode in [DockMode::Island, DockMode::IslandTop] {
+            for style in [CardStyle::Horizontal, CardStyle::Portrait] {
+                let c = Config { dock_mode: mode, card_style: style, ..config() };
+                for dpi in [96, 120, 144, 192] {
+                    let s = crate::render::effective_scale(&c, dpi);
+                    let (x, y) = center(activity_button(&c, s, 1.0));
+                    assert!(crate::render::contains(&c, 1.0, 0.0, s, x, y));
+                    assert!(notice_back_hit(&c, dpi, 1.0, x, y));
+                    assert!(!notice_back_hit(&c, dpi, 0.89, x, y));
+                    assert!(!notice_back_hit(&c, dpi, 1.0, x, y + (30.0 * s) as i32));
+                }
+            }
+        }
     }
 
     #[test]
@@ -345,15 +403,18 @@ mod tests {
             ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, 1.0)?;
         }
         r.animation.deep_t = 1.0;
-        let draw = |r: &mut Renderer, c: &Config, n: &Snapshot| -> Result<Vec<u32>> {
+        let draw_view = |r: &mut Renderer, c: &Config, view: ModuleView<'_>| -> Result<Vec<u32>> {
             let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             surf.clear();
-            let view = ModuleView { notifications: Some(n), ..Default::default() };
+            let layout = NotificationLayout::new(c, 1.0, 1.0, r.animation.deep_t, view);
             unsafe {
                 r.cache.draw_notifications(&mut surf, c, &ThemePalette::preset(c.theme),
-                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, 1.0)?;
+                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, &layout, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
+        };
+        let draw = |r: &mut Renderer, c: &Config, n: &Snapshot| {
+            draw_view(r, c, ModuleView { notifications: Some(n), ..Default::default() })
         };
         let mut n = sample(1);
         let hidden = draw(&mut r, &c, &n)?;
@@ -364,6 +425,22 @@ mod tests {
         assert!(hidden != draw(&mut r, &c, &n)?);
         c.enable_notifications = false;
         assert!(draw(&mut r, &c, &n)?.iter().all(|&p| p == 0));
+        let draw_activity = |r: &mut Renderer, c: &Config, row: &Entry, opened: bool| {
+            draw_view(r, c, ModuleView { activity: Some((row, opened)), ..Default::default() })
+        };
+        c.enable_notifications = true;
+        r.animation.deep_t = 0.0;
+        let row = &mut n.rows[0];
+        let hover = draw_activity(&mut r, &c, row, false)?;
+        let opened = draw_activity(&mut r, &c, row, true)?;
+        assert!(hover != opened);
+        row.body = Some("private text that must not appear on hover".into());
+        assert!(hover == draw_activity(&mut r, &c, row, false)?);
+        assert!(opened != draw_activity(&mut r, &c, row, true)?);
+        c.notifications_show_body = false;
+        let redacted = draw_activity(&mut r, &c, row, true)?;
+        row.body = None;
+        assert!(redacted == draw_activity(&mut r, &c, row, true)?);
         Ok(())
     }
 }

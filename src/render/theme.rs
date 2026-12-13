@@ -462,48 +462,12 @@ pub(super) fn extract_ambient(img: &Image) -> ThemePalette {
 
 fn ambient_from_hue(hue: f32) -> ThemePalette {
     let h = hue.rem_euclid(360.0);
-    let card = Hsl {
-        h,
-        s: 0.13_f32.clamp(0.08, 0.16),
-        l: 0.11_f32.clamp(0.09, 0.13),
-    };
-    let fg = ensure_contrast(
-        Hsl {
-            h,
-            s: 0.18_f32.min(0.20),
-            l: 0.90_f32.max(0.88),
-        },
-        card,
-        7.0,
-    );
-    let muted = ensure_contrast(
-        Hsl {
-            h,
-            s: 0.09,
-            l: 0.58,
-        },
-        card,
-        3.0,
-    );
-    let line = Hsl {
-        h,
-        s: 0.40,
-        l: 0.80,
-    };
-    let accent = Hsl {
-        h,
-        s: 0.42_f32.clamp(0.30, 0.50),
-        l: 0.72_f32.clamp(0.66, 0.76),
-    };
-    ThemePair::from_hsl(ThemeHsl {
-        card,
-        fg,
-        muted,
-        line,
-        line_alpha: 0.09,
-        accent,
-    })
-    .tokens
+    let card = Hsl { h, s: 0.13, l: 0.11 };
+    let fg = ensure_contrast(Hsl { h, s: 0.18, l: 0.90 }, card, 7.0);
+    let muted = ensure_contrast(Hsl { h, s: 0.09, l: 0.58 }, card, 3.0);
+    let line = Hsl { h, s: 0.40, l: 0.80 };
+    let accent = Hsl { h, s: 0.42, l: 0.72 };
+    ThemePair::from_hsl(ThemeHsl { card, fg, muted, line, line_alpha: 0.09, accent }).tokens
 }
 
 #[derive(Clone, Copy)]

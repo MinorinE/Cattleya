@@ -7,6 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [v0.4.0] - 2026-12-14
+
+- All modules now share a `CardManifest` for the displayed frame. Drawing, hit testing and scrolling use the same geometry. A single declaration supplies INI and settings metadata, removing duplicate code.
+- L1 pins the notification under the pointer during a click and rechecks its identity on release. Click to activate a verified source window or view the reminder. Back restores the previous card without triggering its actions.
+- The wheel switches cards anywhere in L2. Only L3 lists have scrollbars. Leaving the to-do editor saves text or closes an empty draft. Optionally return to Music after folding. Track changes show a music-only Peek without tabs.
+- Check Codex and Claude Code subscription usage (5-hour and weekly windows), both local Antigravity pools over loopback and the official DeepSeek API balance. Each source cools down independently, including after Claude HTTP 429 responses. Hovering and wheeling past never query quotas. Stale request generations are discarded.
+- With a NetEase track ID, lyrics prefer AMLL TTML DB, then try NetEase YRC or line lyrics. LRCLIB remains the fallback. Choose line or word highlighting. Long lines scroll with playback and fade at clipped edges, reusing cached `TextLayout` objects and the 30 FPS / 1 px throttle.
+- SMTC rebinds sessions from the same app by identity and throttles timeline-only updates. Opt-in diagnostics omit media metadata, release the snapshot lock before logging and allow startup if the log is unwritable. `Esc` no longer exits Cattleya.
+
 ## [v0.3.1] - 2026-12-13
 
 ### Added
@@ -85,7 +94,8 @@ First public release of the Floatune music widget for Windows 10 and 11 (x64).
 - Prevents a click-expanded card from staying open when the pointer is already outside it.
 - Removes a visible center seam in round shapes caused by blending the center column twice.
 
-[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.3.1...HEAD
+[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.4.0
 [v0.3.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.1
 [v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
 [v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1

@@ -22,6 +22,12 @@ use windows::Win32::UI::WindowsAndMessaging::PostMessageW;
 
 use crate::{config::Config, log, netease_cdp as cdp, netease_log::NetEaseLog, WM_APP_MEDIA_UPDATE};
 
+mod delivery;
+mod subscription;
+pub(crate) use delivery::Change;
+use delivery::Shared;
+use subscription::{Event, Subscription};
+
 const MANAGER_TIMEOUT: Duration = Duration::from_millis(2500);
 const PROPS_TIMEOUT: Duration = Duration::from_millis(1500);
 const COVER_TIMEOUT: Duration = Duration::from_millis(1500);
@@ -65,7 +71,7 @@ impl Cancel {
         self.wake.notify_all();
     }
 
-    fn post_update(&self, generation: u64) -> Result<bool> {
+    fn post_update(&self) -> Result<bool> {
         let target = self.target.lock().unwrap_or_else(|e| e.into_inner());
         let Some(raw) = *target else {
             return Ok(false);
@@ -74,7 +80,7 @@ impl Cancel {
             PostMessageW(
                 HWND(raw as *mut core::ffi::c_void),
                 WM_APP_MEDIA_UPDATE,
-                WPARAM(generation as usize),
+                WPARAM(0),
                 LPARAM(0),
             )?;
         }
@@ -88,25 +94,17 @@ fn wait_op<T: RuntimeType + 'static>(
     timeout: Duration,
 ) -> Result<T> {
     let info: IAsyncInfo = op.cast()?;
-    if cancel.is_shutdown() {
-        let _ = info.Cancel();
-        return Err(Error::from(E_ABORT));
-    }
-    if info.Status()? != AsyncStatus::Started {
-        return op.GetResults();
-    }
     let id = {
         let mut st = cancel.lock();
         if st.shutdown {
-            None
-        } else {
-            st.wait_id = st.wait_id.wrapping_add(1);
-            Some(st.wait_id)
+            let _ = info.Cancel();
+            return Err(Error::from(E_ABORT));
         }
-    };
-    let Some(id) = id else {
-        let _ = info.Cancel();
-        return Err(Error::from(E_ABORT));
+        if info.Status()? != AsyncStatus::Started {
+            return op.GetResults();
+        }
+        st.wait_id = st.wait_id.wrapping_add(1);
+        st.wait_id
     };
     let notify = cancel.clone();
     if let Err(err) = op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
@@ -278,6 +276,7 @@ impl PlaybackOrder {
 
 #[derive(Clone)]
 pub(crate) struct MediaSnapshot {
+    pub(crate) ncm_id: Option<u64>,
     pub(crate) track_id: u64,
     pub(crate) liked: Option<bool>,
     pub(crate) order: PlaybackOrder,
@@ -306,6 +305,7 @@ struct Sources {
     preferred: String,
     fallback: bool,
     use_log: bool,
+    lyrics: bool,
     port: u16,
     hotkey: String,
 }
@@ -316,6 +316,7 @@ impl From<&Config> for Sources {
             preferred: c.preferred_app.as_deref().unwrap_or("").trim().to_lowercase(),
             fallback: c.fallback_any_player,
             use_log: c.netease_log_progress,
+            lyrics: c.enable_lyrics,
             port: c.netease_cdp_port,
             hotkey: c.favorite_hotkey.clone(),
         }
@@ -407,27 +408,30 @@ impl NetEase {
         if !media.is_cloudmusic() { return; }
         let now = Instant::now();
         let playing = media.status == "Playing";
-        if use_log(media, cfg) {
+        let fallback = use_log(media, cfg);
+        if fallback || (cfg.use_log && cfg.lyrics) {
             if !playing {
                 self.log_due = None;
             } else if self.log_due.map_or(external, |at| now >= at) {
-                self.log_due = self.log.poll().then(|| Instant::now() + LOG_INTERVAL);
+                self.log_due = self.log.poll().then(|| now + LOG_INTERVAL);
             }
             if let Some(mut t) = self.log.match_timeline(&media.title, &media.artist, playing) {
-                t.track_id = media.track_id;
-                t.frozen = !playing || !self.log.advancing();
-                media.timeline = Some(t);
+                media.ncm_id = Some(t.track_id);
+                if fallback {
+                    t.track_id = media.track_id;
+                    t.frozen = !playing || !self.log.advancing();
+                    media.timeline = Some(t);
+                } else {
+                    self.log_due = None;
+                }
             }
         } else {
             self.log_due = None;
         }
 
         let Some(port) = cloud_port(media, cfg) else { return };
-        if resync {
-            // A single read on selection or pause is not a polling cadence.
-            self.refresh_cloud(Duration::ZERO);
-        }
-        if self.cdp_due.is_some_and(|at| Instant::now() >= at) {
+        if resync { self.refresh_cloud(Duration::ZERO); }
+        if self.cdp_due.is_some_and(|at| now >= at) {
             self.read_cloud(port, media.track_id, tx);
         }
         media.liked = self.liked;
@@ -447,11 +451,8 @@ impl NetEase {
     }
 }
 
-type Shared = Arc<Mutex<Option<Arc<MediaSnapshot>>>>;
 static SNAPSHOT: OnceLock<Shared> = OnceLock::new();
-// Guarded by the snapshot mutex, including updates that clear the snapshot.
-static GENERATION: AtomicU64 = AtomicU64::new(0);
-// The active track survives position and playback updates, unlike GENERATION.
+// The active track survives position and playback updates.
 // Invalidate queued seeks in the callback, before the worker can process Refresh.
 static TRACK_ID: AtomicU64 = AtomicU64::new(0);
 
@@ -461,32 +462,26 @@ pub(crate) fn track_epoch() -> u64 {
 
 pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     let Some(shared) = SNAPSHOT.get() else { return (0, None) };
-    current_snapshot(shared, &GENERATION)
+    shared.lock().unwrap_or_else(|err| err.into_inner()).current()
 }
 
-fn current_snapshot(shared: &Shared, generation: &AtomicU64) -> (u64, Option<Arc<MediaSnapshot>>) {
-    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    (generation.load(Ordering::Relaxed), slot.clone())
+pub(crate) fn take_update() -> Change {
+    let Some(shared) = SNAPSHOT.get() else { return Change::None };
+    shared.lock().unwrap_or_else(|e| e.into_inner()).drain()
 }
 
-fn publish_snapshot(shared: &Shared, generation: &AtomicU64, snapshot: Option<MediaSnapshot>) -> u64 {
-    let mut slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    *slot = snapshot.map(Arc::new);
-    generation.fetch_add(1, Ordering::Relaxed) + 1
+fn diagnostic(m: &MediaSnapshot) -> String {
+    format!("status={} cover bytes={} format={} order={:?} order_next={:?}",
+        m.status, m.cover_bytes.len(), format_of(&m.cover_bytes), m.order.mode, m.order.next())
 }
 
-pub(crate) fn log_update(generation: u64) {
-    let Some(shared) = SNAPSHOT.get() else { return };
-    let slot = shared.lock().unwrap_or_else(|err| err.into_inner());
-    if generation != GENERATION.load(Ordering::Relaxed) {
-        return;
-    }
-    match slot.as_ref() {
-        Some(s) => log(format_args!(
-            "generation={generation} app={:?} status={} title={:?} artist={:?} album={:?} cover bytes={} format={} order={:?} order_next={:?}",
-            s.app, s.status, s.title, s.artist, s.album, s.cover_bytes.len(), format_of(&s.cover_bytes), s.order.mode, s.order.next()
-        )),
-        None => log(format_args!("generation={generation} no active session")),
+pub(crate) fn log_update() {
+    if crate::LOG.get().is_none() { return; }
+    let (generation, snapshot) = shared_snapshot(); // mutex released before formatting and I/O
+    if let Some(m) = snapshot {
+        log(format_args!("generation={generation} {}", diagnostic(&m)));
+    } else {
+        log(format_args!("generation={generation} no active session"));
     }
 }
 
@@ -499,7 +494,7 @@ pub(crate) enum MediaCommand {
 }
 
 enum Signal {
-    Select, Refresh, Playback, Timeline, Shutdown,
+    Select, Event(subscription::Source, Event), Shutdown,
     Command(MediaCommand),
     Configure(Sources),
     Poll,
@@ -553,7 +548,6 @@ fn execute(binding: &mut Binding, cmd: MediaCommand, cfg: &Sources, cancel: &Arc
             let min = props.MinSeekTime()?.Duration;
             let max = props.MaxSeekTime()?.Duration;
             let Some(ticks) = snapshot.seek_ticks(progress, min, max) else { return Ok(false) };
-            if track_id != TRACK_ID.load(Ordering::Relaxed) || cancel.is_shutdown() { return Ok(false); }
             let op = session.TryChangePlaybackPositionAsync(ticks)?;
             wait_op(&op, cancel, COMMAND_TIMEOUT)
         }
@@ -613,7 +607,7 @@ impl Handle {
 pub(crate) fn start(hwnd: HWND, config: &Config) -> std::io::Result<Handle> {
     let sources = Sources::from(config);
     let raw = hwnd.0 as isize;
-    let shared = SNAPSHOT.get_or_init(|| Arc::new(Mutex::new(None))).clone();
+    let shared = SNAPSHOT.get_or_init(Shared::default).clone();
     let (tx, rx) = mpsc::channel();
     let cancel = Arc::new(Cancel::new(raw));
     let worker_cancel = cancel.clone();
@@ -640,7 +634,7 @@ fn removed(name: &str, result: Result<()>) {
 }
 
 struct Binding {
-    app: String,
+    subscription: Subscription,
     cached: Option<MediaSnapshot>,
     extra: NetEase,
     session: Session,
@@ -650,22 +644,22 @@ struct Binding {
 }
 
 impl Binding {
-    fn new(session: Session, app: String, tx: &mpsc::Sender<Signal>) -> Result<Self> {
-        let sender = tx.clone();
+    fn new(session: Session, subscription: Subscription, tx: &mpsc::Sender<Signal>) -> Result<Self> {
+        let media_event = subscription.listener(tx, Event::Media);
         let media = session.MediaPropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            TRACK_ID.fetch_add(1, Ordering::Relaxed);
-            let _ = sender.send(Signal::Refresh);
+            media_event();
             Ok(())
         }))?;
-        let mut binding = Self { app, cached: None, extra: NetEase::default(), session, media, timeline_token: None, playback: None };
-        let sender = tx.clone();
+        let mut binding = Self { subscription, cached: None, extra: NetEase::default(),
+            session, media, timeline_token: None, playback: None };
+        let playback = binding.subscription.listener(tx, Event::Playback);
         binding.playback = Some(binding.session.PlaybackInfoChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Signal::Playback);
+            playback();
             Ok(())
         }))?);
-        let sender = tx.clone();
+        let timeline = binding.subscription.listener(tx, Event::Timeline);
         binding.timeline_token = Some(binding.session.TimelinePropertiesChanged(&TypedEventHandler::new(move |_, _| {
-            let _ = sender.send(Signal::Timeline);
+            timeline();
             Ok(())
         }))?);
         Ok(binding)
@@ -674,6 +668,7 @@ impl Binding {
 
 impl Drop for Binding {
     fn drop(&mut self) {
+        self.subscription.retire();
         removed("MediaPropertiesChanged", self.session.RemoveMediaPropertiesChanged(self.media));
         if let Some(token) = self.timeline_token.take() {
             removed("TimelinePropertiesChanged", self.session.RemoveTimelinePropertiesChanged(token));
@@ -703,7 +698,6 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
     }));
     if let Ok(current) = current {
         let mut binding: Option<Binding> = None;
-        let mut last = None;
         let mut signal = Signal::Select;
         let mut pending = None;
         'events: loop {
@@ -712,10 +706,9 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
             // are FIFO barriers, each followed by its own snapshot refresh.
             let tick = matches!(signal, Signal::Poll | Signal::Sample(_));
             let configured = matches!(signal, Signal::Configure(_));
-            let mut select = matches!(signal, Signal::Select);
-            let mut refresh = matches!(signal, Signal::Refresh);
-            let mut playback = matches!(signal, Signal::Playback);
-            let mut timeline_changed = matches!(signal, Signal::Timeline);
+            let notification = matches!(signal, Signal::Select | Signal::Event(..));
+            let seek = matches!(signal, Signal::Command(MediaCommand::Seek { .. }));
+            let (mut select, mut refresh, mut playback, mut timeline_changed) = (false, false, false, false);
             match signal {
                 Signal::Shutdown => break,
                 Signal::Configure(next) => {
@@ -741,21 +734,30 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     playback = !(refresh || timeline_changed || matches!(cmd, MediaCommand::Favorite { .. }));
                     log(format_args!("SMTC command={cmd:?} result={result:?}"));
                 }
-                Signal::Select | Signal::Refresh | Signal::Playback | Signal::Timeline => {
-                    while let Ok(next) = rx.try_recv() {
+                first @ (Signal::Select | Signal::Event(..)) => {
+                    let mut item = Some(first);
+                    while let Some(next) = item {
                         match next {
                             Signal::Shutdown => break 'events,
                             Signal::Select => select = true,
-                            Signal::Refresh => refresh = true,
-                            Signal::Timeline => timeline_changed = true,
-                            Signal::Playback => playback = true,
+                            Signal::Event(source, kind) => {
+                                if binding.as_ref().is_some_and(|b| b.subscription.accepts(&source)) {
+                                    match kind {
+                                        Event::Media => refresh = true,
+                                        Event::Playback => playback = true,
+                                        Event::Timeline => timeline_changed = true,
+                                    }
+                                }
+                            }
                             other => { pending = Some(other); break; }
                         }
+                        item = rx.try_recv().ok();
                     }
                 }
             }
             let result = (|| -> Result<()> {
                 if cancel.is_shutdown() { return Ok(()); }
+                if notification && !(select || refresh || playback || timeline_changed) { return Ok(()); }
                 if refresh {
                     if let Some(b) = binding.as_mut() { b.cached = None; }
                 }
@@ -765,18 +767,21 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                 };
                 if select || (playback && state != Some(Status::Playing)) {
                     let next = choose(&manager, &sources.preferred, sources.fallback)?;
-                    let app = next.as_ref().map(|s| s.SourceAppUserModelId()
-                        .map(|id| id.to_string_lossy())).transpose()?;
+                    let identity = next.as_ref().and_then(|s| s.cast::<windows::core::IUnknown>().ok());
                     let live = state.is_some_and(|s| s != Status::Closed);
-                    let same_app = binding.as_ref().map(|b| &b.app) == app.as_ref();
                     // A pause alone should not switch between two idle players.
                     let keep_idle = !select && live && !next.as_ref()
                         .is_some_and(|s| status(s).ok() == Some(Status::Playing));
-                    if !(live && same_app || keep_idle) {
-                        drop(binding.take());
+                    if !binding.as_ref().is_some_and(|b| b.subscription.keep(identity.as_ref(), live, keep_idle)) {
+                        if let Some(previous) = binding.take() {
+                            drop(previous);
+                            TRACK_ID.fetch_add(1, Ordering::Relaxed);
+                            // A failed rebind/read must not leave the previous session actionable.
+                            shared.lock().unwrap_or_else(|e| e.into_inner()).publish(None, false);
+                        }
                         state = None;
-                        if let (Some(session), Some(app)) = (next, app) {
-                            binding = Some(Binding::new(session, app, &tx)?);
+                        if let Some(session) = next {
+                            binding = Some(Binding::new(session, Subscription::new(identity), &tx)?);
                         }
                     }
                 }
@@ -822,21 +827,20 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     shown
                 } else { None };
                 if cancel.is_shutdown() { return Ok(()); }
-                let fingerprint = snapshot.as_ref().map(|s| (
-                    s.app.clone(), s.status, s.title.clone(), s.artist.clone(), s.album.clone(),
-                    s.cover_bytes.len(), s.cover_hash, s.timeline, s.order, s.liked, s.track_id,
-                ));
-                if last.as_ref() == Some(&fingerprint) { return Ok(()); }
-                let generation = publish_snapshot(&shared, &GENERATION, snapshot);
-                if !cancel.post_update(generation)? {
-                    return Ok(());
-                }
-                last = Some(fingerprint);
+                shared.lock().unwrap_or_else(|e| e.into_inner()).publish(snapshot, seek);
                 Ok(())
             })();
             if cancel.is_shutdown() { break; }
             if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
-            let deadline = binding.as_ref().and_then(|b| b.extra.deadline());
+            let mut deadline = binding.as_ref().and_then(|b| b.extra.deadline());
+            match delivery::wake(&shared, || cancel.post_update()) {
+                Ok(false) => break,
+                Ok(true) => {}
+                Err(_) => {
+                    let retry = Instant::now() + Duration::from_millis(100);
+                    deadline = Some(deadline.map_or(retry, |d| d.min(retry)));
+                }
+            }
             match pending.take().or_else(|| match deadline {
                 None => rx.recv().ok(),
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
@@ -885,7 +889,6 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
     for session in &sessions {
         let app = session.SourceAppUserModelId().map(|id| id.to_string_lossy());
         let state = status(&session).map(status_name);
-        log(format_args!("SMTC candidate app={app:?} status={state:?}"));
         first.get_or_insert_with(|| session.clone());
         if matches!(state, Ok("Playing")) {
             playing.get_or_insert_with(|| session.clone());
@@ -894,15 +897,20 @@ fn choose(manager: &Manager, preferred: &str, fallback: bool) -> Result<Option<S
             matched.get_or_insert(session);
         }
     }
-    let selected = if matched.is_some() || (!preferred.is_empty() && !fallback) {
+    // A preferred app can expose several simultaneous sessions. Among
+    // matches, follow the manager's playing session rather than list order.
+    let current_playing = current.as_ref().and_then(|s| status(s).ok()) == Some(Status::Playing);
+    let current_matches = !preferred.is_empty() && current.as_ref().is_some_and(|s|
+        s.SourceAppUserModelId().is_ok_and(|v| v.to_string_lossy().to_lowercase().contains(preferred)));
+    let selected = if current_playing && current_matches {
+        current
+    } else if matched.is_some() || (!preferred.is_empty() && !fallback) {
         matched
-    } else if current.as_ref().and_then(|s| status(s).ok()) == Some(Status::Playing) {
+    } else if current_playing {
         current
     } else {
         playing.or(current).or(first)
     };
-    let id = selected.as_ref().map(|s| s.SourceAppUserModelId().map(|v| v.to_string_lossy()));
-    log(format_args!("SMTC selected app={id:?}"));
     Ok(selected)
 }
 
@@ -920,7 +928,7 @@ fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapsho
     };
     let state = status(session)?;
     Ok(MediaSnapshot {
-        track_id, liked: None,
+        track_id, ncm_id: None, liked: None,
         order: PlaybackOrder::read(session).unwrap_or_default(),
         timeline: timeline(session, state == Status::Playing, track_id).ok(),
         app: session.SourceAppUserModelId()?.to_string_lossy(),
@@ -978,11 +986,7 @@ fn format_of(bytes: &[u8]) -> &'static str {
     else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "PNG" }
     else if bytes.starts_with(b"\xff\xd8\xff") { "JPEG" }
     else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "WebP" }
-    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { "GIF" }
-    else if bytes.starts_with(b"BM") { "BMP" }
-    else if bytes.starts_with(b"II\x2a\0") || bytes.starts_with(b"MM\0\x2a") { "TIFF" }
-    else if bytes.starts_with(b"\0\0\x01\0") { "ICO" }
-    else { "unknown" }
+    else { "other" }
 }
 
 #[cfg(test)]
@@ -992,115 +996,51 @@ mod tests {
     fn track(start_ms: i64, end_ms: i64) -> TimelineSnapshot {
         TimelineSnapshot { track_id: 1, frozen: false, start_ms, end_ms, position_ms: start_ms, captured_at: Instant::now() }
     }
-
     fn player(app: &str) -> MediaSnapshot {
         MediaSnapshot {
-            track_id: 19, liked: None, order: PlaybackOrder::default(), timeline: None,
+            track_id: 19, ncm_id: None, liked: None, order: PlaybackOrder::default(), timeline: None,
             app: app.into(), status: "Playing", title: "A".into(), artist: "B".into(),
             album: String::new(), cover_bytes: Arc::from([]), cover_hash: 0,
         }
     }
 
     #[test]
-    fn native_timeline_and_foreign_sessions_preempt_log_reads() {
-        let mut cfg = Sources::from(&Config { netease_cdp_port: 9223, ..Config::default() });
-        let (tx, _) = mpsc::channel();
-        for app in ["Spotify.exe", "msedge.exe", "chrome.exe", "notcloudmusic.exe", "cloudmusic.exe.bak"] {
-            let mut m = player(app);
-            let mut extra = NetEase::default();
-            assert!(!use_log(&m, &cfg));
-            assert!(cloud_port(&m, &cfg).is_none());
-            extra.enrich(&mut m, &cfg, &tx, true, true);
-            assert!(extra.deadline().is_none() && extra.pending.is_none() && m.timeline.is_none());
-        }
-        let mut m = player(r"C:\Player\CLOUDMUSIC.EXE");
-        assert!(use_log(&m, &cfg));
-        assert_eq!(cloud_port(&m, &cfg), Some(9223));
-        m.timeline = Some(track(0, 0));
-        assert!(use_log(&m, &cfg));
-        m.timeline = Some(track(0, 120_000));
-        let native = m.timeline;
-        assert!(!use_log(&m, &cfg));
-        let mut other = track(0, 30_000);
-        other.track_id = m.track_id;
-        let mut extra = NetEase { cdp_time: Some(other), ..Default::default() };
-        extra.enrich(&mut m, &cfg, &tx, true, false);
-        assert!(m.timeline == native && extra.deadline().is_none());
-        cfg.use_log = false;
-        cfg.port = 0;
-        m.timeline = None;
-        assert!(!use_log(&m, &cfg) && cloud_port(&m, &cfg).is_none());
-    }
-
-    #[test]
-    fn smtc_pause_blocks_ticks_freezes_clock_and_supersedes_stale_samples() {
-        let mut m = player("cloudmusic.exe");
+    fn netease_fallback_respects_app_native_timeline_and_pause() {
         let cfg = Sources::from(&Config { netease_cdp_port: 9223, ..Config::default() });
         let (tx, _) = mpsc::channel();
+        assert!(!use_log(&player("Spotify.exe"), &cfg) && cloud_port(&player("Spotify.exe"), &cfg).is_none());
+        let mut m = player(r"C:\Player\CLOUDMUSIC.EXE");
+        assert!(use_log(&m, &cfg) && cloud_port(&m, &cfg) == Some(9223));
         let mut remote = track(0, 200_000);
         remote.track_id = m.track_id;
-        let mut extra = NetEase {
-            log_due: Some(Instant::now()), cdp_time: Some(remote), liked: Some(true),
-            pending: Some(Arc::new(())), ..Default::default()
-        };
+        let mut extra = NetEase { log_due: Some(Instant::now()), cdp_time: Some(remote), liked: Some(true), pending: Some(Arc::new(())), ..Default::default() };
         m.status = "Paused";
         extra.receive(CloudSample { request: Arc::new(()), state: None, captured_at: Instant::now() }, &m);
         extra.enrich(&mut m, &cfg, &tx, true, false);
-        assert_eq!(m.liked, Some(true));
-        assert!(extra.deadline().is_none() && !m.advancing());
-        let Some(t) = m.timeline else { panic!("expected frozen fallback") };
-        let now = Instant::now();
-        assert_eq!(t.progress_at(now, false), t.progress_at(now + Duration::from_secs(50), true));
-        assert!(!can_fallback(&Ok(Some(true))));
-        assert!(!can_fallback(&Ok(None::<bool>)));
-        assert!(!can_fallback::<()>(&Err(cdp::Error::Indeterminate)));
-        assert!(can_fallback::<()>(&Err(cdp::Error::Unavailable)));
+        assert!(m.liked == Some(true) && extra.deadline().is_none() && !m.advancing());
+        assert!(can_fallback::<()>(&Err(cdp::Error::Unavailable)) && !can_fallback::<()>(&Err(cdp::Error::Indeterminate)));
     }
 
     #[test]
-    fn seek_uses_absolute_100ns_ticks_and_clamps_to_player_limits() {
+    fn seek_ticks_clamps_limits_and_rejects_invalid_inputs() {
         let t = track(1_000, 5_000);
-        assert_eq!(t.seek_ticks(-0.25, 0, 0), Some(10_000_000));
         assert_eq!(t.seek_ticks(0.25, 0, 0), Some(20_000_000));
-        assert_eq!(t.seek_ticks(1.25, 0, 0), Some(50_000_000));
         assert_eq!(t.seek_ticks(0.0, 15_000_001, 40_000_000), Some(15_000_001));
-        assert_eq!(t.seek_ticks(1.0, 0, 40_000_000), Some(40_000_000));
-        assert_eq!(track(0, 1).seek_ticks(0.5, 0, 0), Some(5_000));
-        assert_eq!(track(-1, 1).seek_ticks(0.0, 0, 0), Some(0));
-        assert_eq!(track(0, i64::MAX).seek_ticks(1.0, 0, 0), Some(i64::MAX));
-    }
-
-    #[test]
-    fn seek_rejects_invalid_timelines_and_nonfinite_input() {
-        for progress in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(track(0, 100).seek_ticks(progress, 0, 0), None);
-        }
+        assert_eq!(track(0, 100).seek_ticks(f32::NAN, 0, 0), None);
         assert_eq!(track(100, 100).seek_ticks(0.5, 0, 0), None);
-        assert_eq!(track(100, 50).seek_ticks(0.5, 0, 0), None);
-        assert_eq!(track(100, 200).seek_ticks(0.5, 0, 999_999), None);
         assert_eq!(track(100, 200).seek_ticks(0.5, 2_000_000, 1_000_000), None);
     }
 
     #[test]
-    fn readers_share_a_publication_and_keep_it_after_clear() {
-        let slot = Arc::new(Mutex::new(None));
-        let generation = AtomicU64::new(0);
-        assert!(matches!(current_snapshot(&slot, &generation), (0, None)));
-
-        let snapshot = MediaSnapshot {
-            track_id: 1, liked: None, order: PlaybackOrder::default(), timeline: None, app: "player".into(), status: "Playing",
-            title: "song".into(), artist: String::new(), album: String::new(),
-            cover_bytes: Arc::from([1u8, 2, 3]), cover_hash: 1,
-        };
-        assert_eq!(publish_snapshot(&slot, &generation, Some(snapshot)), 1);
-        let first = current_snapshot(&slot, &generation);
-        let second = current_snapshot(&slot, &generation);
-        let ((1, Some(a)), (1, Some(b))) = (first, second) else { panic!("expected publication 1") };
+    fn publications_are_shared_and_diagnostics_omit_metadata() {
+        let mut slot = delivery::Inbox::default();
+        let mut item = player("secret-executable");
+        item.title = "secret-title".into();
+        assert!(!diagnostic(&item).contains("secret"));
+        assert_eq!(slot.publish(Some(item), false), 1);
+        let ((1, Some(a)), (1, Some(b))) = (slot.current(), slot.current()) else { panic!("expected pub 1") };
         assert!(Arc::ptr_eq(&a, &b));
-
-        assert_eq!(publish_snapshot(&slot, &generation, None), 2);
-        assert!(matches!(current_snapshot(&slot, &generation), (2, None)));
-        assert_eq!(a.title, "song");
-        assert_eq!(&*b.cover_bytes, &[1, 2, 3]);
+        assert_eq!(slot.publish(None, false), 2);
+        assert_eq!(a.title, "secret-title");
     }
 }

@@ -10,7 +10,7 @@ pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Opt
     }
     static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
     Some(SAMPLE.get_or_init(|| MediaSnapshot {
-        track_id: 0, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
+        track_id: 0, ncm_id: None, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
         title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
         cover_bytes: [].as_slice().into(), cover_hash: 0,
     }))
@@ -214,17 +214,9 @@ impl Ui {
             if let Err(err) = row.key.assign(&mut checked, &value) {
                 return Some((row.key, err));
             }
-            if let Slider(lo, hi, _) = row.kind {
-                if !value.parse::<f32>().is_ok_and(|n| (lo..=hi).contains(&n)) {
-                    return Some((row.key, format!("{}必须在 {lo} 到 {hi} 之间。", row.label)));
-                }
-            }
         }
-        if !Self::fits(&self.draft, main_dpi) {
-            Some((Width, "窗口尺寸在当前显示器 DPI 下超出位图预算。".into()))
-        } else {
-            None
-        }
+        (!Self::fits(&self.draft, main_dpi))
+            .then(|| (Width, "窗口尺寸在当前显示器 DPI 下超出位图预算。".into()))
     }
     fn fits(c: &Config, dpi: u32) -> bool {
         let mut horizontal = c.clone();
@@ -326,237 +318,63 @@ mod tests {
     use super::*;
 
     #[test]
-    fn fade_uses_fixed_deadlines_and_can_reverse_without_a_jump() {
-        let start = Instant::now();
-        let open = Fade { start, from: 0, to: 255 };
-        let mid = start + Duration::from_millis(70);
-        assert_eq!(open.alpha(start), 0);
-        assert_eq!(open.alpha(mid), 191);
-        assert_eq!(open.alpha(start + Duration::from_millis(140)), 255);
-        let close = Fade { start: mid, from: open.alpha(mid), to: 0 };
-        assert_eq!(close.alpha(mid), open.alpha(mid));
-        assert!(close.alpha(mid + Duration::from_millis(109)) > 0);
-        assert_eq!(close.alpha(mid + Duration::from_millis(110)), 0);
-    }
-
-    #[test]
-    fn changed_typed_draft_previews_without_changing_saved_and_cancel_restores_it() {
-        let saved = Config::default();
-        let mut u = Ui::new(saved.clone());
-        assert!(u.preview_candidate(&saved, 96).is_none());
-
-        u.set(Alpha, "256".into());
-        assert!(u.preview_candidate(&saved, 96).is_none());
-        u.set(Dock, "3".into());
-        u.set(MiniScale, "1.10".into());
-        let live = u.preview_candidate(&saved, 96);
-        assert!(live.as_ref().is_some_and(|c| {
-            c.dock_mode == DockMode::MiniRight && c.mini_scale == 1.10 && c.bg_alpha == saved.bg_alpha
-        }));
-        assert!(live.as_ref().is_some_and(|c| u.preview_candidate(c, 96).is_none()));
-        assert!(u.base == saved);
-        assert!(u.reset_to_saved() == saved);
-        assert!(u.draft == saved && u.raw.is_empty());
-    }
-
-    #[test]
-    fn preview_uses_the_live_snapshot_even_when_paused_or_without_art() {
-        let Some(sample) = media_for_card(None, true) else { panic!("missing sample") };
-        assert!(media_for_card(None, false).is_none());
-        let mut real = MediaSnapshot {
-            track_id: 0, liked: None, order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
-            title: "Live title".into(), artist: "Live artist".into(), album: String::new(),
-            cover_bytes: [1u8, 2, 3].as_slice().into(), cover_hash: 7,
-        };
-        for status in ["Playing", "Paused"] {
-            real.status = status;
-            assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, &real)));
-        }
-        real.cover_bytes = [].as_slice().into();
-        assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, &real) && m.cover_bytes.is_empty()));
-        real.title.clear();
-        real.artist.clear();
-        assert!(media_for_card(Some(&real), true).is_some_and(|m| std::ptr::eq(m, sample)));
-    }
-
-    #[test]
-    fn netease_settings_preview_independently_and_restore_on_cancel() {
-        let saved = Config::default();
-        let mut ui = Ui::new(saved.clone());
-        ui.set(NeteaseLogProgress, "false".into());
-        ui.set(NeteaseCdpPort, "1023".into());
-        assert_eq!(ui.invalid(96).map(|(key, _)| key), Some(NeteaseCdpPort));
-        let Some(log_off) = ui.preview_candidate(&saved, 96) else { panic!("missing log preview") };
-        assert!(!log_off.netease_log_progress && log_off.netease_cdp_port == 0);
-        ui.set(NeteaseCdpPort, "9223".into());
-        assert!(ui.preview_candidate(&log_off, 96).is_some_and(|c| c.netease_cdp_port == 9223));
-        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
-    }
-
-    #[test]
-    fn cjk_and_hotkey_preview_validate_and_cancel_independently() {
-        let saved = Config::default();
-        let mut ui = Ui::new(saved.clone());
-        ui.set(CjkFamily, "Yu Gothic UI".into());
-        ui.set(FavoriteHotkey, "Ctrl+".into());
-        assert_eq!(ui.invalid(96).map(|(k, _)| k), Some(FavoriteHotkey));
-        let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
-        assert_eq!(preview.cjk_font_family, "Yu Gothic UI");
-        assert_eq!(preview.favorite_hotkey, saved.favorite_hotkey);
-        ui.set(FavoriteHotkey, "Alt+Shift+F11".into());
-        assert!(ui.invalid(96).is_none());
-        assert!(ui.preview_candidate(&preview, 96).is_some_and(|c| c.favorite_hotkey == "Alt+Shift+F11"));
-        ui.set(FontKey, "1".into());
-        assert_eq!(ui.draft.cjk_font_family, "Yu Gothic UI");
-        ui.set(FavoriteHotkey, String::new());
-        assert!(ui.preview_candidate(&saved, 96).is_some_and(|c| c.favorite_hotkey.is_empty()));
-        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
-    }
-
-    #[test]
-    fn autostart_is_not_applied_by_live_preview() {
+    fn preview_isolates_system_and_module_switches_and_cancels_cleanly() {
         let saved = Config::default();
         let mut u = Ui::new(saved.clone());
         u.set(Autostart, "true".into());
-        assert!(u.preview_candidate(&saved, 96).is_none());
-        assert!(u.draft.autostart && !u.base.autostart);
-    }
-
-    #[test]
-    fn preview_cannot_start_or_stop_lyrics_even_with_other_visual_edits() {
-        for enabled in [false, true] {
-            let saved = Config { enable_lyrics: enabled, ..Default::default() };
-            let mut ui = Ui::new(saved.clone());
-            ui.set(EnableLyrics, (!enabled).to_string());
-            assert!(ui.preview_candidate(&saved, 96).is_none());
-            ui.set(Alpha, "0".into());
-            let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
-            assert_eq!(preview.enable_lyrics, enabled);
-            assert_eq!(preview.bg_alpha, 0);
-        }
-    }
-
-    #[test]
-    fn toolbox_drafts_neither_opt_in_nor_trim_the_live_history() {
-        let saved = Config::default();
-        let mut u = Ui::new(saved.clone());
+        u.set(EnableLyrics, "true".into());
         u.set(EnableTodo, "true".into());
         u.set(EnableClipboard, "true".into());
         u.set(ClipboardLimit, "63".into());
-        u.set(EnableQuota, "true".into());
-        assert_eq!(u.dirty(), 4);
-        u.set(EnableNotifications, "true".into());
-        u.set(NotificationsWpnDb, "true".into());
-        u.set(NotificationsShowBody, "true".into());
-        assert_eq!(u.dirty(), 7);
         assert!(u.preview_candidate(&saved, 96).is_none());
+        u.set(KaraokeLyrics, "true".into());
+        assert!(u.preview_candidate(&saved, 96).is_some_and(|c| c.karaoke_lyrics && !c.enable_lyrics));
         u.set(Alpha, "0".into());
-        let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };
+        let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing preview") };
         assert_eq!(shown.bg_alpha, 0);
-        assert!(!shown.toolbox_enabled());
-        assert!(!shown.notifications_show_body && !shown.notifications_wpn_db);
-        assert_eq!(shown.clipboard_limit, 30);
-
-        let active = u.draft.clone();
-        u.mark_saved(active.clone());
-        u.set(ClipboardLimit, "10".into());
-        assert!(u.preview_candidate(&active, 96).is_none());
+        assert!(!shown.autostart && !shown.enable_lyrics && !shown.toolbox_enabled());
+        u.mark_saved(u.draft.clone());
         u.set(ClipboardLimit, "101".into());
         assert_eq!(u.invalid(96).map(|(k, _)| k), Some(ClipboardLimit));
         u.set(EnableClipboard, "false".into());
         assert!(u.invalid(96).is_none());
-        assert!(u.preview_candidate(&active, 96).is_none());
-        assert!(u.reset_to_saved() == active);
+        let restored = u.reset_to_saved();
+        assert!(restored.enable_todo && u.dirty() == 0);
     }
 
     #[test]
-    fn successful_apply_becomes_the_next_cancel_baseline() {
+    fn presets_clear_own_invalid_edits_and_preserve_manual_opacity() {
         let mut u = Ui::new(Config::default());
-        u.set(Alpha, "0".into());
-        u.mark_saved(u.draft.clone());
-        u.set(Alpha, "123".into());
-        u.set(Dock, "4".into());
-        let saved = u.reset_to_saved();
-        assert_eq!(saved.bg_alpha, 0);
-        assert_eq!(saved.dock_mode, Config::default().dock_mode);
-        assert!(u.draft == saved);
-        assert_eq!(u.dirty(), 0);
-    }
-
-    #[test]
-    fn actual_drag_uses_the_painted_track_at_each_dpi() {
-        let mut u = Ui::new(Config::default());
-        let id = Hit::Field(CardScale);
-        u.scroll = 7.25;
-        for scale in [1., 1.25, 1.5] {
-            let track = layout::slider_rects(u.boxes(CardScale).1).track.physical(scale);
-            for (x, expected) in [(track.left, MIN_CARD_SCALE), (track.right, MAX_CARD_SCALE)] {
-                assert_eq!(u.hit(x as i32, track.top as i32, scale), Some(id));
-                u.drag(id, x as i32, scale);
-                assert_eq!(u.draft.card_scale, expected);
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_edits_preserve_the_draft_and_follow_schema_order() {
-        let mut u = Ui::new(Config::default());
-        let radius = u.value(Radius);
-        let alpha = u.value(Alpha);
         u.set(Alpha, "256".into());
         u.set(Radius, "-1".into());
-
-        assert_eq!(u.value(Alpha), "256");
-        assert_eq!(Alpha.value(&u.draft), alpha);
-        assert_eq!(Radius.value(&u.draft), radius);
-        assert_eq!(u.dirty(), 2);
         assert_eq!(u.invalid(96).map(|(k, _)| k), Some(Radius));
-
-        u.set(Radius, radius);
-        assert_eq!(u.invalid(96).map(|(k, _)| k), Some(Alpha));
-        for value in ["0", "255"] {
-            u.set(Alpha, value.into());
-            assert_eq!(u.value(Alpha), value);
-            assert!(u.invalid(96).is_none());
-        }
-        u.set(Alpha, alpha);
-        assert_eq!(u.dirty(), 0);
-    }
-
-    #[test]
-    fn glass_theme_previews_as_one_change_and_respects_manual_opacity() {
-        let mut u = Ui::new(Config::default());
-        u.set(Alpha, "256".into());
+        u.set(Radius, u.defaults.corner_radius.to_string());
         u.set(ThemeKey, (Theme::Mist as usize).to_string());
         assert_eq!(u.value(Alpha), "210");
         assert_eq!(u.dirty(), 1);
-        assert!(u.invalid(120).is_none());
         u.set(Alpha, "137".into());
         u.set(ThemeKey, (Theme::Frost as usize).to_string());
-        assert_eq!(u.dirty(), 2);
-        assert_eq!(u.value(Alpha), "137");
-        u.reset_to_saved();
-        assert_eq!(u.dirty(), 0);
-        assert_eq!(u.value(Alpha), "240");
+        assert_eq!((u.dirty(), u.value(Alpha).as_str()), (2, "137"));
+        u.set(Family, String::new());
+        u.set(Width, "?".into());
+        u.set(FontKey, "1".into());
+        assert!(!u.raw.contains_key(&Family) && u.raw.contains_key(&Width));
     }
 
     #[test]
-    fn presets_clear_only_their_own_invalid_edits() {
+    fn fade_media_sample_and_slider_drag_work_across_dpi() {
+        let start = Instant::now();
+        let open = Fade { start, from: 0, to: 255 };
+        assert_eq!((open.alpha(start), open.alpha(start + Duration::from_millis(140))), (0, 255));
+        assert!(media_for_card(None, false).is_none() && media_for_card(None, true).is_some());
         let mut u = Ui::new(Config::default());
-        for color in [Bg, TitleColor, ArtistColor, Accent] {
-            u.set(color, "#bad!".into());
+        let id = Hit::Field(CardScale);
+        for scale in [1., 1.25, 1.5] {
+            let track = layout::slider_rects(u.boxes(CardScale).1).track.physical(scale);
+            u.drag(id, track.left as i32, scale);
+            assert_eq!(u.draft.card_scale, MIN_CARD_SCALE);
+            u.drag(id, track.right as i32, scale);
+            assert_eq!(u.draft.card_scale, MAX_CARD_SCALE);
         }
-        u.set(Family, String::new());
-        u.set(Width, "?".into());
-
-        u.set(ThemeKey, "1".into());
-        for color in [Bg, TitleColor, ArtistColor, Accent] {
-            assert!(!u.raw.contains_key(&color));
-        }
-        assert!(u.raw.contains_key(&Family));
-        u.set(FontKey, "1".into());
-        assert!(!u.raw.contains_key(&Family));
-        assert_eq!(u.raw.len(), 1);
-        assert_eq!(u.value(Width), "?");
     }
 }

@@ -16,7 +16,7 @@ fn folded_body_capture_keeps_every_dock_until_release() {
         CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
         let r = render::card_rect(&c, 0.0, 1.0);
         let center = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
-        let press = CardPress::new(&c, 96, window, center, 0.0, 0.0);
+        let press = CardPress::new(&c, 96, window, center, 0.0, r);
         CARD_PRESS.set(Some(press));
         assert_eq!(press.release(false), Release::Expand);
         let mut dragging = false;
@@ -58,10 +58,11 @@ fn open_body_toggles_depth_only_for_a_click_even_after_returning_to_origin() {
         for deep in [false, true] {
             DEEP.set(deep);
             let d = if deep { 1.0 } else { 0.0 };
-            let r = render::card_rect_at(&c, 1.0, d, 1.0);
+            let card = render::CardManifest::sample(&c, ActiveModule::Music, 1.0, 1.0, d, Default::default());
+            let r = card.bounds;
             let point = POINT { x: r.left + 50, y: r.top + 50 };
-            assert!(render::hit_test(&c, 96, 1.0, d, ActiveModule::Music, point.x, point.y).is_none());
-            let press = CardPress::new(&c, 96, RECT::default(), point, 1.0, d);
+            assert!(CardTarget::on_card(&card, point.x, point.y).is_none());
+            let press = CardPress::new(&c, 96, RECT::default(), point, 1.0, r);
             assert_eq!(matches!(press.target, DragTarget::Island { .. }),
                 matches!(dock_mode, DockMode::Island | DockMode::IslandTop));
             CARD_PRESS.set(Some(press));
@@ -122,4 +123,73 @@ fn mini_peek_expires_at_deadline_or_yields_to_hover_or_pin() {
         dock.pinned = false;
         assert_eq!(dock.advance(&c, false, 1.0, end), (false, None));
     }
+}
+
+#[test]
+fn automatic_peek_is_music_without_navigation_and_only_the_preference_changes_home() {
+    use super::super::MODULE;
+    use render::{CardManifest, ControlHit, ModuleView, WheelRegion};
+    let mut c = config::Config { dock_mode: DockMode::IslandTop, enable_todo: true, ..Default::default() };
+    MODULE.set(ActiveModule::Todo);
+    DOCK.with(|slot| *slot.borrow_mut() = DockInteraction { peeking: true, peek: 1.7, ..Default::default() });
+    let card = || {
+        let (module, peek) = shown_page();
+        CardManifest::sample(&c, module, 1.0, 1.0, 0.0, ModuleView { peek, ..Default::default() })
+    };
+    let auto = card();
+    assert_eq!(auto.pose.module, ActiveModule::Music);
+    assert!(auto.tabs.is_empty());
+    DOCK.with(|slot| assert!(slot.borrow_mut().advance(&c, true, 1.0, Instant::now()).0));
+    let manual = card();
+    assert_eq!(manual.pose.module, ActiveModule::Todo);
+    let (tab, r) = manual.tabs[0];
+    let (x, y) = (((r.left + r.right) / 2.) as i32, ((r.top + r.bottom) / 2.) as i32);
+    assert_eq!(auto.wheel(&c, x, y), None);
+    assert!(!matches!(auto.control(x, y), Some(ControlHit::Module(_))));
+    assert_eq!(manual.control(x, y), Some(ControlHit::Module(tab)));
+    assert_eq!(manual.wheel(&c, x, y), Some(WheelRegion::Pages));
+    folded(&c);
+    assert_eq!(MODULE.get(), ActiveModule::Todo);
+    c.reset_to_music = true;
+    folded(&c);
+    assert_eq!(shown_page(), (ActiveModule::Music, false));
+}
+
+#[test]
+fn frozen_press_never_retargets_and_capture_loss_or_drag_cancels_the_open() {
+    use crate::notice::{self, Hit};
+    let c = config::Config { dock_mode: DockMode::Island, enable_notifications: true, ..Default::default() };
+    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    super::super::MODULE.set(ActiveModule::Music);
+    MORPH.set(0.0);
+    let now = Instant::now();
+    notice::show(41, "A".into(), now);
+    let point = POINT { x: 60, y: 10 };
+    let press = CardPress::new(&c, 96, RECT::default(), point, 0.0, render::card_rect(&c, 0.0, 1.0));
+    CARD_PRESS.set(Some(press));
+    assert!(!notice::eligible(&c)); // B can enter history, not replace A.
+    assert_eq!(press.release(false), Release::Notice(Hit::Open(41)));
+    let dragged = press.dragged(POINT { x: 66, y: 10 }, SIZE { cx: 4, cy: 4 }, false);
+    assert_eq!(press.release(press.dragged(point, SIZE::default(), dragged)), Release::Drop);
+    unsafe {
+        super::super::pointer_message(HWND::default(), WM_CAPTURECHANGED,
+            windows::Win32::Foundation::WPARAM(0), LPARAM(0));
+    }
+    assert!(!notice::active() && CARD_PRESS.get().is_none());
+    assert!(!DEEP.get());
+}
+
+#[test]
+fn escape_cancels_hover_until_the_cursor_leaves() {
+    let c = config::Config { dock_mode: DockMode::IslandTop, ..Default::default() };
+    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    expand_on_click();
+    assert!(escape());
+    DOCK.with(|slot| {
+        let mut dock = slot.borrow_mut();
+        let now = Instant::now();
+        assert_eq!(dock.advance(&c, true, 1.0, now), (false, None));
+        assert_eq!(dock.advance(&c, false, 0.0, now), (false, None));
+        assert!(dock.advance(&c, true, 0.0, now).1.is_some());
+    });
 }

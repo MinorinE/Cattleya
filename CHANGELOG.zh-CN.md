@@ -7,6 +7,15 @@
 
 ## [未发布]
 
+## [v0.4.0] - 2026-12-14
+
+- 全部模块统一使用当前呈现帧的 `CardManifest`，绘制、命中测试和滚动共享布局。INI 与设置界面共用一份配置声明，清理重复实现。
+- L1 定向通知在按下时锁定目标、松开时复核身份，防止误开新到的通知。点击可激活经核验的来源窗口或查看提醒，返回原卡片时不会触发卡片操作。
+- L2 全卡滚轮切页，仅 L3 列表保留滚动条。待办失焦或点击外部时自动提交，空草稿直接收起。可选「收起后回到音乐」，切歌自动弹出（Peek）只显示无标签栏的音乐卡。
+- 额度支持 Codex 和 Claude Code 订阅的 5 小时及每周用量、Antigravity 本机回环双模型池和 DeepSeek 官方 API 余额。各来源独立冷却，Claude 遇到 HTTP 429 单独退避。悬停或滚轮经过不联网，丢弃旧代次的查询结果。
+- 有网易云歌曲 ID 时优先查询 AMLL TTML DB，兼容网易云 YRC 逐字与整句歌词，必要时回退至 LRCLIB。可切换整句与逐字高亮。超长歌词随播放平滑滚动，左右裁切处渐隐，复用 `TextLayout` 缓存和 30 FPS / 1 px 节流。
+- 修复 SMTC 同应用多会话身份重绑，节流纯时间轴更新。诊断日志默认关闭，省略媒体元数据，写入前释放快照锁，日志不可写也能启动。`Esc` 不再误退进程。
+
 ## [v0.3.1] - 2026-12-13
 
 ### 新增
@@ -72,7 +81,8 @@ Floatune 的首个公开版本，适用于 Windows 10 和 11（x64）。
 - 修复点击展开卡片时，若鼠标已在卡片外，卡片可能不自动收起的问题。
 - 修复圆形中心列重复混合造成的接缝。
 
-[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.3.1...HEAD
+[未发布]: https://github.com/MinorinE/Cattleya/compare/v0.4.0...HEAD
+[v0.4.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.4.0
 [v0.3.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.1
 [v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
 [v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1

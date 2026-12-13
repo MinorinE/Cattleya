@@ -9,16 +9,16 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, DockMode};
 use crate::frame::{redraw, refresh_hz, REFRESH_HZ};
-use crate::render::{self, ActiveModule, ControlHit};
+use crate::render::{self, ActiveModule};
 use crate::win32::{mouse_xy, track_mouse_leave};
 use crate::{inline_edit, settings, smtc, CONFIG, RENDERER};
-use super::hit::{contains, control_at, dock_resize_edge, on_progress, resize_grip, ResizeEdge};
-use super::list::module_hit;
+use super::hit::{contains, dock_resize_edge, resize_grip, ResizeEdge};
+use super::list::{presented, target_at, CardTarget};
 use super::placement::{drag_dock_origin, island_drag, monitor_info};
 use super::{
     clear_pointer, discard_pointer, dock_frame_origin, is_dragging, list_changed, monitor_bounds,
     on_card, save_position, seek_preview, CardPress, DragTarget, Release, CARD_PRESS, DEEP,
-    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MODULE, MORPH, RESIZING, SEEK,
+    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MORPH, RESIZING, SEEK,
 };
 
 #[derive(Default)]
@@ -29,11 +29,20 @@ pub(super) struct DockInteraction {
     pinned: bool,
     pub(super) peek_end: Option<Instant>,
     pub(super) peek:f32,
+    // Keep the transient page through the closing spring, not just its dwell.
+    peeking: bool,
     last_tick:Option<Instant>, counting:bool,
     track:Option<(String,String,String)>, initialized:bool,
 }
 
 impl DockInteraction {
+    pub(super) fn end_peek(&mut self) {
+        self.peeking = false;
+        self.peek = 0.0;
+        self.peek_end = None;
+        self.counting = false;
+    }
+
     fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,Option<Instant>) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
         if c.dock_mode.is_free() {
@@ -41,18 +50,21 @@ impl DockInteraction {
             self.hover_expanded = false;
             self.transition = None;
             self.counting = false;
-            self.peek = 0.0;
+            self.end_peek();
             return (true, None);
         }
         // A drop under a stationary mouse is not a new hover.
         self.wait_for_leave &= inside;
         let inside = inside && !self.wait_for_leave;
-        if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
+        if inside || self.pinned || !c.peek_on_track_change || c.peek_duration_sec <= 0.0 {
+            if inside && self.peeking { self.hover_expanded = true; }
+            self.end_peek();
+        }
         if c.dock_mode.is_mini() {
             self.inside = inside;
             self.hover_expanded = inside;
             self.transition = None;
-            if inside || self.pinned || self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
+            if self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
             if self.peek == 0.0 { self.peek_end = None; }
             return (inside || self.pinned || self.peek > 0.0, self.peek_end);
         }
@@ -61,7 +73,6 @@ impl DockInteraction {
         if inside!=self.inside {
             self.inside=inside;
             self.transition=None;
-            if !inside && self.peek>0.0 {self.peek=self.peek.max(0.30);}
         }
         if inside == self.hover_expanded {
             self.transition = None;
@@ -115,6 +126,21 @@ impl Landing {
     }
 }
 
+pub(crate) fn shown_page() -> (ActiveModule, bool) {
+    if DOCK.with(|slot| slot.borrow().peeking) {
+        (ActiveModule::Music, true)
+    } else {
+        (super::MODULE.get(), false)
+    }
+}
+
+pub(crate) fn folded(c: &config::Config) {
+    DOCK.with(|slot| slot.borrow_mut().end_peek());
+    if c.reset_to_music && super::MODULE.get() != ActiveModule::Music && !crate::notice::active() {
+        crate::select_module(ActiveModule::Music);
+    }
+}
+
 pub(crate) fn dock_pinned() -> bool { DOCK.with(|slot| slot.borrow().pinned) }
 pub(crate) fn toggle_dock_pin() {
     DOCK.with(|slot| { let mut dock = slot.borrow_mut(); dock.pinned = !dock.pinned; });
@@ -124,17 +150,15 @@ pub(crate) fn clear_dock_hover() {
         let mut dock = slot.borrow_mut();
         dock.pinned = false;
         dock.wait_for_leave = false;
-        dock.peek_end = None;
-        dock.peek = 0.0;
+        dock.end_peek();
         dock.hover_expanded = false;
         dock.transition = None;
         dock.inside = false;
     });
 }
 pub(crate) fn reset_dock() {
-    DEEP.set(false);
+    DEEP.set(inline_edit::is_open());
     list_changed(true);
-    unsafe { inline_edit::hide(); }
     LANDING.set(None);
     DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
 }
@@ -172,21 +196,36 @@ pub(crate) fn landing_origin(
 }
 
 fn toggle_depth() {
-    if !dismiss_deep() { DEEP.set(true); }
+    if !dismiss_deep() {
+        DOCK.with(|slot| slot.borrow_mut().end_peek());
+        DEEP.set(true);
+    }
 }
 
 pub(crate) fn dismiss_deep() -> bool {
+    if inline_edit::is_open() { return false; }
+    if crate::notice::dismiss() { return true; }
     if !DEEP.replace(false) { return false; }
     list_changed(true);
-    unsafe { inline_edit::hide(); }
     expand_on_click();
     true
 }
 
+pub(crate) fn escape() -> bool {
+    if dismiss_deep() { return true; }
+    if DEEP_T.get() > 0.0 || CONFIG.with(|slot| slot.borrow().dock_mode.is_free()) { return false; }
+    clear_dock_hover();
+    // A stationary cursor must leave before the card can open again.
+    DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
+    true
+}
+
 pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()> {
+    if inline_edit::is_open() { return Ok(()); }
     if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
     discard_pointer(hwnd);
-    crate::select_module(module);
+    DOCK.with(|slot| slot.borrow_mut().end_peek());
+    crate::enter_module(module);
     let _ = SetForegroundWindow(hwnd);
     DEEP.set(true);
     redraw(hwnd)
@@ -201,13 +240,12 @@ fn held_level() -> Option<bool> {
 pub(crate) unsafe fn advance_dock(
     hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
 ) -> (bool, Option<Instant>) {
-    // Keep the level at button-down through every move, even if a hover or
-    // track-change timer fires while capture is held.
-    if let Some(expanded) = held_level() { return (expanded, None); }
     if SEEK.get().is_some() {
         if seek_preview(media).is_some() { return (true, None); }
         clear_pointer(hwnd);
     }
+    // Hold card and dock levels, but never hold a stale seek across a track change.
+    if let Some(expanded) = held_level() { return (expanded, None); }
     let mut screen = POINT::default();
     let have_cursor = !config.dock_mode.is_free() && !config.click_through && GetCursorPos(&mut screen).is_ok();
     let mut cursor = screen;
@@ -226,20 +264,23 @@ pub(crate) unsafe fn advance_dock(
         track_mouse_leave(hwnd);
     }
     if !config.dock_mode.is_free() {
-        HOVER.set(if inside && media.is_some() && render::details_visible(DEEP_T.get()) {
-            match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
-                Some(ControlHit::Playback(button)) => Some(button),
-                _ => None,
-            }
+        HOVER.set(if inside && media.is_some() {
+            target_at(hwnd, cursor.x, cursor.y).and_then(CardTarget::playback)
         } else { None });
     }
-    DOCK.with(|slot| {
+    let preview = settings::preview_page().is_some();
+    let was_peeking = shown_page().1;
+    let result = DOCK.with(|slot| {
         let mut state=slot.borrow_mut();
+        if preview { state.end_peek(); }
         if generation!=0 {
             if let Some(snapshot)=media {
                 let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
                 if changed {
-                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change {
+                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change
+                        && !preview && !inside && !state.hover_expanded && !state.pinned && !crate::notice::active()
+                        && (MORPH.get() == 0.0 || state.peeking) {
+                        state.peeking = true;
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
                         state.peek_end=None;
@@ -250,7 +291,9 @@ pub(crate) unsafe fn advance_dock(
             } else {state.track=None;state.peek=0.0;}
         }
         state.advance(config, inside, MORPH.get(), Instant::now())
-    })
+    });
+    if was_peeking != shown_page().1 { crate::sync_audio(); }
+    result
 }
 
 pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
@@ -267,19 +310,24 @@ pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
 fn expand_on_click() {
     DOCK.with(|slot| {
         let mut dock = slot.borrow_mut();
+        dock.end_peek();
         dock.wait_for_leave = false;
         dock.hover_expanded = true;
         dock.transition = None;
     });
 }
 
-pub(super) unsafe fn press_card(hwnd: HWND, x: i32, y: i32) -> Result<()> {
+pub(super) unsafe fn press_card(hwnd: HWND, x: i32, y: i32, bounds: Option<RECT>) -> Result<()> {
     let mut window = RECT::default();
     GetWindowRect(hwnd, &mut window)?;
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let press = CONFIG.with(|slot| CardPress::new(&slot.borrow(), dpi, window, POINT { x, y },
-        MORPH.get(), DEEP_T.get()));
+    let press = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        let r = bounds.unwrap_or_else(||
+            render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi)));
+        CardPress::new(&c, dpi, window, POINT { x, y }, MORPH.get(), r)
+    });
     SetCapture(hwnd);
     if GetCapture() != hwnd { return Err(Error::from_win32()); }
     CARD_PRESS.set(Some(press));
@@ -308,7 +356,8 @@ pub(super) unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
     if !press.dragged(cursor, limit, dragging) { return Ok(()); }
     if !dragging {
         DRAGGING.set(true);
-        inline_edit::hide();
+        if press.notice.is_some() && crate::notice::dismiss() { redraw(hwnd)?; }
+        crate::runtime::try_update_renderer(render::Renderer::clear_static_cache);
     }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
@@ -344,6 +393,10 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
     }
     // Coalescing can leave the entire drag visible only on the final mouse-up.
     move_press(hwnd, press)?;
+    if GetCapture() != hwnd {
+        clear_pointer(hwnd);
+        return Ok(());
+    }
     if CARD_PRESS.take().is_none() { return Ok(()); }
     let action = press.release(DRAGGING.replace(false));
     ReleaseCapture()?;
@@ -362,11 +415,21 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
                 save_position(hwnd, true)?;
             }
         },
+        Release::Notice(pressed) => {
+            let (x, y) = mouse_xy(lparam);
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi != 0 && on_card(hwnd, lparam)
+                && CONFIG.with(|slot| crate::notice::hit(&slot.borrow(), dpi, MORPH.get(), x, y)) == Some(pressed)
+            {
+                crate::notice::release(hwnd, pressed);
+            }
+        }
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
             if render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)
-                && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
-                && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
+                && presented(hwnd, |card| CardTarget::on_card(card, x, y).is_none()
+                    && card.track_at(x, y).is_none()) == Some(true)
+                && resize_grip(hwnd, x, y).is_none() {
                 toggle_depth();
             }
         }

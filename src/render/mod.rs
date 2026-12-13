@@ -2,6 +2,7 @@ mod animation;
 mod cache;
 mod card;
 mod cover;
+mod karaoke;
 mod layout;
 mod mini;
 mod modules;
@@ -16,6 +17,7 @@ use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
 use crate::lyrics::Caption;
 use std::time::Instant;
+use windows::Win32::UI::WindowsAndMessaging::IsWindowVisible;
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, RPC_E_CHANGED_MODE};
 use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory2, DWRITE_FACTORY_TYPE_SHARED};
@@ -30,18 +32,19 @@ use self::theme::ThemeAnimator;
 
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring, FOLD_DEPTH};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
-pub(crate) use self::modules::{details_visible, ModuleHit, ModuleLayout, ModuleView};
-pub(crate) use self::notifications::{island_badge, NotificationHit, NotificationLayout};
-pub(crate) use self::quota::{QuotaHit, QuotaLayout};
+pub(crate) use self::modules::{details_visible, CardAction, CardManifest, CardPose, ModuleHit, ModuleView, RowAnchor, WheelRegion};
+pub(crate) use self::notifications::{island_badge, notice_back_hit, NotificationHit};
+pub(crate) use self::quota::QuotaHit;
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
-    hit_test, in_resize_grip, island_effective_scale,
-    mini_base_width, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+    contains_card, island_effective_scale,
+    mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
 pub(crate) use self::theme::{contrast_ratio, ThemePalette};
 
+#[cfg(test)]
 pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32) -> f32 {
     layout::content_rect(c, card_rect_at(c, morph, depth, scale), scale).top
 }
@@ -86,6 +89,7 @@ struct LabelMask {
 struct Cache {
     module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
     quota_masks: quota::QuotaMasks,
+    karaoke: karaoke::Karaoke,
     caption: Option<Caption>,
     caption_start: Option<Instant>,
     caption_alpha: f32,
@@ -108,6 +112,7 @@ struct Cache {
 impl Cache {
     fn update_caption(&mut self, caption: Option<Caption>, now: Instant) -> bool {
         if self.caption != caption {
+            self.karaoke = Default::default();
             self.caption = caption;
             self.caption_start = matches!(self.caption, Some(Caption::Line { .. })).then_some(now);
             self.lyric_masks = Default::default();
@@ -125,6 +130,7 @@ impl Cache {
     }
 
     fn clear_text(&mut self) {
+        self.karaoke = Default::default();
         self.lyric_masks = Default::default();
         self.module_labels = Default::default();
         self.quota_masks = Default::default();
@@ -150,6 +156,7 @@ pub(crate) struct Renderer {
     depth: Spring,
     theme: ThemeAnimator,
     cache: Cache,
+    pub(crate) presented: Option<CardManifest>,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
     icon_family: PCWSTR,
@@ -184,6 +191,7 @@ impl Renderer {
             depth: Spring::fixed(0.0, Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::default(),
+            presented: None,
             dib: None,
             fonts: None,
             icon_family,
@@ -191,6 +199,10 @@ impl Renderer {
             write,
             _apartment: apartment,
         })
+    }
+
+    pub(crate) fn presented_card(&self, pose: CardPose) -> Option<&CardManifest> {
+        self.presented.as_ref().filter(|card| card.pose == pose)
     }
 
     pub fn morph(&self) -> f32 {
@@ -202,7 +214,7 @@ impl Renderer {
     }
 
     pub(crate) fn input_colors(&self) -> (u32, u32) {
-        ModuleLayout::input_colors(&self.theme.tokens())
+        modules::ModuleLayout::input_colors(&self.theme.tokens())
     }
 
     pub(crate) fn deep_t(&self) -> f32 {
@@ -215,7 +227,7 @@ impl Renderer {
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, now);
         self.depth = Spring::fixed(0.0, now);
         self.animation.deep_t = 0.0;
-        self.cache.clear_static_base();
+        self.clear_static_cache();
     }
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
@@ -237,6 +249,7 @@ impl Renderer {
 
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.cache.update_caption(None, Instant::now());
         self.mini.stop(Instant::now());
         self.mini_stamp = None;
         self.cache.fade = None;
@@ -257,7 +270,15 @@ impl Renderer {
         }
     }
 
-    // Only the low-rate progress timer uses this gate. Configuration, pointer,
+    pub(crate) fn lyric_deadline(&self) -> Option<Instant> {
+        self.cache.karaoke.next
+    }
+
+    pub(crate) fn caption_changed(&self, next: &Option<Caption>) -> bool {
+        self.cache.caption.as_ref() != next.as_ref()
+    }
+
+    // Timer ticks and position-only publications share the same pixel gate.
     // spectrum and media changes still invalidate the card immediately.
     pub(crate) fn progress_due(&self, c: &Config, dpi: u32, m: &MediaSnapshot, now: Instant) -> bool {
         let Some(next) = m.timeline.and_then(|t| t.progress_at(now, m.advancing())) else { return true };
@@ -274,7 +295,7 @@ impl Renderer {
             if self.depth.value == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
                 return true;
             }
-            progress_rect(c, dpi, 1.0, self.depth.value, ActiveModule::Music)
+            self.presented.as_ref().and_then(|card| card.progress)
                 .map_or(0.0, |r| (r.right - r.left) as f32)
         };
         (old * width).round() != (next * width).round()
@@ -285,6 +306,7 @@ impl Renderer {
     }
 
     pub fn clear_static_cache(&mut self) {
+        self.presented = None;
         self.cache.clear_static_base();
     }
 
@@ -361,6 +383,8 @@ impl Renderer {
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
+        // An unsuccessful/partial frame cannot leave the old hit map live.
+        let prior = self.presented.take();
         let now = Instant::now();
         let old_morph = self.morph.value;
         let old_depth = self.depth.value;
@@ -438,13 +462,35 @@ impl Renderer {
             c,
             scale,
         )?;
+        let time = crate::frame::karaoke_time(&self.cache.caption, media, now)
+            .filter(|_| IsWindowVisible(hwnd).as_bool() && crate::interaction::seek_preview(media).is_none());
+        if self.cache.karaoke.time.is_some() != time.is_some() || self.cache.karaoke.highlight != c.karaoke_lyrics {
+            self.cache.clear_static_base();
+            self.cache.karaoke = Default::default();
+            self.cache.karaoke.highlight = c.karaoke_lyrics;
+        }
+        self.cache.karaoke.time = time;
+        self.cache.karaoke.next = None;
         let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
             && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.value)
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
-        if list_key.is_some() && list_key == self.cache.list_key {
+        let epoch = match self.animation.module {
+            ActiveModule::Music => media.map_or(0, |m| m.track_id),
+            ActiveModule::Quota => view.quota.map_or(0, |q| q.epoch),
+            ActiveModule::Notifications => view.notifications.map_or(0, |n| n.revision),
+            _ => 0,
+        };
+        let pose = CardPose {
+            hwnd, dpi, module: self.animation.module, peek: view.peek, revision: view.revision, epoch,
+            morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
+        };
+        if list_key.is_some() && list_key == self.cache.list_key
+            && prior.as_ref().is_some_and(|card| card.pose == pose) {
+            self.presented = prior;
             return Ok(pace);
         }
         self.cache.list_key = None;
+        let plan = CardManifest::prepare(c, pose, view);
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
@@ -452,37 +498,18 @@ impl Renderer {
             for area in areas.into_iter().flatten() {
                 let mut surf = Surface::new(dib);
                 surf.restrict_to(area);
-                self.cache.draw(&mut surf, c, &tokens, media, fonts, scale, &self.animation,
-                    self.morph.value, &self.write, view)?;
+                self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
             }
         } else {
             let mut surf = Surface::new(dib);
             if let Some(media) = steady_media {
-                self.cache.draw_steady(
-                    &mut surf,
-                    c,
-                    &tokens,
-                    media,
-                    fonts,
-                    size,
-                    scale,
-                    &self.animation,
-                    &self.write,
-                )?;
+                self.cache.draw_steady(&mut surf, c, &tokens, media, fonts, &plan, &self.animation, &self.write)?;
             } else {
-                self.cache.draw(
-                    &mut surf,
-                    c,
-                    &tokens,
-                    media,
-                    fonts,
-                    scale,
-                    &self.animation,
-                    self.morph.value,
-                    &self.write,
-                    view,
-                )?;
+                self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
             }
+        }
+        if self.cache.karaoke.placement.is_some() {
+            self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
         let origin = if landing.is_some() {
             landing
@@ -492,6 +519,7 @@ impl Renderer {
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
+        self.presented = (pose.morph >= 0.90 && view.activity.is_none()).then_some(plan);
         self.cache.list_key = list_key;
         self.mini_stamp = stamp;
         Ok(pace)
@@ -518,8 +546,9 @@ mod tests {
                 let view = ModuleView { notification_badge: badge, ..Default::default() };
                 unsafe {
                     let mut surf = Surface::new(r.dib.as_mut().ok_or(E_FAIL)?);
+                    let plan = CardManifest::sample(&c, ActiveModule::Music, s, 0.0, 0.0, view);
                     r.cache.draw(&mut surf, &c, &ThemePalette::preset(c.theme), Some(media),
-                        r.fonts.as_ref().ok_or(E_FAIL)?, s, &r.animation, 0.0, &r.write, view)?;
+                        r.fonts.as_ref().ok_or(E_FAIL)?, &r.animation, &r.write, view, &plan)?;
                 }
                 let expected = badge.unwrap_or(&media.title);
                 assert!(r.cache.island_title.as_ref().is_some_and(|v| v.0 == expected));
@@ -546,19 +575,24 @@ mod tests {
             assert!(r.ensure_canvas(large)?);
             ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
         }
-        let draw = |r: &mut Renderer, c: &Config, level: f32| -> Result<Vec<u32>> {
+        let draw_at = |r: &mut Renderer, c: &Config, morph: f32, level: f32| -> Result<Vec<u32>> {
             let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
             let mut surface = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             r.animation.deep_t = level;
             unsafe {
+                let view = ModuleView::default();
+                let plan = CardManifest::sample(c, ActiveModule::Music, s, morph, level, view);
                 r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
-                    s, &r.animation, level, &r.write, ModuleView::default())?;
+                    &r.animation, &r.write, view, &plan)?;
+                surface.reset_transform();
+                r.cache.karaoke.draw(&mut surface, &ThemePalette::preset(c.theme))?;
             }
             Ok(surface.pixels().to_vec())
         };
+        let draw = |r: &mut Renderer, c: &Config, level| draw_at(r, c, level, level);
         let line = Some(Caption::Line {
             line: crate::lyrics::LyricLine {
-                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()),
+                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()), ..Default::default()
             },
             next: Some("Next verse".into()),
         });
@@ -593,6 +627,35 @@ mod tests {
         assert!(r.cache.lyric_masks.iter().all(Option::is_some));
         c.lyrics_translation = false;
         assert!(draw(&mut r, &c, 1.0)? != bilingual);
+        if let Some(Caption::Line { line, .. }) = &mut r.cache.caption {
+            line.words = vec![crate::lyrics::Word {
+                start_ms: 1200, end_ms: 2200, byte_start: 0, byte_end: line.text.len(),
+            }].into();
+        }
+        c.karaoke_lyrics = true;
+        for (morph, level) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            r.cache.karaoke.highlight = true;
+            r.cache.karaoke.time = Some((at, 1200));
+            let baseline = draw_at(&mut r, &c, morph, level)?;
+            assert!(r.lyric_deadline().is_some());
+            r.cache.karaoke.time = Some((at + Duration::from_millis(500), 1700));
+            assert!(draw_at(&mut r, &c, morph, level)? != baseline);
+            r.cache.karaoke = Default::default();
+        }
+        c.karaoke_lyrics = false;
+        r.cache.update_caption(Some(Caption::Line {
+            line: crate::lyrics::LyricLine { text: "An extended lyric across the viewport ".repeat(5).into(),
+                ..Default::default() }, next: None,
+        }), at);
+        r.cache.update_caption(r.cache.caption.clone(), at + Duration::from_millis(150));
+        for (morph, level) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            r.cache.karaoke.time = Some((at, 0));
+            let baseline = draw_at(&mut r, &c, morph, level)?;
+            assert!(r.lyric_deadline().is_some_and(|due| due > at + Duration::from_millis(500)));
+            r.cache.karaoke.time = Some((at + Duration::from_secs(1), 1000));
+            assert!(draw_at(&mut r, &c, morph, level)? != baseline);
+            r.cache.karaoke = Default::default();
+        }
         c.enable_lyrics = false;
         r.release_modules();
         assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());
@@ -680,6 +743,7 @@ mod tests {
         media.timeline = Some(crate::smtc::TimelineSnapshot {
             track_id: 1, frozen: false, start_ms: 0, end_ms: 3_600_000, position_ms: 0, captured_at: now,
         });
+        r.presented = Some(CardManifest::sample(&c, ActiveModule::Music, 1.0, 1.0, 0.0, ModuleView::default()));
         assert!(!r.progress_due(&c, 96, &media, now + Duration::from_millis(250)));
         assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(80)));
         r.depth.value = 1.0;
@@ -703,42 +767,43 @@ mod tests {
             unsafe {
                 ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
             }
-            let mut draw = |r: &mut Renderer, liked: Option<bool>| -> Result<Vec<u32>> {
+            let mut draw = |r: &mut Renderer, liked: Option<bool>, plan: &CardManifest| -> Result<Vec<u32>> {
                 let mut shown = media.ok_or(E_FAIL)?.clone();
                 shown.liked = liked;
                 let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
                 let mut surf = unsafe { Surface::new(&mut dib) };
                 unsafe {
-                    r.cache.draw(&mut surf, &c, &tokens, Some(&shown), fonts, s, &r.animation,
-                        1.0, &r.write, ModuleView::default())?;
+                    r.cache.draw(&mut surf, &c, &tokens, Some(&shown), fonts, &r.animation,
+                        &r.write, ModuleView::default(), plan)?;
                 }
                 Ok(surf.pixels().to_vec())
             };
             for depth in [0.0, 1.0] {
                 r.animation.deep_t = depth;
-                let rest = draw(&mut r, None)?;
-                assert!(draw(&mut r, Some(false))? == rest);
-                let filled = draw(&mut r, Some(true))?;
+                let plan = CardManifest::sample(&c, ActiveModule::Music, s, 1.0, depth, ModuleView::default());
+                let rest = draw(&mut r, None, &plan)?;
+                assert!(draw(&mut r, Some(false), &plan)? == rest);
+                let filled = draw(&mut r, Some(true), &plan)?;
                 assert!(filled != rest);
                 for (i, (old, new)) in rest.iter().zip(&filled).enumerate() {
                     if old == new { continue; }
                     let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
-                    assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
+                    assert_eq!(plan.control(x, y), Some(ControlHit::Favorite));
                 }
                 for hit in [ControlHit::Favorite, ControlHit::Playback(ControlButton::Order)] {
                     let now = Instant::now();
                     r.music_tap(Some(hit), now);
                     r.music_tap(None, now + Duration::from_millis(12));
                     assert!(r.animation.advance_taps(now + Duration::from_millis(52)));
-                    let pressed = draw(&mut r, None)?;
+                    let pressed = draw(&mut r, None, &plan)?;
                     assert!(pressed != rest);
                     for (i, (old, new)) in rest.iter().zip(&pressed).enumerate() {
                         if old == new { continue; }
                         let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
-                        assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(hit));
+                        assert_eq!(plan.control(x, y), Some(hit));
                     }
                     assert!(!r.animation.advance_taps(now + Duration::from_millis(220)));
-                    assert!(draw(&mut r, None)? == rest);
+                    assert!(draw(&mut r, None, &plan)? == rest);
                     assert_eq!(r.animation.order, None);
                 }
             }
@@ -770,9 +835,11 @@ mod tests {
                 (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
+                let view = ModuleView::default();
+                let plan = CardManifest::sample(&c, module, s, 1.0, deep_t, view);
                 unsafe {
-                    renderer.cache.draw(&mut surf, &c, &tokens, None, fonts, s,
-                        &renderer.animation, 1.0, &renderer.write, ModuleView::default())?;
+                    renderer.cache.draw(&mut surf, &c, &tokens, None, fonts,
+                        &renderer.animation, &renderer.write, view, &plan)?;
                 }
                 assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
                 let card = card_rect_at(&c, 1.0, deep_t, s);

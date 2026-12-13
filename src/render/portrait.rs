@@ -1,6 +1,6 @@
 use super::animation::Animation;
 use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
-use super::layout::{cover_radius, lerp, ControlButton, ControlHit, COVER_INSET};
+use super::layout::{cover_radius, lerp, CompactMusic, ControlButton, COVER_INSET};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::Fonts;
 use super::theme::ThemePalette;
@@ -16,29 +16,17 @@ pub(super) const COVER_SIZE: f32 = WIDTH - COVER_INSET * 2.0;
 pub(super) const TITLE_SIZE: f32 = 16.0;
 pub(super) const ARTIST_SIZE: f32 = 12.0;
 
-fn favorite(s: f32) -> RectF {
+pub(super) fn favorite(s: f32) -> RectF {
     rect(148.0 * s, 188.0 * s, 180.0 * s, 220.0 * s)
 }
 
-fn buttons(s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
+pub(super) fn buttons(s: f32) -> impl Iterator<Item = (usize, (ControlButton, RectF))> {
     CONTROL_ORDER
     .into_iter()
     .enumerate()
     .map(move |(i, button)| {
         let x = 26.0 + 36.0 * i as f32;
         (i, (button, rect(x * s, 252.0 * s, (x + 32.0) * s, 284.0 * s)))
-    })
-}
-
-pub(super) fn hit_test(x: f32, y: f32) -> Option<ControlHit> {
-    let contains = |r: RectF| {
-        x >= r.left - 2.0 && x < r.right + 2.0 && y >= r.top - 2.0 && y < r.bottom + 2.0
-    };
-    if contains(favorite(1.0)) {
-        return Some(ControlHit::Favorite);
-    }
-    buttons(1.0).find_map(|(_, (button, area))| {
-        contains(area).then_some(ControlHit::Playback(button))
     })
 }
 
@@ -58,18 +46,11 @@ fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, s: f
     }
 }
 
-fn draw_progress(surf: &mut Surface<'_>, tokens: &ThemePalette, s: f32, a: &Animation) {
-    if a.bar.value <= 0.0 {
-        return;
-    }
-    let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-    surf.fill_rounded_rect(area(12.0, 242.0, 180.0, 244.0), s, tokens.ac, 0.10 * a.bar.value);
-    surf.fill_rounded_rect(
-        area(12.0, 242.0, 12.0 + 168.0 * a.progress, 244.0),
-        s,
-        tokens.ac,
-        0.82 * a.bar.value,
-    );
+fn draw_progress(surf: &mut Surface<'_>, tokens: &ThemePalette, s: f32, a: &Animation, track: RectF) {
+    if a.bar.value <= 0.0 { return; }
+    surf.fill_rounded_rect(track, s, tokens.ac, 0.10 * a.bar.value);
+    let right = lerp(track.left, track.right, a.progress);
+    surf.fill_rounded_rect(RectF { right, ..track }, s, tokens.ac, 0.82 * a.bar.value);
 }
 
 pub(super) fn draw_dynamic(
@@ -78,9 +59,10 @@ pub(super) fn draw_dynamic(
     tokens: &ThemePalette,
     s: f32,
     a: &Animation,
+    track: RectF,
 ) {
     draw_spectrum(surf, c, tokens, s, a);
-    draw_progress(surf, tokens, s, a);
+    draw_progress(surf, tokens, s, a, track);
 }
 
 impl Cache {
@@ -95,7 +77,7 @@ impl Cache {
         s: f32,
         a: &Animation,
         write: &IDWriteFactory2,
-        transform: (f32, f32, f32),
+        music: &CompactMusic,
         include_dynamic: bool,
     ) -> Result<()> {
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
@@ -152,19 +134,17 @@ impl Cache {
             }
         }
 
-        draw_favorite(surf, c, tokens, media, fonts, a, transform, favorite(s));
-
-        let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
-        self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;
-        if let Some(artist) = &self.artist {
-            let clip = area(12.0, 216.0, 180.0, 234.0);
-            surf.draw_card_mask(&artist.mask, clip.left, clip.top, clip, tokens.mut_fg, a.text_alpha, c.bg_alpha == 0);
+        if let Some(area) = music.favorite {
+            draw_favorite(surf, c, tokens, media, fonts, a, music.transform, area);
         }
+
+        self.draw_artist(surf, c, tokens, media, fonts, write,
+            area(12.0, 216.0, 180.0, 234.0), ARTIST_SIZE * s, a.text_alpha)?;
 
         if include_dynamic {
-            draw_progress(surf, tokens, s, a);
+            draw_progress(surf, tokens, s, a, music.track);
         }
-        draw_controls(surf, tokens, media, fonts, s, a, transform, buttons(s), c.bg_alpha == 0);
+        draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
         Ok(())
     }
 }

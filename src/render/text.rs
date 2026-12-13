@@ -549,16 +549,29 @@ unsafe fn font(
 }
 
 impl Cache {
-    pub(super) unsafe fn ensure_artist_for(
-        &mut self, write: &IDWriteFactory2, media: Option<&MediaSnapshot>, format: &TextStyle,
-        width: f32, height: f32,
+    pub(super) unsafe fn draw_artist(
+        &mut self, surf: &mut super::Surface<'_>, c: &Config, colors: &super::ThemePalette,
+        media: Option<&MediaSnapshot>, fonts: &Fonts, write: &IDWriteFactory2,
+        band: super::RectF, em: f32, alpha: f32,
     ) -> Result<()> {
-        let artist = media.map_or("等待媒体播放", |m| {
-            if m.artist.is_empty() { &m.app } else { &m.artist }
-        });
+        let format = &fonts.artist;
+        let (width, height) = (band.right - band.left, band.bottom - band.top);
+        if self.karaoke.place(&self.caption, surf, write, format, band, em, false,
+            f32::from_bits(fonts.scale_bits), alpha * self.caption_alpha)? {
+            return Ok(());
+        }
+        let (artist, alpha) = match &self.caption {
+            Some(super::Caption::Line { line, .. }) => (line.text.as_ref(), alpha * self.caption_alpha),
+            _ => (media.map_or("等待媒体播放", |m| {
+                if m.artist.is_empty() { &m.app } else { &m.artist }
+            }), alpha),
+        };
         if !self.artist.as_ref().is_some_and(|a| a.text == artist && a.width == width && a.height == height) {
             let mask = format.rasterize(write, artist, width, height)?;
             self.artist = Some(LabelMask { text: artist.to_owned(), width, height, mask });
+        }
+        if let Some(label) = &self.artist {
+            surf.draw_card_mask(&label.mask, band.left, band.top, band, colors.mut_fg, alpha, c.bg_alpha == 0);
         }
         Ok(())
     }

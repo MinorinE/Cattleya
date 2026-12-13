@@ -4,6 +4,7 @@ use std::{fs, io, path::PathBuf, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TodoItem {
+    pub(crate) id: u64,
     pub(crate) text: String,
     pub(crate) done: bool,
 }
@@ -18,7 +19,7 @@ impl TodoList {
         Self::open(app_data_dir()?.join("todos.txt"))
     }
 
-    fn open(path: PathBuf) -> io::Result<Self> {
+    pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
         let items = match fs::read_to_string(&path) {
             Ok(text) => parse(&text)?,
             Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
@@ -45,7 +46,7 @@ impl TodoList {
             return Ok(false);
         }
         let mut next = self.items().to_vec();
-        next.insert(0, TodoItem { text: text.to_owned(), done: false });
+        next.insert(0, TodoItem { id: crate::next_row_id(), text: text.to_owned(), done: false });
         self.commit(next)
     }
 
@@ -137,7 +138,7 @@ fn parse_line(line: &str) -> Option<TodoItem> {
         });
     }
     if text.trim().is_empty() { return None; }
-    Some(TodoItem { text, done })
+    Some(TodoItem { id: crate::next_row_id(), text, done })
 }
 
 #[cfg(test)]
@@ -147,12 +148,12 @@ mod tests {
     #[test]
     fn text_round_trips_without_creating_extra_records() -> io::Result<()> {
         let items = [
-            TodoItem { text: "\t中文 日本語 🌸\\n\\t\\r\r\n1\tmore\\".into(), done: false },
-            TodoItem { text: " end ".into(), done: true },
+            TodoItem { id: 1, text: "\t中文 日本語 🌸\\n\\t\\r\r\n1\tmore\\".into(), done: false },
+            TodoItem { id: 2, text: " end ".into(), done: true },
         ];
         let text = serialize(&items);
         assert_eq!(text, "0\t\\t中文 日本語 🌸\\\\n\\\\t\\\\r\\r\\n1\\tmore\\\\\n1\t end \n");
-        assert_eq!(parse(&text)?, items);
+        assert_eq!(serialize(&parse(&text)?), serialize(&items));
         Ok(())
     }
 
@@ -223,13 +224,13 @@ mod tests {
         assert!(list.add("second")?);
         assert!(list.toggle(0)?);
         assert_eq!(fs::read_to_string(&path)?, "0\tfirst\n1\tsecond\n");
-        assert_eq!(TodoList::open(path.clone())?.items(), list.items());
+        assert_eq!(serialize(TodoList::open(path.clone())?.items()), serialize(list.items()));
         let snapshot = list.snapshot();
         list.clear_and_shrink();
         assert_eq!(list.items.capacity(), 0);
         assert_eq!(snapshot.len(), 2);
         list = TodoList::open(path.clone())?;
-        assert_eq!(list.items(), snapshot.as_slice());
+        assert_eq!(serialize(list.items()), serialize(&snapshot));
         assert!(list.toggle(1)?);
         assert!(!list.items()[1].done);
         assert!(list.add("first")?);

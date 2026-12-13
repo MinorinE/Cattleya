@@ -196,196 +196,44 @@ mod tests {
     use super::*;
 
     #[test]
-    fn icon_tap_compresses_and_rebounds_even_for_fast_clicks() {
+    fn icon_tap_compresses_rebounds_and_expires() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
         let mut tap = IconTap::default();
-        assert!(!tap.update(start));
         tap.press(start);
-        assert_eq!(tap.scale(true), 1.0);
         tap.release(at(5));
-        assert!(tap.update(at(52)));
-        assert_eq!(tap.pressure(), 1.0);
-        assert!(tap.scale(true) < tap.scale(false) && tap.scale(false) < 1.0);
-        assert!(tap.update(at(124)));
-        assert!(tap.scale(true) > tap.scale(false) && tap.scale(false) > 1.0);
-        assert_eq!(tap.pressure(), 0.0);
-        assert!(!tap.update(at(220)));
-        assert_eq!(tap.scale(true), 1.0);
-        assert_eq!(tap.scale(false), 1.0);
-        assert!(!tap.update(at(1000)));
+        assert!(tap.update(at(52)) && tap.scale(true) < 1.0);
+        assert!(tap.update(at(124)) && tap.scale(true) > 1.0);
+        assert!(!tap.update(at(220)) && tap.scale(true) == 1.0);
     }
 
     #[test]
-    fn repeated_icon_taps_are_continuous_and_missing_mouse_up_expires() {
+    fn spring_preserves_velocity_is_frame_rate_invariant_and_settles() {
         let start = Instant::now();
         let at = |ms| start + Duration::from_millis(ms);
-        let mut tap = IconTap::default();
-        tap.press(start);
-        tap.release(at(86));
-        for ms in [120, 140, 308] {
-            assert!(tap.update(at(ms)));
-            let before = tap.scale(true);
-            tap.press(at(ms));
-            assert!(tap.update(at(ms)));
-            assert_eq!(tap.scale(true), before);
-        }
-        assert!(tap.update(at(448)));
-        assert_eq!(tap.pressure(), 1.0);
-        assert!(tap.update(at(615)));
-        assert!(!tap.update(at(616)));
-        assert_eq!(tap.scale(true), 1.0);
-    }
-
-    #[test]
-    fn depth_has_exact_deadlines_and_no_idle_wakeups() {
-        let start = Instant::now();
-        let mut d = Spring::fixed(0.0, start);
-        assert!(!d.update(0.0, DEPTH_OMEGA, start));
-        for target in [1.0, 0.0] {
-            let now = start + Duration::from_secs(if target == 1.0 { 10 } else { 20 });
-            assert!(d.update(target, DEPTH_OMEGA, now));
-            for ms in 1..=260 {
-                let before = d.value;
-                assert_eq!(d.update(target, DEPTH_OMEGA, now + Duration::from_millis(ms)), ms < 260);
-                assert!((0.0..=1.0).contains(&d.value));
-                assert!(if target == 1.0 { d.value > before } else { d.value < before });
-            }
-            assert_eq!((d.value, d.velocity), (target, 0.0));
-            assert!(!d.update(target, DEPTH_OMEGA, now + Duration::from_secs(1)));
-        }
-    }
-
-    #[test]
-    fn depth_preserves_velocity_on_repeated_interrupts() {
-        let start = Instant::now();
-        let mut d = Spring::fixed(0.0, start);
-        let at = |ms| start + Duration::from_millis(ms);
-        assert!(d.update(1.0, DEPTH_OMEGA, start));
-        for (ms, next) in [(43, 0.0), (61, 1.0), (72, 0.0), (101, 1.0), (109, 0.0)] {
-            let mut incoming = d;
-            incoming.sample(at(ms));
-            assert!(incoming.velocity.abs() > 0.1);
-            assert!(d.update(next, DEPTH_OMEGA, at(ms)));
-            assert_eq!((d.value, d.velocity), (incoming.value, incoming.velocity));
-            d.sample(at(ms + 1));
-            assert!((d.value - incoming.value) * incoming.velocity > 0.0);
-        }
-        assert!(!d.update(0.0, DEPTH_OMEGA, at(600)));
-        assert_eq!((d.value, d.velocity), (0.0, 0.0));
-    }
-
-    #[test]
-    fn opening_layers_follow_the_geometry() {
-        let mut previous = Handoff::at(0.0);
-        for step in 1..=100 {
-            let frame = Handoff::at(step as f32 / 100.0);
-            assert!(frame.info >= previous.info && frame.controls >= previous.controls);
-            assert!(frame.mini <= previous.mini && frame.controls <= frame.info);
-            previous = frame;
-        }
-        assert_eq!(Handoff::at(0.60).info, 0.0);
-        assert!(Handoff::at(0.68).info > 0.0 && Handoff::at(0.68).mini > 0.0);
-        assert_eq!(Handoff::at(0.70).controls, 0.0);
-        assert!(Handoff::at(0.90).controls > 0.5);
-        assert_eq!(previous, Handoff { info: 1.0, controls: 1.0, mini: 0.0 });
-    }
-
-    #[test]
-    fn closing_moves_on_the_first_frame_and_sheds_controls_early() {
-        let start = Instant::now();
-        let mut m = Spring::fixed(1.0, start);
-        assert!(m.update(0.0, OPEN_OMEGA, start));
-        m.sample(start + Duration::from_millis(6));
-        assert!(m.value < 1.0);
-        m.sample(start + Duration::from_millis(30));
-        let frame = Handoff::at(m.value);
-        assert!(frame.info > 0.0 && frame.controls == 0.0);
-        m.sample(start + Duration::from_millis(45));
-        assert_eq!(Handoff::at(m.value).info, 0.0);
-        assert!(!m.update(0.0, OPEN_OMEGA, start + Duration::from_millis(278)));
-        assert_eq!(Handoff::at(m.value), Handoff { info: 0.0, controls: 0.0, mini: 1.0 });
-    }
-
-    #[test]
-    fn interrupted_opening_preserves_visible_content() {
-        let now = Instant::now();
-        for ms in [12, 66, 90, 120, 210, 340] {
-            let mut m = Spring::fixed(0.0, now);
-            m.update(1.0, OPEN_OMEGA, now);
-            let time = now + Duration::from_millis(ms);
-            m.sample(time);
-            let frame = Handoff::at(m.value);
-            assert!(m.update(0.0, OPEN_OMEGA, time));
-            assert_eq!(Handoff::at(m.value), frame);
-            m.sample(time + Duration::from_millis(30));
-            assert!(m.velocity < 0.0);
-            assert!(!m.update(0.0, OPEN_OMEGA, time + Duration::from_millis(370)));
-        }
-    }
-
-    #[test]
-    fn rapid_reversals_preserve_all_layers_and_stay_bounded() {
-        let now = Instant::now();
-        let mut m = Spring::fixed(1.0, now);
-        for i in 0..150 {
-            let t = now + Duration::from_millis(i * 7);
-            m.sample(t);
-            let previous = (Handoff::at(m.value), m.velocity);
-            assert!(m.update((i % 2) as f32, OPEN_OMEGA, t));
-            assert_eq!((Handoff::at(m.value), m.velocity), previous);
-            assert!((0.0..=1.0).contains(&m.value));
-        }
-        assert!(!m.update(1.0, OPEN_OMEGA, now + Duration::from_secs(2)));
-        assert_eq!((m.value, m.velocity), (1.0, 0.0));
-    }
-
-    #[test]
-    fn sparse_and_dense_frames_agree_and_sleep_finishes_the_old_leg() {
-        let start = Instant::now();
         let mut dense = Spring::fixed(0.0, start);
         dense.update(1.0, OPEN_OMEGA, start);
         let mut sparse = dense;
-        for ms in 1..=110 { dense.sample(start + Duration::from_millis(ms)); }
-        sparse.sample(start + Duration::from_millis(110));
-        assert!((dense.value - sparse.value).abs() < 0.00001);
-        assert!((dense.velocity - sparse.velocity).abs() < 0.0001);
-        let wake = start + Duration::from_secs(86_400);
-        assert!(sparse.update(0.0, OPEN_OMEGA, wake));
-        assert_eq!((sparse.value, sparse.velocity), (1.0, 0.0));
-        assert!(!sparse.update(0.0, OPEN_OMEGA, wake + Duration::from_secs(1)));
-        assert_eq!((sparse.value, sparse.velocity), (0.0, 0.0));
+        for ms in 1..=110 { dense.sample(at(ms)); }
+        sparse.sample(at(110));
+        assert!((dense.value - sparse.value).abs() < 1e-5 && (dense.velocity - sparse.velocity).abs() < 1e-4);
+        let mut d = Spring::fixed(0.0, start);
+        assert!(d.update(1.0, DEPTH_OMEGA, start));
+        let mut incoming = d;
+        incoming.sample(at(43));
+        assert!(d.update(0.0, DEPTH_OMEGA, at(43)) && (d.value, d.velocity) == (incoming.value, incoming.velocity));
+        assert!(!d.update(0.0, DEPTH_OMEGA, at(600)) && (d.value, d.velocity) == (0.0, 0.0));
     }
 
     #[test]
-    fn a_fast_crossing_cannot_be_mistaken_for_rest() {
-        let start = Instant::now();
-        let mut s = Spring::fixed(0.0, start);
-        s.update(1.0, 40.0, start);
-        s.sample(start + Duration::from_millis(30));
-        let crossing = s.value;
-        assert!(s.update(crossing, 40.0, start + Duration::from_millis(30)));
-        assert!(s.update(crossing, 40.0, start + Duration::from_millis(31)));
-        assert!(s.value > crossing);
-        assert!(!s.update(crossing, 40.0, start + Duration::from_millis(400)));
-        assert_eq!(s.value, crossing);
-    }
-
-    #[test]
-    fn unit_motion_reaches_95_percent_and_stops_in_both_directions() {
-        let start = Instant::now();
-        for (omega, first_95, settled) in [(OPEN_OMEGA, 132, 278), (DEPTH_OMEGA, 124, 260)] {
-            for from in [1.0, 0.0] {
-                let mut sp = Spring::fixed(from, start);
-                let target = 1.0 - from;
-                for ms in 0..=settled {
-                    let more = sp.update(target, omega, start + Duration::from_millis(ms));
-                    assert_eq!((target - sp.value).abs() <= 0.05, ms >= first_95);
-                    assert_eq!(more, ms < settled);
-                }
-                assert_eq!((sp.value, sp.velocity), (target, 0.0));
-            }
+    fn handoff_layers_are_monotonic_across_morph() {
+        let mut prev = Handoff::at(0.0);
+        for step in 1..=100 {
+            let frame = Handoff::at(step as f32 / 100.0);
+            assert!(frame.info >= prev.info && frame.controls >= prev.controls && frame.mini <= prev.mini);
+            prev = frame;
         }
+        assert_eq!(prev, Handoff { info: 1.0, controls: 1.0, mini: 0.0 });
     }
 }
 

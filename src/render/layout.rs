@@ -1,6 +1,6 @@
 use super::animation::ActiveModule;
 use super::card::{horizontal_progress_bounds, CONTROL_ORDER};
-use super::{mini, modules::MusicLayout, portrait};
+use super::{mini, portrait};
 use super::surface::{check_dib_budget, rect, RectF, MAX_CARD_DIB_BYTES, MAX_DIB_EDGE};
 use crate::config::{
     CardStyle, Config, DockMode, MIN_CARD_SCALE, MAX_CARD_SCALE, MIN_ISLAND_SCALE, MAX_ISLAND_SCALE,
@@ -140,6 +140,11 @@ pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
     levels(c, scale).canvas
 }
 
+pub(super) fn deep_content_size(c: &Config, s: f32) -> (f32, f32) {
+    let size = levels(c, s).deep;
+    (size.cx as f32, size.cy as f32 - (module_bar_height(c) * s).round())
+}
+
 // x/y in existing Mini and Strip configs describe the old, smaller canvas.
 // Add this offset on load and subtract it on save to keep L1 at the same pixel.
 pub(crate) fn anchor_delta(c: &Config, s: f32) -> POINT {
@@ -184,7 +189,9 @@ pub(super) fn smooth(t: f32) -> f32 {
     t * t * (3.0 - 2.0 * t)
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Geometry {
+    pub(super) content: RectF,
     pub(super) r_top: f32,
     pub(super) r_bottom: f32,
     pub(super) k: f32,
@@ -261,11 +268,15 @@ fn plate_radius(c: &Config, card: RECT, open_t: f32, s: f32) -> f32 {
     outer.min(limit)
 }
 
-pub(super) fn geometry_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> Geometry {
+pub(super) fn geometry_at(c: &Config, open_t: f32, deep_t: f32, s: f32, peek: bool) -> Geometry {
+    geometry(c, card_rect_at(c, open_t, deep_t, s), open_t, deep_t, s, peek)
+}
+
+pub(super) fn geometry(c: &Config, card: RECT, open_t: f32, deep_t: f32, s: f32, peek: bool) -> Geometry {
     use DockMode::*;
-    let card = card_rect_at(c, open_t, deep_t, s);
     let radius = plate_radius(c, card, open_t, s);
-    let content = content_rect(c, card, s);
+    let mut content = content_rect(c, card, s);
+    if peek { content.top = card.top as f32; }
     let size = scaled_size(expanded_size(c), s);
     let (w, h) = (size.cx as f32, size.cy as f32);
     let k = lerp(1.0, MUSIC_ZOOM, deep_t)
@@ -285,6 +296,7 @@ pub(super) fn geometry_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> Geome
         _ => 0.5,
     };
     Geometry {
+        content,
         r_top: if c.dock_mode == IslandTop { 0.0 } else { radius },
         r_bottom: radius,
         k,
@@ -299,7 +311,10 @@ pub(super) fn contains(c: &Config, m: f32, s: f32, x: i32, y: i32) -> bool {
 }
 
 pub(crate) fn contains_at(c: &Config, m: f32, deep_t: f32, s: f32, x: i32, y: i32) -> bool {
-    let r = card_rect_at(c, m, deep_t, s);
+    contains_card(c, card_rect_at(c, m, deep_t, s), m, s, x, y)
+}
+
+pub(crate) fn contains_card(c: &Config, r: RECT, m: f32, s: f32, x: i32, y: i32) -> bool {
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
     let radius = plate_radius(c, r, m, s) * s;
     if c.dock_mode.is_mini() && m < 1.0 {
@@ -363,92 +378,77 @@ pub(super) fn progress_track(c: &Config, size: SIZE, s: f32) -> RectF {
             let h = size.cy as f32;
             rect(left, h - 8.0 * s, right, h - 6.0 * s)
         }
-        // Matches portrait::draw_progress, between artist and transport controls.
+        // Between artist and transport controls.
         CardStyle::Portrait => rect(12.0 * s, 242.0 * s, 180.0 * s, 244.0 * s),
     }
 }
 
-// Client pixels, right/bottom exclusive. Only pad vertically: seeking must use
-// the actual painted endpoints, including the inset for a large corner radius.
-pub(crate) fn progress_rect(
-    c: &Config, dpi: u32, m: f32, deep_t: f32, module: ActiveModule,
-) -> Option<RECT> {
-    if !c.progress_enabled || m < 0.90 || module.resolve(c) != ActiveModule::Music {
-        return None;
-    }
-    let s = effective_scale(c, dpi);
-    if deep_t >= 0.5 { return Some(MusicLayout::new(c, m, deep_t, s).progress_rect()); }
-    let g = geometry_at(c, if c.dock_mode.is_mini() { 1.0 } else { m }, deep_t, s);
-    let track = progress_track(c, scaled_size(expanded_size(c), s), s);
-    let (above, below) = match c.card_style {
-        CardStyle::Horizontal => (2.0, 4.0), // clear the buttons' 2 DIP hit slop
-        CardStyle::Portrait => (5.0, 5.0),
-    };
-    let x = |v: f32| (g.ox * s + v * g.k).ceil() as i32;
-    let y = |v: f32| (g.oy * s + v * g.k).ceil() as i32;
-    Some(RECT {
-        left: x(track.left),
-        right: x(track.right),
-        top: y(track.top - above * s),
-        bottom: y(track.bottom + below * s),
-    })
+// L2 draws in local pixels through this exact transform. Hidden order buttons
+// keep their original indices so the animation slots never shift.
+pub(super) struct CompactMusic {
+    pub(super) size: SIZE,
+    pub(super) transform: (f32, f32, f32),
+    pub(super) track: RectF,
+    pub(super) favorite: Option<RectF>,
+    slots: [Option<RectF>; 4],
+    pad: f32,
 }
 
-pub(crate) fn hit_test(
-    c: &Config, dpi: u32, m: f32, deep_t: f32, module: ActiveModule, x: i32, y: i32,
-) -> Option<ControlHit> {
-    if m < 0.90 { return None; }
-    let scale = effective_scale(c, dpi);
-    if c.toolbox_enabled() {
-        let card = card_rect_at(c, m, deep_t, scale);
-        let (px, py) = (x as f32 + 0.5, y as f32 + 0.5);
-        for (item, r) in module_tabs(c, card, scale) {
-            if px >= r.left && px < r.right && py >= r.top && py < r.bottom {
-                return Some(ControlHit::Module(item));
+impl CompactMusic {
+    pub(super) fn new(c: &Config, g: &Geometry, s: f32) -> Self {
+        let size = scaled_size(expanded_size(c), s);
+        let mut slots = [None; 4];
+        let favorite = match c.card_style {
+            CardStyle::Horizontal => {
+                for (i, (_, r)) in buttons(size, s, c.corner_radius) { slots[i] = Some(r); }
+                favorite_rect(size, s, c.corner_radius)
             }
-        }
+            CardStyle::Portrait => {
+                for (i, (_, r)) in portrait::buttons(s) { slots[i] = Some(r); }
+                Some(portrait::favorite(s))
+            }
+        };
+        Self { size, transform: (g.k, g.ox * s, g.oy * s), slots, favorite,
+            track: progress_track(c, size, s), pad: 2.0 * s }
     }
-    if module.resolve(c) != ActiveModule::Music { return None; }
-    if deep_t >= 0.5 { return MusicLayout::new(c, m, deep_t, scale).hit_test(x, y); }
-    let g = geometry_at(c, if c.dock_mode.is_mini() { 1.0 } else { m }, deep_t, scale);
-    let (x, y) = ((x as f32 - g.ox * scale) / g.k, (y as f32 - g.oy * scale) / g.k);
-    match c.card_style {
-        CardStyle::Horizontal => hit_horizontal(scaled_size(expanded_size(c), scale), scale, c.corner_radius, x, y),
-        CardStyle::Portrait => portrait::hit_test(x / scale, y / scale),
-    }
-}
 
-pub(crate) fn in_resize_grip(
-    c: &Config, dpi: u32, m: f32, deep_t: f32, module: ActiveModule, x: i32, y: i32,
-) -> bool {
-    if c.dock_mode != DockMode::Floating || m < 0.99 || deep_t > 0.0 { return false; }
-    let s = effective_scale(c, dpi);
-    let card = card_rect(c, m, s);
-    x < card.right && y < card.bottom
-        && x as f32 >= card.right as f32 - 12.0 * s
-        && y as f32 >= card.bottom as f32 - 12.0 * s
-        && hit_test(c, dpi, m, deep_t, module, x, y).is_none()
-}
-
-fn hit_horizontal(size: SIZE, scale: f32, outer: f32, x: f32, y: f32) -> Option<ControlHit> {
-    let contains = |r: RectF| {
-        x >= r.left - 2.0 * scale
-            && x < r.right + 2.0 * scale
-            && y >= r.top - 2.0 * scale
-            && y < r.bottom + 2.0 * scale
-    };
-    if favorite_rect(size, scale, outer).is_some_and(contains) {
-        return Some(ControlHit::Favorite);
+    pub(super) fn buttons(&self) -> impl Iterator<Item = (usize, (ControlButton, RectF))> + '_ {
+        CONTROL_ORDER.into_iter().zip(self.slots).enumerate()
+            .filter_map(|(i, (button, r))| Some((i, (button, r?))))
     }
-    buttons(size, scale, outer).find_map(|(_, (button, r))| {
-        contains(r).then_some(ControlHit::Playback(button))
-    })
+
+    pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
+        let (k, ox, oy) = self.transform;
+        let (x, y) = ((x as f32 - ox) / k, (y as f32 - oy) / k);
+        let contains = |r: RectF| x >= r.left - self.pad && x < r.right + self.pad
+            && y >= r.top - self.pad && y < r.bottom + self.pad;
+        if self.favorite.is_some_and(contains) { return Some(ControlHit::Favorite); }
+        self.buttons().find_map(|(_, (button, r))| contains(r).then_some(ControlHit::Playback(button)))
+    }
+
+    pub(super) fn progress_rect(&self, style: CardStyle, s: f32) -> RECT {
+        // Only pad vertically. Leave the real, exclusive endpoints intact.
+        let (above, below) = match style {
+            CardStyle::Horizontal => (2.0, 4.0),
+            CardStyle::Portrait => (5.0, 5.0),
+        };
+        let (k, ox, oy) = self.transform;
+        let x = |v: f32| (ox + v * k).ceil() as i32;
+        let y = |v: f32| (oy + v * k).ceil() as i32;
+        RECT { left: x(self.track.left), right: x(self.track.right),
+            top: y(self.track.top - above * s), bottom: y(self.track.bottom + below * s) }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::config::MAX_CORNER_RADIUS;
+    use super::super::{CardManifest, ModuleView};
+
+    fn plan(c: &Config, dpi: u32, morph: f32, depth: f32, module: ActiveModule) -> CardManifest {
+        CardManifest::sample(c, module, effective_scale(c, dpi), morph, depth, ModuleView::default())
+    }
 
     #[test]
     fn tabs_match_enabled_modules_and_share_their_drawn_bounds() {
@@ -477,9 +477,9 @@ mod tests {
                         let x = ((r.left + r.right) * 0.5) as i32;
                         let y = ((r.top + r.bottom) * 0.5) as i32;
                         assert!(contains_at(&c, 1.0, depth, s, x, y));
-                        assert!(matches!(hit_test(&c, 120, 1.0, depth, Music, x, y),
+                        assert!(matches!(plan(&c, 120, 1.0, depth, Music).control(x, y),
                             Some(ControlHit::Module(hit)) if hit == item));
-                        assert!(hit_test(&c, 120, 0.0, 0.0, Music, x, y).is_none());
+                        assert!(plan(&c, 120, 0.0, 0.0, Music).control(x, y).is_none());
                     }
                 }
                 assert_eq!(Todo.resolve(&c), if enable_todo { Todo } else { Music });
@@ -506,7 +506,7 @@ mod tests {
                 for (module, area) in tabs {
                     let x = ((area.left + area.right) * 0.5) as i32;
                     let y = ((area.top + area.bottom) * 0.5) as i32;
-                    assert!(matches!(hit_test(&c, 120, 1.0, depth, Music, x, y),
+                    assert!(matches!(plan(&c, 120, 1.0, depth, Music).control(x, y),
                         Some(ControlHit::Module(hit)) if hit == module));
                 }
             }
@@ -521,18 +521,20 @@ mod tests {
             let s = effective_scale(&c, 144);
             let size = scaled_size(expanded_size(&c), s);
             for d in [0.0, 0.25, 0.49] {
-                let g = geometry_at(&c, 1.0, d, s);
-                let Some(track) = progress_rect(&c, 144, 1.0, d, Music) else { panic!("missing track") };
+                let g = geometry_at(&c, 1.0, d, s, false);
+                let music = plan(&c, 144, 1.0, d, Music);
+                let Some(track) = music.progress else { panic!("missing track") };
                 let painted = progress_track(&c, size, s);
                 assert_eq!(track.left, (g.ox * s + g.k * painted.left).ceil() as i32);
                 assert_eq!(track.right, (g.ox * s + g.k * painted.right).ceil() as i32);
                 for (_, (button, r)) in buttons(size, s, c.corner_radius) {
                     let x = (g.ox * s + g.k * (r.left + r.right) * 0.5) as i32;
                     let y = (g.oy * s + g.k * (r.top + r.bottom) * 0.5) as i32;
-                    assert_eq!(hit_test(&c, 144, 1.0, d, Music, x, y), Some(ControlHit::Playback(button)));
+                    assert_eq!(music.control(x, y), Some(ControlHit::Playback(button)));
                     for module in [Todo, Clipboard] {
-                        assert!(hit_test(&c, 144, 1.0, d, module, x, y).is_none());
-                        assert!(progress_rect(&c, 144, 1.0, d, module).is_none());
+                        let other = plan(&c, 144, 1.0, d, module);
+                        assert!(other.control(x, y).is_none());
+                        assert!(other.progress.is_none());
                     }
                 }
             }
@@ -643,23 +645,24 @@ mod tests {
                     progress_enabled: true, ..Default::default() };
                 for dpi in [96, 120, 144] {
                     let s = effective_scale(&c, dpi);
-                    let g = geometry_at(&c, 1.0, 0.0, s);
+                    let g = geometry_at(&c, 1.0, 0.0, s, false);
                     let size = scaled_size(expanded_size(&c), s);
                     let (left, right) = match card_style {
                         CardStyle::Horizontal => horizontal_progress_bounds(&c, size, s),
                         CardStyle::Portrait => (12.0 * s, 180.0 * s),
                     };
-                    let Some(r) = progress_rect(&c, dpi, 1.0, 0.0, ActiveModule::Music) else { panic!("missing seek target") };
+                    let music = plan(&c, dpi, 1.0, 0.0, ActiveModule::Music);
+                    let Some(r) = music.progress else { panic!("missing seek target") };
                     assert_eq!(r.left, (g.ox * s + left).ceil() as i32);
                     assert_eq!(r.right, (g.ox * s + right).ceil() as i32);
                     for x in r.left..r.right {
-                        assert!(hit_test(&c, dpi, 1.0, 0.0, ActiveModule::Music, x, r.top).is_none());
-                        assert!(hit_test(&c, dpi, 1.0, 0.0, ActiveModule::Music, x, r.bottom - 1).is_none());
+                        assert!(music.control(x, r.top).is_none());
+                        assert!(music.control(x, r.bottom - 1).is_none());
                     }
-                    assert!(progress_rect(&c, dpi, 0.0, 0.0, ActiveModule::Music).is_none());
+                    assert!(plan(&c, dpi, 0.0, 0.0, ActiveModule::Music).progress.is_none());
                 }
                 c.progress_enabled = false;
-                assert!(progress_rect(&c, 96, 1.0, 0.0, ActiveModule::Music).is_none());
+                assert!(plan(&c, 96, 1.0, 0.0, ActiveModule::Music).progress.is_none());
             }
         }
     }
@@ -675,7 +678,7 @@ mod tests {
                 previous_right = r.right;
                 let x = ((r.left + r.right) * 0.5) as i32;
                 let y = ((r.top + r.bottom) * 0.5) as i32;
-                assert!(matches!(hit_test(&c, 96, 1.0, 0.0, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)) if b == button));
+                assert!(matches!(plan(&c, 96, 1.0, 0.0, ActiveModule::Music).control(x, y), Some(ControlHit::Playback(b)) if b == button));
             }
         }
     }
@@ -688,7 +691,7 @@ mod tests {
                     let c = Config { card_style: style, corner_radius: outer, card_scale: factor,
                         dock_mode: DockMode::Floating, ..Config::default() };
                     let s = effective_scale(&c, 120);
-                    let g = geometry_at(&c, 1.0, 0.0, s);
+                    let g = geometry_at(&c, 1.0, 0.0, s, false);
                     assert_eq!(g.r_top, outer);
                     assert_eq!(g.r_bottom, outer);
                     let inner = cover_radius(&c, cover) * s;

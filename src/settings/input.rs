@@ -45,10 +45,8 @@ unsafe fn create_edit(hwnd: HWND, instance: HINSTANCE, id: usize, style: u32) ->
         hwnd, HMENU(id as *mut _), instance, None)
 }
 
-pub(super) unsafe fn create_quota_edits(hwnd: HWND, instance: HINSTANCE) -> Result<[HWND; 2]> {
-    // A password EDIT never shares text, undo history or copy/cut with a normal EDIT.
-    Ok([create_edit(hwnd, instance, 300, 0)?,
-        create_edit(hwnd, instance, 301, ES_PASSWORD as u32)?])
+pub(super) unsafe fn create_quota_secret(hwnd: HWND, instance: HINSTANCE) -> Result<HWND> {
+    create_edit(hwnd, instance, 301, ES_PASSWORD as u32)
 }
 
 impl Page {
@@ -75,7 +73,7 @@ impl Page {
         if font.is_invalid() {
             return Err(Error::from_win32());
         }
-        for h in self.edits.iter().map(|(_, h)| h).chain(&self.quota_edits) {
+        for h in self.edits.iter().map(|(_, h)| h).chain(std::iter::once(&self.quota_secret)) {
             SendMessageW(*h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         }
         *self.font.borrow_mut() = Some(EditFont(font));
@@ -159,7 +157,7 @@ impl Page {
         if self.programmatic.get() {
             return;
         }
-        if self.quota_edits.contains(&h) {
+        if self.quota_secret == h {
             if finish && self.quota_edit() == Some(h) {
                 self.finish_quota_edit(h);
             }
@@ -307,7 +305,7 @@ impl Page {
                 if !self.ui.borrow().quota_actions_enabled() { return; }
                 if id == Hit::QuotaOpen {
                     self.navigate(QUOTA_PAGE);
-                } else if crate::refresh_quota(true) && crate::MODULE.get() == crate::ActiveModule::Quota {
+                } else if crate::refresh_quota() && crate::MODULE.get() == crate::ActiveModule::Quota {
                     crate::interaction::list_changed(false);
                     crate::warn("refresh quota", crate::redraw(self.main));
                 }
@@ -439,7 +437,7 @@ impl Page {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-        if self.quota_edit() == Some(self.quota_edits[1])
+        if self.quota_edit() == Some(self.quota_secret)
             && (ctrl && matches!(v, 67 | 88 | 45) || shift && v == 46)
         {
             return true; // Do not copy/cut a password, including legacy Insert/Delete shortcuts.
@@ -522,7 +520,7 @@ impl Page {
                 }
             }
             self.ui.borrow_mut().focus = Some(id);
-            if matches!(id, Hit::Readout(_) | Hit::Quota(QuotaAction::Input(_)))
+            if matches!(id, Hit::Readout(_) | Hit::Quota(QuotaAction::Input))
                 || matches!(id,Hit::Field(k) if matches!(k.row().kind,Text|Number|Color))
             {
                 self.activate(id);
@@ -544,10 +542,6 @@ impl Page {
                     next = (next + step) % n;
                 }
                 self.activate(Hit::Nav(next));
-            }
-            (37 | 39, Some(Hit::Quota(QuotaAction::Tab(i)))) => {
-                let n = super::quota_page::CHANNELS.len();
-                self.activate(Hit::Quota(QuotaAction::Tab((i + if v == 37 { n - 1 } else { 1 }) % n)));
             }
             (35 | 36 | 37 | 39, Some(Hit::Segment(k, i))) => {
                 let last = k.segment_names().len() - 1;

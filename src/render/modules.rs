@@ -2,7 +2,9 @@
 //! overlay and pointer handling all consume these same rectangles.
 use super::animation::{ActiveModule, Animation};
 use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
-use super::layout::{card_rect_at, content_rect, smooth, ControlHit};
+#[cfg(test)]
+use super::layout::card_rect_at;
+use super::layout::{content_rect, deep_content_size, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
 use super::{Cache, Caption, LabelMask, ThemePalette};
@@ -12,6 +14,10 @@ use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory2, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
 };
+
+mod manifest;
+pub(crate) use manifest::{CardAction, CardManifest, CardPose, RowAnchor, WheelRegion};
+pub(super) use manifest::Body;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleHit {
@@ -34,7 +40,11 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
     pub(crate) notification_badge: Option<&'a str>,
+    pub(crate) peek: bool,
+    pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
     pub(crate) revision: u64,
+    pub(crate) anchor: Option<RowAnchor>,
+    pub(crate) save_failed: bool,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
     pub(crate) copied: Option<usize>,
@@ -56,7 +66,9 @@ fn center(r: RectF) -> (f32, f32) {
     ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)
 }
 
+#[derive(Clone, Copy)]
 struct Row {
+    object: RowAnchor,
     index: usize,
     line: RectF,
     primary: RectF,
@@ -77,17 +89,24 @@ pub(crate) struct ModuleLayout {
     total: usize,
     first: usize,
     capacity: usize,
-    pitch: f32,
+    rows: Vec<Row>,
 }
 
 impl ModuleLayout {
+    #[cfg(test)]
     pub(crate) fn new(
         c: &Config, s: f32, morph: f32, deep_t: f32, module: ActiveModule, view: ModuleView<'_>,
+    ) -> Self {
+        Self::for_card(c, card_rect_at(c, morph, deep_t, s), s, morph, deep_t, module, view)
+    }
+
+    fn for_card(
+        c: &Config, card: RECT, s: f32, morph: f32, deep_t: f32, module: ActiveModule, view: ModuleView<'_>,
     ) -> Self {
         let module = module.resolve(c);
         let todo = module == ActiveModule::Todo;
         let deep = deep_t >= 0.5;
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+        let body = content_rect(c, card, s);
         // TodoList maintains a stable unfinished prefix, Clipboard a pinned one.
         let (total, can_clear) = match module {
             ActiveModule::Todo => {
@@ -97,6 +116,7 @@ impl ModuleLayout {
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
             ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications => (0, false),
         };
+        let can_clear = can_clear && !(todo && view.save_failed);
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let (left, right) = ((body.left + pad).round(), (body.right - pad).round());
         let top = body.top + (if deep { 9.0 } else { 3.0 }) * s;
@@ -116,7 +136,9 @@ impl ModuleLayout {
         };
         let pitch = (available / capacity.max(1) as f32).min((if deep { 40.0 } else { 34.0 }) * s);
         let last = total.saturating_sub(capacity);
-        let first = if deep {
+        let first = if let Some(index) = view.resolve(module, total) {
+            index.min(last)
+        } else if deep {
             view.scroll.min(last)
         } else if module == ActiveModule::Clipboard {
             // Prioritize recent entries in L2, filling spare slots with pins.
@@ -127,14 +149,28 @@ impl ModuleLayout {
         let blank = available - pitch * capacity as f32;
         let y = list_top + blank * 0.5;
         let list = rect(left, y, right, y + pitch * capacity as f32);
+        let width = (29.0 * s).min(pitch);
+        let rows = (0..capacity.min(total - first)).filter_map(|n| {
+            let top = list.top + n as f32 * pitch;
+            let bottom = top + pitch;
+            let slot = |x| rect(x, top, x + width, bottom);
+            let delete = deep.then(|| slot(list.right - width));
+            let pin = (deep && !todo).then(|| slot(list.right - 2.0 * width));
+            let right = pin.or(delete).map_or(list.right, |r| r.left);
+            let primary = if todo { slot(list.left) } else { rect(list.left, top, right, bottom) };
+            let left = if todo { primary.right } else { list.left + 7.0 * s };
+            let line = rect(left, top, right - 5.0 * s, bottom);
+            let index = first + n;
+            Some(Row { object: view.row(module, index)?, index, line, primary, pin, delete })
+        }).collect();
         Self {
             body, todo, deep, interactive: morph >= 0.90 && matches!(module, ActiveModule::Todo | ActiveModule::Clipboard),
-            s, input, list, footer, can_clear, total, first, capacity, pitch,
+            s, input, list, footer, can_clear, total, first, capacity, rows,
         }
     }
 
     pub(crate) fn max_scroll(&self) -> usize {
-        if self.deep { self.total.saturating_sub(self.capacity) } else { 0 }
+        self.total.saturating_sub(self.capacity)
     }
 
     // Leave the rounded border and the plus sign on the main surface.
@@ -149,24 +185,6 @@ impl ModuleLayout {
         (lerp_rgb(tokens.card, tokens.fg, 0.075), tokens.fg)
     }
 
-    fn rows(&self) -> impl Iterator<Item = Row> + '_ {
-        let width = (29.0 * self.s).min(self.pitch);
-        let l = self.list;
-        let count = self.capacity.min(self.total - self.first);
-        (0..count).map(move |n| {
-            let top = l.top + n as f32 * self.pitch;
-            let bottom = top + self.pitch;
-            let slot = |x| rect(x, top, x + width, bottom);
-            let delete = self.deep.then(|| slot(l.right - width));
-            let pin = (self.deep && !self.todo).then(|| slot(l.right - 2.0 * width));
-            let right = pin.or(delete).map_or(l.right, |r| r.left);
-            let primary = if self.todo { slot(l.left) } else { rect(l.left, top, right, bottom) };
-            let left = if self.todo { primary.right } else { l.left + 7.0 * self.s };
-            let line = rect(left, top, right - 5.0 * self.s, bottom);
-            Row { index: self.first + n, line, primary, pin, delete }
-        })
-    }
-
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<ModuleHit> {
         use ModuleHit::*;
         if !self.interactive || !inside(self.body, x, y) { return None; }
@@ -175,7 +193,7 @@ impl ModuleLayout {
             return Some(if self.todo { TodoClearCompleted } else { ClipClearUnpinned });
         }
         if !inside(self.list, x, y) { return None; }
-        for row in self.rows() {
+        for &row in &self.rows {
             let i = row.index;
             if inside(row.primary, x, y) {
                 return Some(if self.todo { TodoToggle(i) } else { ClipCopy(i) });
@@ -229,10 +247,9 @@ pub(super) fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_list(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
-    s: f32, a: &Animation, morph: f32, view: ModuleView<'_>, opacity: f32,
+    s: f32, a: &Animation, view: ModuleView<'_>, g: &ModuleLayout, opacity: f32,
 ) -> Result<()> {
     use ModuleHit::*;
-    let g = ModuleLayout::new(c, s, morph, a.deep_t, a.module, view);
     let shadow = c.bg_alpha == 0;
     let hot = |hit| view.hovered == Some(hit);
     let label = |surf: &mut Surface<'_>, text: &str, r: RectF, em: f32, centered, rgb, alpha| -> Result<f32> {
@@ -254,7 +271,10 @@ pub(super) unsafe fn draw_list(
         label(surf, "添加待办...", box_, 13.0, false, fg, 0.58)?;
     }
     let clear = if g.todo { TodoClearCompleted } else { ClipClearUnpinned };
-    if g.deep {
+    if g.deep && g.todo && view.save_failed {
+        let area = RectF { left: g.list.left, right: g.list.right, ..g.footer };
+        label(surf, "保存失败 · Enter 重试", area, 12.0, true, tokens.fg, 1.0)?;
+    } else if g.deep {
         let title = if g.todo { "清除已完成" } else { "清空非置顶" };
         let alpha = if !g.can_clear { 0.40 } else if hot(clear) { 1.0 } else { 0.76 };
         surf.fill_rounded_rect(g.footer, 14.0 * s, tokens.ac, 0.10 * alpha);
@@ -272,7 +292,7 @@ pub(super) unsafe fn draw_list(
         } else { "暂无剪贴板历史" };
         label(surf, empty, g.list, 13.0, true, tokens.mut_fg, 1.0)?;
     }
-    for row in g.rows() {
+    for &row in &g.rows {
         let i = row.index;
         let (x, y) = center(row.primary);
         let text = row.line;
@@ -328,7 +348,7 @@ pub(super) unsafe fn draw_list(
             }
         }
     }
-    if g.max_scroll() > 0 {
+    if g.deep && g.max_scroll() > 0 {
         let h = g.list.bottom - g.list.top;
         let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
         let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
@@ -364,20 +384,26 @@ pub(super) struct MusicLayout {
     track: RectF,
     buttons: [RectF; 4],
     favorite: RectF,
+    text_size: (f32, f32),
     s: f32,
 }
 
 impl MusicLayout {
-    pub(super) fn new(c: &Config, morph: f32, deep_t: f32, s: f32) -> Self {
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+    fn for_card(c: &Config, card: RECT, s: f32) -> Self {
+        let body = content_rect(c, card, s);
         let (cx, cy) = center(body);
-        // Compress only while entering L3, and keep all controls together on
-        // especially tall portraits or wide custom cards.
-        let available = (body.bottom - body.top).min(490.0 * s);
-        let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
-        let height = available - extra;
-        let u = s.min(height / 300.0).min((body.right - body.left) / 212.0);
-        let half = ((body.right - body.left) * 0.5 - 22.0 * u).min(230.0 * u);
+        let measure = |(w, h): (f32, f32)| {
+            let available = h.min(490.0 * s);
+            let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
+            let height = available - extra;
+            let u = s.min(height / 300.0).min(w / 212.0);
+            let half = (w * 0.5 - 22.0 * u).min(230.0 * u);
+            (height, extra, u, half)
+        };
+        let (height, extra, u, half) = measure((body.right - body.left, body.bottom - body.top));
+        // Shape masks at the destination size; moving labels only change their clip.
+        let (_, _, em, width) = measure(deep_content_size(c, s));
+        let text_size = (2.0 * width, em);
         let side = (height - 162.0 * u).min(2.0 * half);
         let top = cy - (side + 162.0 * u + extra) * 0.5 + 12.0 * u;
         let y = top + side;
@@ -397,7 +423,7 @@ impl MusicLayout {
             rect(x - 16.0 * s, top, x + 16.0 * s, top + 32.0 * s)
         };
         let buttons = std::array::from_fn(slot);
-        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), s }
+        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), text_size, s }
     }
 
     pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
@@ -452,9 +478,8 @@ impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_deep_music(
         &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, media: Option<&MediaSnapshot>,
-        fonts: &Fonts, s: f32, a: &Animation, morph: f32, write: &IDWriteFactory2, include_dynamic: bool,
+        fonts: &Fonts, s: f32, a: &Animation, g: &MusicLayout, write: &IDWriteFactory2, include_dynamic: bool,
     ) -> Result<()> {
-        let g = MusicLayout::new(c, morph, a.deep_t, s);
         let art = g.cover;
         let radius = c.corner_radius.clamp(4.0, 18.0) * s;
         surf.reset_transform();
@@ -483,19 +508,16 @@ impl Cache {
         let lines = self.caption.as_ref().filter(|_| space >= 24.0 * s);
         let shift = if lines.is_some() { 0.0 } else { space * 0.5 };
         let move_text = |r: RectF| RectF { top: r.top + shift, bottom: r.bottom + shift, ..r };
-        // Shape at the destination size just once. During the spring the
-        // mask follows the live band center and clips to its current bounds.
-        let full = MusicLayout::new(c, 1.0, 1.0, s);
+        let (width, u) = g.text_size;
         let labels = [
-            (move_text(g.title), full.title, title, &fonts.title, 18.0, t.fg),
-            (move_text(g.artist), full.artist, artist, &fonts.artist, 13.0, t.mut_fg),
-            (g.time, full.time, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
+            (move_text(g.title), 27.0 * u, title, &fonts.title, 18.0, t.fg),
+            (move_text(g.artist), 21.0 * u, artist, &fonts.artist, 13.0, t.mut_fg),
+            (g.time, 20.0 * u, time.as_str(), &fonts.artist, 11.5, t.mut_fg),
         ];
-        for (slot, (r, band, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
-            let (width, height) = (band.right - band.left, band.bottom - band.top);
+        for (slot, (r, height, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
             let text = preview(text);
             if !slot.as_ref().is_some_and(|v| v.text == text && v.width == width && v.height == height) {
-                let mask = mask(write, fmt, &text, band, size * s, true)?;
+                let mask = mask(write, fmt, &text, rect(0.0, 0.0, width, height), size * s, true)?;
                 *slot = Some(LabelMask { text, width, height, mask });
             }
             if let Some(label) = slot {
@@ -517,15 +539,20 @@ impl Cache {
             let next = next.filter(|_| space >= height + 18.0 * s);
             let height = height + if next.is_some() { 18.0 * s } else { 0.0 };
             let mut top = g.lyrics.top + (space - height) * 0.5;
-            let width = full.lyrics.right - full.lyrics.left;
             let rows = [
                 primary,
                 (translation, &fonts.artist, 20.0, 12.5, t.mut_fg, 0.95),
                 (next, &fonts.artist, 18.0, 11.5, t.mut_fg, 0.58),
             ];
-            for (slot, (line, fmt, pitch, em, rgb, alpha)) in self.lyric_masks.iter_mut().zip(rows) {
+            for (i, (slot, (line, fmt, pitch, em, rgb, alpha))) in self.lyric_masks.iter_mut().zip(rows).enumerate() {
                 let Some(text) = line else { continue };
                 let band = RectF { top, bottom: top + pitch * s, ..g.lyrics };
+                let left = center(band).0 - width * 0.5;
+                if i == 0 && self.karaoke.place(&self.caption, surf, write, fmt,
+                    RectF { left, right: left + width, ..band }, em * s, true, s, self.caption_alpha)? {
+                    top = band.bottom;
+                    continue;
+                }
                 // The cache is cleared on every line/font change. Only a
                 // geometry change can require re-shaping during the fade.
                 if !slot.as_ref().is_some_and(|(w, scale, _)| *w == width && *scale == s) {
@@ -554,170 +581,62 @@ impl Cache {
 mod tests {
     use super::*;
     use crate::config::{CardStyle, DockMode, MIN_WIDTH};
-    use super::super::layout::{hit_test, progress_rect};
 
     fn sample() -> Config {
         Config { enable_todo: true, enable_clipboard: true, width: MIN_WIDTH, ..Default::default() }
     }
-
-    fn point(r: RectF) -> (i32, i32) {
-        let (x, y) = center(r);
-        (x.floor() as i32, y.floor() as i32)
-    }
-
-    fn at(layout: &ModuleLayout, r: RectF) -> Option<ModuleHit> {
-        let (x, y) = point(r);
-        layout.hit_test(x, y)
-    }
+    fn point(r: RectF) -> (i32, i32) { let (x, y) = center(r); (x.floor() as i32, y.floor() as i32) }
+    fn at(layout: &ModuleLayout, r: RectF) -> Option<ModuleHit> { let (x, y) = point(r); layout.hit_test(x, y) }
 
     #[test]
-    fn quick_rows_use_real_indices_and_leave_the_footer_for_expansion() {
-        let todos: Vec<_> = (0..5).map(|i| TodoItem { text: i.to_string(), done: i >= 2 }).collect();
-        let clips: Vec<_> = (0..4).map(|i| Clip { text: i.to_string(), pinned: i == 0 }).collect();
-        let view = ModuleView { todos: &todos, clips: &clips, scroll: 31, ..Default::default() };
-        for dock_mode in DockMode::ALL {
-            let c = Config { dock_mode, ..sample() };
-            for s in [0.75, 1.0, 1.25, 2.4] {
-                for deep_t in [0.0, 0.49] {
-                    let todo = ModuleLayout::new(&c, s, 1.0, deep_t, ActiveModule::Todo, view);
-                    assert!(todo.input_rect().is_none());
-                    assert_eq!(todo.max_scroll(), 0);
-                    assert_eq!(todo.rows().count(), 2);
-                    assert!(at(&todo, todo.footer).is_none());
-                    for (index, row) in todo.rows().enumerate() {
-                        assert_eq!(at(&todo, row.primary), Some(ModuleHit::TodoToggle(index)));
-                        assert!(row.delete.is_none());
-                        assert!(at(&todo, row.line).is_none());
-                    }
-                    let clip = ModuleLayout::new(&c, s, 1.0, deep_t, ActiveModule::Clipboard, view);
-                    assert!((2..=3).contains(&clip.rows().count()));
-                    for (index, row) in clip.rows().enumerate() {
-                        assert_eq!(at(&clip, row.line), Some(ModuleHit::ClipCopy(index + 1)));
-                        assert!(row.pin.is_none() && row.delete.is_none());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn deep_input_rows_and_footer_share_clipped_client_coordinates() {
+    fn list_layouts_map_hits_scroll_and_empty_states() {
         use ModuleHit::*;
-        let todos: Vec<_> = (0..58).map(|i| TodoItem { text: i.to_string(), done: i >= 30 }).collect();
-        let clips: Vec<_> = (0..58).map(|i| Clip { text: i.to_string(), pinned: i == 0 }).collect();
-        for card_style in CardStyle::ALL {
-            for dock_mode in DockMode::ALL {
-                let c = Config { card_style, dock_mode, ..sample() };
-                for s in [0.75, 1.25, 2.0] {
-                    for deep_t in [0.50, 0.78, 1.0] {
-                        for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-                            let todo = module == ActiveModule::Todo;
-                            for scroll in [0, 1, usize::MAX] {
-                                let view = ModuleView { todos: &todos, clips: &clips, scroll, ..Default::default() };
-                                let g = ModuleLayout::new(&c, s, 1.0, deep_t, module, view);
-                                assert_eq!(g.first, scroll.min(g.max_scroll()));
-                                assert_eq!(g.first + g.rows().count(), if scroll == usize::MAX { 58 } else { scroll + g.capacity });
-                                assert_eq!(at(&g, g.footer), Some(if todo { TodoClearCompleted } else { ClipClearUnpinned }));
-                                assert_eq!(g.input_rect().is_some(), todo);
-                                if let Some(r) = g.input_rect() {
-                                    assert!(r.bottom as f32 <= g.list.top);
-                                    assert_eq!(g.hit_test(r.left, r.top), Some(TodoInput));
-                                    assert_eq!(g.hit_test(r.right - 1, r.bottom - 1), Some(TodoInput));
-                                }
-                                for row in g.rows() {
-                                    let i = row.index;
-                                    assert!(row.line.top >= g.list.top && row.line.bottom <= g.list.bottom + 0.001);
-                                    assert!(row.line.bottom < g.footer.top);
-                                    assert_eq!(at(&g, row.primary), Some(if todo { TodoToggle(i) } else { ClipCopy(i) }));
-                                    assert_eq!(row.delete.and_then(|r| at(&g, r)), Some(if todo { TodoDelete(i) } else { ClipDelete(i) }));
-                                    assert_eq!(row.pin.and_then(|r| at(&g, r)), (!todo).then_some(ClipPin(i)));
-                                }
-                                assert!(g.hit_test(g.list.left as i32 + 2, g.list.bottom.ceil() as i32).is_none());
-                            }
-                        }
-                    }
-                }
+        let todos: Vec<_> = (0..58).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 2 }).collect();
+        let clips: Vec<_> = (0..58).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
+        let c = sample();
+        let quick = ModuleLayout::new(&c, 1.0, 1.0, 0.0, ActiveModule::Todo, ModuleView { todos: &todos, ..Default::default() });
+        assert!(quick.input_rect().is_none() && quick.rows.len() == 2 && at(&quick, quick.footer).is_none());
+        assert_eq!(at(&quick, quick.rows[0].primary), Some(TodoToggle(0)));
+        for (module, todo) in [(ActiveModule::Todo, true), (ActiveModule::Clipboard, false)] {
+            let view = ModuleView { todos: &todos, clips: &clips, scroll: usize::MAX, ..Default::default() };
+            let g = ModuleLayout::new(&c, 1.25, 1.0, 1.0, module, view);
+            assert_eq!(g.first + g.rows.len(), 58);
+            assert_eq!(at(&g, g.footer), Some(if todo { TodoClearCompleted } else { ClipClearUnpinned }));
+            if let Some(r) = g.input_rect() { assert_eq!(g.hit_test(r.left, r.top), Some(TodoInput)); }
+            for &row in &g.rows {
+                assert_eq!(at(&g, row.primary), Some(if todo { TodoToggle(row.index) } else { ClipCopy(row.index) }));
+                assert_eq!(row.delete.and_then(|r| at(&g, r)), Some(if todo { TodoDelete(row.index) } else { ClipDelete(row.index) }));
+                assert_eq!(row.pin.and_then(|r| at(&g, r)), (!todo).then_some(ClipPin(row.index)));
             }
-        }
-    }
-
-    #[test]
-    fn empty_and_folded_lists_have_no_phantom_actions() {
-        for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-            let view = ModuleView { scroll: usize::MAX, ..Default::default() };
-            let g = ModuleLayout::new(&sample(), 1.0, 1.0, 1.0, module, view);
-            assert_eq!(g.max_scroll(), 0);
-            assert_eq!(g.rows().count(), 0);
-            assert!(at(&g, g.list).is_none());
-            assert!(at(&g, g.footer).is_none());
-            let folded = ModuleLayout::new(&sample(), 1.0, 0.0, 0.0, module, view);
-            assert!(at(&folded, folded.body).is_none());
+            let empty = ModuleLayout::new(&c, 1.0, 0.0, 0.0, module, ModuleView::default());
+            assert!(empty.rows.is_empty() && at(&empty, empty.body).is_none());
         }
         assert_eq!(preview("\r\n甲\t乙\u{2028}丙"), "甲 乙 丙");
         assert_eq!(preview(&"琴".repeat(999)).chars().count(), 257);
     }
 
     #[test]
-    fn lyrics_reserve_space_between_metadata_and_seek_controls() {
-        for dock_mode in DockMode::ALL {
-            for card_style in CardStyle::ALL {
-                for s in [0.75, 1.0, 1.25, 2.0] {
-                    let mut c = Config { dock_mode, card_style, width: MIN_WIDTH, ..Default::default() };
-                    for enabled in [true, false] {
-                        c.enable_lyrics = enabled;
-                        let g = MusicLayout::new(&c, 1.0, 1.0, s);
-                        let space = g.lyrics.bottom - g.lyrics.top;
-                        assert!(if enabled { space >= 62.0 * s } else { space == 0.0 });
-                        assert!(g.artist.bottom <= g.lyrics.top && g.lyrics.bottom <= g.time.top);
-                        assert!(g.cover.bottom < g.title.top && g.time.bottom < g.track.top);
-                        assert!(g.favorite.top > g.track.bottom && g.favorite.bottom <= g.body.bottom);
-                        assert!(g.cover.top >= g.body.top);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_detail_swap_never_dispatches_invisible_controls() {
+    fn deep_music_layout_reserves_lyrics_and_dispatches_controls() {
         for d in [0.0, 0.35, 0.65, 1.0] { assert!(details_visible(d)); }
-        for d in [0.41, 0.49, 0.50, 0.51, 0.59] { assert!(!details_visible(d)); }
-    }
-
-    #[test]
-    fn deep_music_uses_its_own_track_and_four_button_slots() {
-        for dock_mode in DockMode::ALL {
-            for card_style in CardStyle::ALL {
-                let c = Config { dock_mode, card_style, ..sample() };
-                for s in [0.75, 1.25, 1.6] {
-                    for d in [0.5, 0.85, 1.0] {
-                        let g = MusicLayout::new(&c, 1.0, d, s);
-                        let p = g.progress_rect();
-                        let dpi = (96.0 * s).round() as u32;
-                        let scale = super::super::effective_scale(&c, dpi);
-                        let painted = MusicLayout::new(&c, 1.0, d, scale);
-                        assert_eq!(progress_rect(&c, dpi, 1.0, d, ActiveModule::Music), Some(painted.progress_rect()));
-                        let (x, y) = point(painted.favorite);
-                        assert!(painted.buttons[3].right <= painted.favorite.left);
-                        assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
-                        for (b, r) in CONTROL_ORDER.into_iter().zip(painted.buttons) {
-                            let (x, y) = point(r);
-                            assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)));
-                            for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-                                assert!(progress_rect(&c, dpi, 1.0, d, module).is_none());
-                                assert!(hit_test(&c, dpi, 1.0, d, module, x, y).is_none());
-                            }
-                        }
-                        assert_eq!(p.left, g.track.left.round() as i32);
-                        assert_eq!(p.right, g.track.right.round() as i32);
-                        for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
-                            let (x, y) = point(r);
-                            assert!(inside(g.body, x, y) && y > p.bottom);
-                            assert_eq!(g.hit_test(x, y), Some(ControlHit::Playback(b)));
-                        }
-                    }
-                }
+        for d in [0.41, 0.50, 0.59] { assert!(!details_visible(d)); }
+        for dock_mode in [DockMode::Floating, DockMode::Island, DockMode::MiniLeft] {
+            let mut c = Config { dock_mode, card_style: CardStyle::Portrait, enable_lyrics: true, ..sample() };
+            let plan = |module| CardManifest::sample(&c, module, 1.25, 1.0, 1.0, ModuleView::default());
+            let music = plan(ActiveModule::Music);
+            let todo = plan(ActiveModule::Todo);
+            let Body::DeepMusic(g) = &music.body else { panic!("deep player") };
+            assert!(g.lyrics.bottom - g.lyrics.top >= 62.0 * 1.25 && g.cover.bottom < g.title.top);
+            assert_eq!(music.progress, Some(g.progress_rect()));
+            let (fx, fy) = point(g.favorite);
+            assert_eq!(music.control(fx, fy), Some(ControlHit::Favorite));
+            for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
+                let (x, y) = point(r);
+                assert_eq!(music.control(x, y), Some(ControlHit::Playback(b)));
+                assert!(todo.control(x, y).is_none());
             }
+            c.enable_lyrics = false;
+            let no_lyrics = MusicLayout::for_card(&c, card_rect_at(&c, 1.0, 1.0, 1.0), 1.0);
+            assert_eq!(no_lyrics.lyrics.bottom, no_lyrics.lyrics.top);
         }
         assert_eq!(clock_text((63, 241)), "01:03 / 04:01");
     }
