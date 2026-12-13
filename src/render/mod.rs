@@ -462,11 +462,12 @@ impl Renderer {
             c,
             scale,
         )?;
-        let time = crate::frame::karaoke_time(c, &self.cache.caption, media, now)
+        let time = crate::frame::karaoke_time(&self.cache.caption, media, now)
             .filter(|_| IsWindowVisible(hwnd).as_bool() && crate::interaction::seek_preview(media).is_none());
-        if self.cache.karaoke.time.is_some() != time.is_some() {
+        if self.cache.karaoke.time.is_some() != time.is_some() || self.cache.karaoke.highlight != c.karaoke_lyrics {
             self.cache.clear_static_base();
             self.cache.karaoke = Default::default();
+            self.cache.karaoke.highlight = c.karaoke_lyrics;
         }
         self.cache.karaoke.time = time;
         self.cache.karaoke.next = None;
@@ -507,7 +508,7 @@ impl Renderer {
                 self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
             }
         }
-        if time.is_some() {
+        if self.cache.karaoke.placement.is_some() {
             self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
         let origin = if landing.is_some() {
@@ -633,10 +634,25 @@ mod tests {
         }
         c.karaoke_lyrics = true;
         for (morph, level) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            r.cache.karaoke.highlight = true;
             r.cache.karaoke.time = Some((at, 1200));
             let baseline = draw_at(&mut r, &c, morph, level)?;
             assert!(r.lyric_deadline().is_some());
             r.cache.karaoke.time = Some((at + Duration::from_millis(500), 1700));
+            assert!(draw_at(&mut r, &c, morph, level)? != baseline);
+            r.cache.karaoke = Default::default();
+        }
+        c.karaoke_lyrics = false;
+        r.cache.update_caption(Some(Caption::Line {
+            line: crate::lyrics::LyricLine { text: "An extended lyric across the viewport ".repeat(5).into(),
+                ..Default::default() }, next: None,
+        }), at);
+        r.cache.update_caption(r.cache.caption.clone(), at + Duration::from_millis(150));
+        for (morph, level) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
+            r.cache.karaoke.time = Some((at, 0));
+            let baseline = draw_at(&mut r, &c, morph, level)?;
+            assert!(r.lyric_deadline().is_some_and(|due| due > at + Duration::from_millis(500)));
+            r.cache.karaoke.time = Some((at + Duration::from_secs(1), 1000));
             assert!(draw_at(&mut r, &c, morph, level)? != baseline);
             r.cache.karaoke = Default::default();
         }

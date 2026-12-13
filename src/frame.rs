@@ -51,7 +51,7 @@ fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::Acti
     if !c.enable_lyrics { return None; }
     if module == render::ActiveModule::Music {
         if depth >= 0.5 { return Some(true); }
-        if c.karaoke_lyrics && morph > 0.60 { return Some(false); }
+        if morph > 0.60 { return Some(false); }
     }
     (c.lyrics_in_island && morph < 0.30
         && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
@@ -63,11 +63,9 @@ pub(crate) fn hold_pixel(elapsed: Duration, delta: f32) -> bool {
     elapsed < KARAOKE_PERIOD || delta.abs() < 1.0
 }
 
-pub(crate) fn karaoke_time(c: &config::Config, caption: &Option<crate::lyrics::Caption>,
+pub(crate) fn karaoke_time(caption: &Option<crate::lyrics::Caption>,
     media: Option<&smtc::MediaSnapshot>, now: Instant) -> Option<(Instant, i64)> {
-    if !c.karaoke_lyrics { return None; }
-    let crate::lyrics::Caption::Line { line, .. } = caption.as_ref()? else { return None };
-    if line.words.is_empty() { return None; }
+    let crate::lyrics::Caption::Line { .. } = caption.as_ref()? else { return None };
     let t = media.filter(|m| m.advancing())?.timeline?;
     let pos = t.position_ms.saturating_add(now.saturating_duration_since(t.captured_at).as_millis() as i64);
     (pos < t.end_ms).then(|| (now, pos.saturating_sub(t.start_ms)))
@@ -451,10 +449,7 @@ mod tests {
         for mode in [Island, IslandTop] {
             c.dock_mode = mode;
             assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
-            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), None);
-            c.karaoke_lyrics = true;
             assert_eq!(lyric_target(&c, 1.0, 0.0, Music), Some(false));
-            c.karaoke_lyrics = false;
             assert_eq!(lyric_target(&c, 1.0, 1.0, Clipboard), None);
         }
         c.lyrics_in_island = false;

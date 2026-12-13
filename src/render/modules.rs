@@ -549,7 +549,7 @@ impl Cache {
                 let band = RectF { top, bottom: top + pitch * s, ..g.lyrics };
                 let left = center(band).0 - width * 0.5;
                 if i == 0 && self.karaoke.place(&self.caption, surf, write, fmt,
-                    RectF { left, right: left + width, ..band }, em * s, true, self.caption_alpha)? {
+                    RectF { left, right: left + width, ..band }, em * s, true, s, self.caption_alpha)? {
                     top = band.bottom;
                     continue;
                 }

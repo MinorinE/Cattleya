@@ -185,9 +185,8 @@ impl Cache {
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
             let em = if line.is_some() { title_size.clamp(12.0, 14.0) }
                 else { title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 }) };
-            if self.karaoke.time.is_some() && !(c.enable_notifications && view.notification_badge.is_some()) {
-                timed_island = Some((width, em * island_s));
-                self.island_title = None;
+            if lyric.is_some() && self.karaoke.time.is_some() && !(c.enable_notifications && view.notification_badge.is_some()) {
+                timed_island = Some((width, em * island_s, title));
             } else {
                 island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
             }
@@ -246,12 +245,16 @@ impl Cache {
                 if let Some((shape, frame)) = mini_cover.as_ref().zip(a.mini) {
                     shape.details(surf, c, tokens, frame, ac);
                 } else if island {
-                    if let Some((width, em)) = timed_island {
+                    if let Some((width, em, title)) = timed_island {
                         let left = anchor.0 + ISLAND_TEXT_GAP * island_s;
                         let y = (anchor.1 - 0.65 * em).round();
                         surf.set_clip(rect(left, y, plate.right - island_text_inset(media.is_some()) * island_s, plate.bottom));
-                        self.karaoke.place(&self.caption, surf, write, &fonts.title,
-                            rect(left, y, left + width, y + 1.30 * em), em, false, ac * a.text_alpha * self.caption_alpha)?;
+                        if self.karaoke.place(&self.caption, surf, write, &fonts.title,
+                            rect(left, y, left + width, y + 1.30 * em), em, false, island_s, ac * a.text_alpha * self.caption_alpha)? {
+                            self.island_title = None;
+                        } else {
+                            island_line(&mut self.island_title, write, &fonts.title, title, width, em)?;
+                        }
                         surf.set_clip(plate);
                     }
                     self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, plate.right, anchor);

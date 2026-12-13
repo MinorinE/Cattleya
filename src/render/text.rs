@@ -556,7 +556,8 @@ impl Cache {
     ) -> Result<()> {
         let format = &fonts.artist;
         let (width, height) = (band.right - band.left, band.bottom - band.top);
-        if self.karaoke.place(&self.caption, surf, write, format, band, em, false, alpha * self.caption_alpha)? {
+        if self.karaoke.place(&self.caption, surf, write, format, band, em, false,
+            f32::from_bits(fonts.scale_bits), alpha * self.caption_alpha)? {
             return Ok(());
         }
         let (artist, alpha) = match &self.caption {

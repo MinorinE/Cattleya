@@ -400,15 +400,16 @@ impl Lyrics {
         let elapsed = now.saturating_duration_since(t.captured_at).as_millis() as i64;
         let pos = preview.map_or_else(|| base.saturating_add(elapsed).clamp(0, duration),
             |p| (f64::from(p.clamp(0.0, 1.0)) * duration as f64).round() as i64);
-        let caption = self.current_line(pos).map(|line| Caption::Line {
-            line,
-            next: if deep { self.next_line(pos).map(|l| l.text) } else { None },
+        let change = self.next_change_ms(pos);
+        let caption = self.current_line(pos).map(|mut line| {
+            line.end_ms = change;
+            Caption::Line { line, next: if deep { self.next_line(pos).map(|l| l.text) } else { None } }
         }).or_else(|| hint(if self.lines().and_then(|l| l.first()).is_some_and(|line| line.at_ms > pos) {
             "等待首句歌词"
         } else {
             "当前时段暂无歌词"
         }));
-        let deadline = self.next_change_ms(pos)
+        let deadline = change
             .filter(|&at| preview.is_none() && at <= duration)
             .and_then(|at| t.captured_at.checked_add(Duration::from_millis(at.saturating_sub(base) as u64)));
         (caption, deadline)
@@ -1020,23 +1021,20 @@ mod tests {
     }
 
     #[test]
-    fn only_active_timed_captions_can_schedule_pixels() {
+    fn only_playing_lines_can_schedule_pixels() {
         use crate::frame::{hold_pixel, karaoke_time, KARAOKE_PERIOD};
         let mut media = test_media();
         let now = Instant::now();
-        let mut c = config::Config { enable_lyrics: true, ..Default::default() };
         let mut line = LyricLine { text: "A".into(), ..Default::default() };
         let caption = |line| Some(Caption::Line { line, next: None });
-        c.karaoke_lyrics = true;
-        assert!(karaoke_time(&c, &caption(line.clone()), Some(&media), now).is_none());
+        assert!(karaoke_time(&caption(line.clone()), Some(&media), now).is_some());
         line.words = vec![Word { start_ms: 0, end_ms: 500, byte_start: 0, byte_end: 1 }].into();
         let timed = caption(line);
-        assert!(karaoke_time(&c, &timed, Some(&media), now).is_some());
+        assert!(karaoke_time(&timed, Some(&media), now).is_some());
         media.status = "Paused";
-        assert!(karaoke_time(&c, &timed, Some(&media), now).is_none());
+        assert!(karaoke_time(&timed, Some(&media), now).is_none());
         media.status = "Playing";
-        c.karaoke_lyrics = false;
-        assert!(karaoke_time(&c, &timed, Some(&media), now).is_none());
+        assert!(karaoke_time(&Some(Caption::Notice("…")), Some(&media), now).is_none());
         assert!(hold_pixel(Duration::from_millis(33), 10.0));
         assert!(hold_pixel(KARAOKE_PERIOD, 0.999));
         assert!(!hold_pixel(KARAOKE_PERIOD, -1.0));
