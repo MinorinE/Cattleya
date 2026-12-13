@@ -311,7 +311,7 @@ impl Graphics {
         }
         if !u.draft.settings_advanced || footer > 392. {
             g.text(surf, area(24., footer - 32., 132., 24.),
-                concat!("v", env!("CARGO_PKG_VERSION")), 1, LEFT, palette.dim, 1.);
+                crate::updater::TAG, 1, LEFT, palette.dim, 1.);
         }
         font_check.refresh(&u.draft)?;
         let fallback = font_check.primary_missing || font_check.cjk_missing;

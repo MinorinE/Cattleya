@@ -28,6 +28,16 @@ jobs:
         uses: actions/checkout@v7
         with:
           fetch-depth: 0
+          ref: refs/tags/${{ env.TAG }}
+
+      - name: Verify release identity
+        shell: pwsh
+        run: |
+          if ($env:TAG -cnotmatch '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$') {
+            throw 'Expected a stable vMAJOR.MINOR.PATCH tag'
+          }
+          $env:TAG.Substring(1).Split('.') | ForEach-Object { [void][uint32]::Parse($_) }
+          if ((git rev-parse HEAD) -ne (git rev-parse "refs/tags/$env:TAG^{}")) { throw 'Tag mismatch' }
 
       - name: Install Rust stable toolchain (MSVC)
         uses: dtolnay/rust-toolchain@stable
@@ -40,16 +50,23 @@ jobs:
           cache-on-failure: true
 
       - name: Build Release executable
+        env:
+          CATTLEYA_RELEASE_TAG: ${{ env.TAG }}
         run: cargo build --release --target x86_64-pc-windows-msvc
 
       - name: Package artifact
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
-          Copy-Item target/x86_64-pc-windows-msvc/release/cattleya.exe dist/cattleya.exe
-          $mb = [math]::Round((Get-Item dist/cattleya.exe).Length / 1MB, 2)
-          Write-Host "cattleya.exe: $mb MB"
-          Compress-Archive -Path dist/cattleya.exe -DestinationPath "dist/cattleya-$env:TAG-windows-x86_64.zip"
+          $source = 'target/x86_64-pc-windows-msvc/release/cattleya.exe'
+          $stem = "cattleya-$env:TAG-windows-x86_64"
+          Copy-Item -LiteralPath $source -Destination "dist/$stem.exe"
+          Compress-Archive -LiteralPath $source -DestinationPath "dist/$stem.zip"
+          $lines = foreach ($file in @("$stem.exe", "$stem.zip")) {
+            $hash = (Get-FileHash -LiteralPath "dist/$file" -Algorithm SHA256).Hash.ToLowerInvariant()
+            "$hash  $file"
+          }
+          Set-Content -LiteralPath dist/SHA256SUMS.txt -Value $lines -Encoding ascii
 
       - name: Upload build artifact
         uses: actions/upload-artifact@v7
@@ -63,6 +80,10 @@ jobs:
         with:
           tag_name: ${{ env.TAG }}
           name: Cattleya ${{ env.TAG }}
-          files: dist/cattleya-*.zip
+          fail_on_unmatched_files: true
+          files: |
+            dist/cattleya-*.zip
+            dist/cattleya-*.exe
+            dist/SHA256SUMS.txt
           generate_release_notes: true
           draft: false

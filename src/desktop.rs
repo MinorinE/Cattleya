@@ -503,7 +503,7 @@ unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool
     Shell_NotifyIconW(operation, &nid).as_bool()
 }
 
-pub(crate) unsafe fn install_tray(hwnd: HWND) -> Result<()> {
+pub(crate) unsafe fn install_tray(hwnd: HWND) -> Result<bool> {
     TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
     let tray = match badge() {
         Ok(icon) => Tray { icon, owned: true },
@@ -513,8 +513,9 @@ pub(crate) unsafe fn install_tray(hwnd: HWND) -> Result<()> {
         }
     };
     TRAY.set(Some(tray));
-    if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray registration failed")); }
-    Ok(())
+    let registered = notify(hwnd, tray, NIM_ADD);
+    if !registered { log(format_args!("WARN tray registration failed")); }
+    Ok(registered)
 }
 
 pub(crate) unsafe fn on_taskbar_created(hwnd: HWND, message: u32) -> bool {
@@ -562,6 +563,9 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        let (label, available) = crate::updater::menu_item();
+        let state = if available { MF_STRING } else { MF_STRING | MF_GRAYED };
+        AppendMenuW(popup, state, 30, label)?;
         if todo { AppendMenuW(popup, MF_STRING, 8, w!("待办清单"))?; }
         if clipboard { AppendMenuW(popup, MF_STRING, 9, w!("剪贴板历史"))?; }
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
@@ -603,6 +607,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
+        30 => crate::updater::check(hwnd),
         id @ (8 | 9) => {
             let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };
             open_module(hwnd, module)?;
@@ -671,7 +676,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             settings::sync_external();
             sync_fullscreen(hwnd)?;
         }
-        3 => DestroyWindow(hwnd)?,
+        3 if !crate::updater::installing() => DestroyWindow(hwnd)?,
         _ => (),
     }
     Ok(())

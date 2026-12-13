@@ -17,6 +17,7 @@ mod runtime;
 mod settings;
 mod smtc;
 mod todo;
+mod updater;
 mod win32;
 
 use std::fs::{File, OpenOptions};
@@ -104,17 +105,18 @@ fn init_log() -> io::Result<()> {
         log(format_args!("PANIC {info}"));
     }));
     if rotate { log(format_args!("Rotated debug.log ({} KB)", old_size / 1024)); }
-    log(format_args!("Starting Cattleya {} PID={} exe={}", env!("CARGO_PKG_VERSION"), std::process::id(), exe.display()));
+    log(format_args!("Starting Cattleya {} PID={} exe={}", updater::TAG, std::process::id(), exe.display()));
     Ok(())
 }
 
 fn main() -> ExitCode {
     if let Some(code) = notifications::cli() { return code; }
+    let Ok(backup) = updater::resume() else { return ExitCode::FAILURE };
     if let Err(error) = init_log() {
         eprintln!("Cannot initialize debug.log: {error}");
         return ExitCode::FAILURE;
     }
-    match unsafe { run() } {
+    match unsafe { run(backup) } {
         Ok(()) => {
             log(format_args!("Clean exit: window class unregistered and GDI resources released"));
             ExitCode::SUCCESS
@@ -126,7 +128,7 @@ fn main() -> ExitCode {
     }
 }
 
-unsafe fn run() -> Result<()> {
+unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let awareness = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     match awareness {
         Ok(()) => log(format_args!("SetProcessDpiAwarenessContext(PerMonitorAwareV2): OK")),
@@ -158,7 +160,7 @@ unsafe fn run() -> Result<()> {
         style, class_name, w!("Cattleya"), WS_POPUP,
         config.x, config.y, config.width, config.height, None, None, instance, None,
     ).and_then(|hwnd| {
-        let result = show_and_dispatch(hwnd, &config);
+        let result = show_and_dispatch(hwnd, &config, backup);
         if IsWindow(hwnd).as_bool() {
             DestroyWindow(hwnd)?;
         }
@@ -169,7 +171,7 @@ unsafe fn run() -> Result<()> {
     result
 }
 
-unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
+unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>) -> Result<()> {
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let scale=dpi as f32/96.0;
@@ -202,7 +204,12 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config) -> Result<()> {
     runtime::start_workers(hwnd, config)?;
     sync_audio();
     trim_memory();
-    let result = install_tray(hwnd).and_then(|_| dispatch_messages(hwnd, timer));
+    let result = install_tray(hwnd).and_then(|registered| {
+        if let Some(old) = backup.filter(|_| registered) {
+            if let Err(err) = old.cleanup() { log(format_args!("WARN retained update backup: {err}")); }
+        }
+        dispatch_messages(hwnd, timer)
+    });
     runtime::after_dispatch();
     result
 }
@@ -504,6 +511,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             receive_notification(notifications::Event::Pipe(wparam.0));
             return LRESULT(0);
         }
+        updater::WM_UPDATE_READY => {
+            updater::ready(hwnd);
+            return LRESULT(0);
+        }
         quota::WM_QUOTA_READY => {
             if QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(quota::Quota::take_ready)) {
                 if MODULE.get() == ActiveModule::Quota {
@@ -564,6 +575,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };
+    if updater::installing() { return LRESULT(0); }
     log(format_args!("Close requested: {reason}"));
     if let Err(error) = DestroyWindow(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));

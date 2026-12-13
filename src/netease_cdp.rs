@@ -167,10 +167,10 @@ fn reply(body: &str) -> Result<Snapshot, Error> {
     Ok(Snapshot { timeline, liked })
 }
 
-// Borrow the two small CDP documents. No string unescaping is needed: only
-// literal protocol names and a numeric loopback URL can authorize a request.
+// Borrow bounded CDP and release metadata. Match only literal, unique fields;
+// never unescape an address or a protocol key into an authorized one.
 #[derive(Debug, PartialEq)]
-enum Json<'a> {
+pub(crate) enum Json<'a> {
     Object(Vec<(&'a str, Json<'a>)>),
     Array(Vec<Json<'a>>),
     String(&'a str),
@@ -178,7 +178,7 @@ enum Json<'a> {
 }
 
 impl<'a> Json<'a> {
-    fn parse(mut s: &'a str) -> Option<Self> {
+    pub(crate) fn parse(mut s: &'a str) -> Option<Self> {
         let value = Self::next(&mut s, 0)?;
         s.trim().is_empty().then_some(value)
     }
@@ -223,15 +223,15 @@ impl<'a> Json<'a> {
         }
     }
 
-    fn array(&self) -> Option<&[Self]> {
+    pub(crate) fn array(&self) -> Option<&[Self]> {
         if let Self::Array(values) = self { Some(values) } else { None }
     }
 
-    fn string(&self) -> Option<&'a str> {
+    pub(crate) fn string(&self) -> Option<&'a str> {
         if let Self::String(value) = self { Some(*value) } else { None }
     }
 
-    fn field(&self, name: &str) -> Option<&Self> {
+    pub(crate) fn field(&self, name: &str) -> Option<&Self> {
         let Self::Object(fields) = self else { return None };
         let mut found = fields.iter().filter(|(key, _)| *key == name);
         let (_, result) = found.next()?;
