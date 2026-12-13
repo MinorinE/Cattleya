@@ -574,13 +574,13 @@ mod tests {
             assert!(r.ensure_canvas(large)?);
             ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
         }
-        let draw = |r: &mut Renderer, c: &Config, level: f32| -> Result<Vec<u32>> {
+        let draw_at = |r: &mut Renderer, c: &Config, morph: f32, level: f32| -> Result<Vec<u32>> {
             let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
             let mut surface = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             r.animation.deep_t = level;
             unsafe {
                 let view = ModuleView::default();
-                let plan = CardManifest::sample(c, ActiveModule::Music, s, level, level, view);
+                let plan = CardManifest::sample(c, ActiveModule::Music, s, morph, level, view);
                 r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
                     &r.animation, &r.write, view, &plan)?;
                 surface.reset_transform();
@@ -588,6 +588,7 @@ mod tests {
             }
             Ok(surface.pixels().to_vec())
         };
+        let draw = |r: &mut Renderer, c: &Config, level| draw_at(r, c, level, level);
         let line = Some(Caption::Line {
             line: crate::lyrics::LyricLine {
                 at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()), ..Default::default()
@@ -631,12 +632,12 @@ mod tests {
             }].into();
         }
         c.karaoke_lyrics = true;
-        for level in [1.0, 0.0] {
+        for (morph, level) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.0)] {
             r.cache.karaoke.time = Some((at, 1200));
-            let baseline = draw(&mut r, &c, level)?;
+            let baseline = draw_at(&mut r, &c, morph, level)?;
             assert!(r.lyric_deadline().is_some());
             r.cache.karaoke.time = Some((at + Duration::from_millis(500), 1700));
-            assert!(draw(&mut r, &c, level)? != baseline);
+            assert!(draw_at(&mut r, &c, morph, level)? != baseline);
             r.cache.karaoke = Default::default();
         }
         c.enable_lyrics = false;

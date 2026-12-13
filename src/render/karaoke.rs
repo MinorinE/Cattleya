@@ -36,7 +36,7 @@ fn next_pixel(words: &[Interval], ms: i64, drawn: f32) -> Option<i64> {
     Some(w.start + (fraction * (w.end - w.start) as f32).ceil() as i64)
 }
 
-pub(super) struct Tile {
+struct Tile {
     key: (f32, f32, f32, bool),
     layout: IDWriteTextLayout,
     words: Vec<Interval>,
@@ -116,7 +116,9 @@ impl Karaoke {
     ) -> Result<bool> {
         if self.time.is_none() { return Ok(false); }
         let Some(Caption::Line { line, .. }) = caption else { return Ok(false) };
-        let key = (band.right - band.left, band.bottom - band.top, em, center);
+        // Moving the band can change the last bits of a subtracted width.
+        let dip = |v: f32| (v * 64.0).round() / 64.0;
+        let key = (dip(band.right - band.left), dip(band.bottom - band.top), em, center);
         if !self.tile.as_ref().is_some_and(|tile| tile.key == key) {
             self.tile = Some(Tile::new(write, style, line, key)?);
         }

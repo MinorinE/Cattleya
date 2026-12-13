@@ -49,7 +49,10 @@ fn caption_for<T>(
 
 fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> Option<bool> {
     if !c.enable_lyrics { return None; }
-    if module == render::ActiveModule::Music && morph > 0.60 { return Some(depth >= 0.5); }
+    if module == render::ActiveModule::Music {
+        if depth >= 0.5 { return Some(true); }
+        if c.karaoke_lyrics && morph > 0.60 { return Some(false); }
+    }
     (c.lyrics_in_island && morph < 0.30
         && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
 }
@@ -448,7 +451,10 @@ mod tests {
         for mode in [Island, IslandTop] {
             c.dock_mode = mode;
             assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
+            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), None);
+            c.karaoke_lyrics = true;
             assert_eq!(lyric_target(&c, 1.0, 0.0, Music), Some(false));
+            c.karaoke_lyrics = false;
             assert_eq!(lyric_target(&c, 1.0, 1.0, Clipboard), None);
         }
         c.lyrics_in_island = false;

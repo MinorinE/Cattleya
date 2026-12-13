@@ -258,6 +258,13 @@ impl Track {
         Some(Self { ncm_id: m.ncm_id, title: title.into(), artist: artist.into(), seconds: (duration + 500) / 1000 })
     }
 
+    fn same_song(&self, other: &Self) -> bool {
+        match self.ncm_id {
+            Some(id) => other.ncm_id == Some(id),
+            None => self == other,
+        }
+    }
+
     fn cache_path(&self) -> Option<std::path::PathBuf> {
         // Stable file names without trusting any part of the metadata as a path.
         let bytes = self.title.bytes().chain([0]).chain(self.artist.bytes())
@@ -285,25 +292,28 @@ pub(crate) struct Lyrics {
 impl Lyrics {
     // Called on media notifications or an enable transition, never from paint.
     pub(crate) fn sync(&mut self, hwnd: HWND, media: Option<&MediaSnapshot>) {
-        if media.is_none_or(|m| m.status == "Stopped") {
+        if media.is_none_or(|m| matches!(m.status, "Stopped" | "Closed")) {
             self.clear_and_shrink();
             return;
         }
         let media = media.filter(|m| m.advancing());
-        self.track_id = media.map(|m| m.track_id);
         let selected = media.and_then(Track::from_media);
-        if self.selected == selected { return; }
-        if self.selected.is_some() && selected.is_some() {
+        if let (Some(old), Some(new)) = (&self.selected, &selected) {
+            if old.same_song(new) {
+                self.track_id = media.map(|m| m.track_id);
+                return;
+            }
             self.clear_and_shrink();
-            self.track_id = media.map(|m| m.track_id);
         }
+        self.track_id = media.map(|m| m.track_id);
+        if self.selected.is_none() && selected.is_none() { return; }
         self.selected = selected;
         self.result = None;
         if let Some(worker) = &self.worker {
             worker.cancel();
         }
         let Some(track) = &self.selected else { return };
-        if let Some(i) = self.cache.iter().position(|entry| entry.track == *track) {
+        if let Some(i) = self.cache.iter().position(|entry| entry.track.same_song(track)) {
             if let Some(entry) = self.cache.remove(i) {
                 if entry.result.is_ok() || entry.stored.elapsed() < NEGATIVE_TTL {
                     self.result = Some(entry.result.clone());
@@ -1029,6 +1039,28 @@ mod tests {
             assert_eq!(engine.sample(&song, now, true, None), (Some(Caption::Notice(text)), None));
             assert_eq!(engine.sample(&song, now, false, None), (None, None));
         }
+    }
+
+    #[test]
+    fn replay_uses_the_ncm_id_across_clock_and_title_updates_then_releases_on_stop() {
+        let mut engine = Lyrics::default();
+        let mut m = test_media();
+        m.ncm_id = Some(45);
+        let mut track = test_track();
+        track.ncm_id = m.ncm_id;
+        engine.cache.push_front(Entry {
+            track, result: parse_lrc("[00:01]Hi").ok_or(Miss::NoMatch), stored: Instant::now(),
+        });
+        m.title.push_str(" (Live)");
+        engine.sync(HWND::default(), Some(&m));
+        m.track_id += 1;
+        if let Some(t) = &mut m.timeline { t.track_id = m.track_id; }
+        engine.sync(HWND::default(), Some(&m));
+        assert!(engine.worker.is_none() && engine.current_line(1000).is_some());
+        assert_eq!(engine.track_id, Some(m.track_id));
+        m.status = "Stopped";
+        engine.sync(HWND::default(), Some(&m));
+        assert!(engine.lines().is_none() && engine.cache.capacity() == 0);
     }
 
     #[test]

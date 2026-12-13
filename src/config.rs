@@ -305,7 +305,7 @@ macro_rules! config_fields {
         island_offset_x: i32 = 12, value => (OffsetX, "灵动岛偏移 X", 5, Number, 44);
         island_offset_y: i32 = 6, value => (OffsetY, "灵动岛偏移 Y", 5, Number, 45);
         peek_on_track_change: bool = true, value => (Peek, "切歌自动弹出", 2, Switch, 13);
-        reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 52);
+        reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 53);
         peek_duration_sec: f32 = 1.7, (range, MIN_PEEK_DURATION_SEC, MAX_PEEK_DURATION_SEC)
             => (DurationSec, "停留时长", 2, Slider(600., 6000., 100.), 14);
 
@@ -342,7 +342,7 @@ macro_rules! config_fields {
         enable_lyrics: bool = false, value => (EnableLyrics, "同步歌词", 2, Switch, 29);
         lyrics_in_island: bool = true, value => (LyricsInIsland, "灵动岛歌词", 2, Switch, 30);
         lyrics_translation: bool = true, value => (LyricsTranslation, "歌词译文", 2, Switch, 31);
-        karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 53);
+        karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 52);
 
         "\n# 设置窗界面状态（坐标留空表示居中）\n"
         settings_w: i32 = 760, (limit, MIN_SETTINGS_WIDTH, 3840);

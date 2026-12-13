@@ -152,7 +152,7 @@ pub(super) fn stop_lyrics() {
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
 pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
-    let (changed, closing, start_lyrics, reset_notifications) = CONFIG.with(|slot| {
+    let (changed, closing, lyrics_changed, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
             v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics);
@@ -165,9 +165,9 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
             || (shown.enable_clipboard && !c.enable_clipboard)
             || (shown.enable_quota && !c.enable_quota)
             || (shown.enable_lyrics && !c.enable_lyrics);
-        let start_lyrics = !shown.enable_lyrics && c.enable_lyrics;
+        let lyrics_changed = shown.enable_lyrics != c.enable_lyrics;
         shown.copy_modules_from(c);
-        (changed, closing, start_lyrics, reset_notifications)
+        (changed, closing, lyrics_changed, reset_notifications)
     });
     interaction::release_disabled(c);
     if !c.enable_todo { crate::inline_edit::hide(); }
@@ -189,13 +189,12 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     } else {
         stop_quota();
     }
-    if start_lyrics || !c.enable_lyrics && LYRICS.with(|slot| slot.borrow().is_some()) {
+    if lyrics_changed {
         WORKER.with(|slot| {
             if let Some(worker) = slot.borrow().as_ref() { worker.configure(c); }
         });
+        if c.enable_lyrics { sync_lyrics(hwnd); } else { stop_lyrics(); }
     }
-    if !c.enable_lyrics { stop_lyrics(); }
-    if start_lyrics { sync_lyrics(hwnd); }
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
     if !c.enable_todo {
         if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
