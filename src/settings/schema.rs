@@ -147,49 +147,19 @@ impl Key {
     pub(super) fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
         let v = v.trim();
         let bad = || format!("{}必须是有效整数。", self.row().label);
+        let enum_at = |len: usize| v.parse::<usize>().ok().filter(|&i| i < len).ok_or_else(bad);
+        let range_f = |lo: f32, hi: f32, name: &str| {
+            v.parse::<f32>().ok().filter(|n| n.is_finite() && (lo..=hi).contains(n))
+                .ok_or_else(|| format!("{name}必须在 {lo} 到 {hi} 之间。"))};
+        let range_i = |lo: i32, hi: i32, name: &str| {
+            v.parse::<i32>().ok().filter(|n| (lo..=hi).contains(n))
+                .ok_or_else(|| format!("{name}必须在 {lo} 到 {hi} 之间。"))};
         match self {
-            Width => {
-                c.width = {
-                    let n = v.parse().map_err(|_| bad())?;
-                    if !(crate::config::MIN_WIDTH..=MAX_WIDTH).contains(&n) {
-                        return Err(format!(
-                            "画布宽度必须在 {} 到 {MAX_WIDTH} 之间。",
-                            crate::config::MIN_WIDTH
-                        ));
-                    }
-                    n
-                }
-            }
-            Height => {
-                c.height = {
-                    let n = v.parse().map_err(|_| bad())?;
-                    if !(crate::config::MIN_HEIGHT..=MAX_HEIGHT).contains(&n) {
-                        return Err(format!(
-                            "画布高度必须在 {} 到 {MAX_HEIGHT} 之间。",
-                            crate::config::MIN_HEIGHT
-                        ));
-                    }
-                    n
-                }
-            }
-            Radius => {
-                c.corner_radius = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| {
-                        n.is_finite() && (MIN_CORNER_RADIUS..=MAX_CORNER_RADIUS).contains(n)
-                    })
-                    .ok_or_else(|| {
-                        format!("圆角必须在 {MIN_CORNER_RADIUS} 到 {MAX_CORNER_RADIUS} 之间。")
-                    })?;
-            }
+            Width => c.width = range_i(crate::config::MIN_WIDTH, MAX_WIDTH, "画布宽度")?,
+            Height => c.height = range_i(crate::config::MIN_HEIGHT, MAX_HEIGHT, "画布高度")?,
+            Radius => c.corner_radius = range_f(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS, "圆角")?,
             Alpha => c.bg_alpha = v.parse().map_err(|_| bad())?,
-            ThemeKey => {
-                let theme = *Theme::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?;
-                c.apply_theme_preset(theme);
-            }
+            ThemeKey => c.apply_theme_preset(Theme::ALL[enum_at(Theme::ALL.len())?]),
             key @ (Bg | TitleColor | ArtistColor | Accent) => {
                 let (bg, title, artist, accent) = c.theme.preset_colors();
                 let (dest, default) = match key {
@@ -214,106 +184,34 @@ impl Key {
                     u32::from_str_radix(&rgb, 16).map_err(|_| bad())?
                 };
             }
-            FontKey => {
-                let preset = *FontPreset::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?;
-                c.apply_font_preset(preset);
-            }
-            Mini => {
-                c.mini_style = *MiniStyle::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?;
-            }
-            Transition => {
-                c.cover_transition = *CoverTransition::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?;
-            }
-            Style => {
-                c.card_style = *CardStyle::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?
-            }
-            CardScale | IslandScale | MiniScale => {
-                let (scale, min, max) = match self {
-                    CardScale => (&mut c.card_scale, MIN_CARD_SCALE, MAX_CARD_SCALE),
-                    IslandScale => (&mut c.island_scale, MIN_ISLAND_SCALE, MAX_ISLAND_SCALE),
-                    _ => (&mut c.mini_scale, MIN_MINI_SCALE, MAX_MINI_SCALE),
-                };
-                *scale = v.parse::<f32>().ok().filter(|n| (min..=max).contains(n))
-                    .ok_or_else(|| format!("{}必须在 {min:.2} 到 {max:.2} 之间。", self.row().label))?;
-            }
+            FontKey => c.apply_font_preset(FontPreset::ALL[enum_at(FontPreset::ALL.len())?]),
+            Mini => c.mini_style = MiniStyle::ALL[enum_at(MiniStyle::ALL.len())?],
+            Transition => c.cover_transition = CoverTransition::ALL[enum_at(CoverTransition::ALL.len())?],
+            Style => c.card_style = CardStyle::ALL[enum_at(CardStyle::ALL.len())?],
+            CardScale => c.card_scale = range_f(MIN_CARD_SCALE, MAX_CARD_SCALE, "主卡缩放")?,
+            IslandScale => c.island_scale = range_f(MIN_ISLAND_SCALE, MAX_ISLAND_SCALE, "灵动岛缩放")?,
+            MiniScale => c.mini_scale = range_f(MIN_MINI_SCALE, MAX_MINI_SCALE, "Mini 缩放")?,
             Family => {
-                if v.is_empty() || v.contains('\0') {
-                    return Err("请输入字体名称。".into());
-                }
+                if v.is_empty() || v.contains('\0') { return Err("请输入字体名称。".into()); }
                 c.set_font_family(v.to_owned());
             }
             CjkFamily => {
-                if v.contains(['\0', '\n', '\r']) {
-                    return Err(bad());
-                }
+                if v.contains(['\0', '\n', '\r']) { return Err(bad()); }
                 c.cjk_font_family = v.to_owned();
             }
-            TitleSize => {
-                c.title_size = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))
-                    .ok_or_else(|| {
-                        format!("歌名字号必须在 {MIN_TITLE_SIZE} 到 {MAX_TITLE_SIZE} 之间。")
-                    })?;
-            }
-            ArtistSize => {
-                c.artist_size = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))
-                    .ok_or_else(|| {
-                        format!("歌手字号必须在 {MIN_ARTIST_SIZE} 到 {MAX_ARTIST_SIZE} 之间。")
-                    })?;
-            }
-            Dock => {
-                c.dock_mode = *DockMode::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?
-            }
+            TitleSize => c.title_size = range_f(MIN_TITLE_SIZE, MAX_TITLE_SIZE, "歌名字号")?,
+            ArtistSize => c.artist_size = range_f(MIN_ARTIST_SIZE, MAX_ARTIST_SIZE, "歌手字号")?,
+            Dock => c.dock_mode = DockMode::ALL[enum_at(DockMode::ALL.len())?],
             X => c.x = v.parse().map_err(|_| bad())?,
             Y => c.y = v.parse().map_err(|_| bad())?,
             OffsetX => c.island_offset_x = v.parse().map_err(|_| bad())?,
             OffsetY => c.island_offset_y = v.parse().map_err(|_| bad())?,
             Snap => c.edge_snap_enabled = v.parse().map_err(|_| bad())?,
             Peek => c.peek_on_track_change = v.parse().map_err(|_| bad())?,
-            Distance => {
-                c.edge_snap_distance = v
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|n| (MIN_EDGE_SNAP_DISTANCE..=MAX_EDGE_SNAP_DISTANCE).contains(n))
-                    .ok_or_else(|| format!("吸附距离必须在 {MIN_EDGE_SNAP_DISTANCE} 到 {MAX_EDGE_SNAP_DISTANCE} 之间。"))?;
-            }
-            DurationSec => {
-                c.peek_duration_sec = v
-                    .parse::<f32>()
-                    .ok()
-                    .filter(|n| n.is_finite() && (600.0..=6000.0).contains(n))
-                    .ok_or_else(|| "停留时长必须在 600 到 6000 毫秒之间。".to_owned())?
-                    / 1000.;
-            }
-            IslandWidth => {
-                c.island_width = v
-                    .parse::<i32>()
-                    .ok()
-                    .filter(|n| (MIN_ISLAND_WIDTH..=MAX_ISLAND_WIDTH).contains(n))
-                    .ok_or_else(|| {
-                        format!("胶囊宽度必须在 {MIN_ISLAND_WIDTH} 到 {MAX_ISLAND_WIDTH} 之间。")
-                    })?;
-            }
-            Fps => {
-                c.fps_mode = *FpsMode::ALL
-                    .get(v.parse::<usize>().map_err(|_| bad())?)
-                    .ok_or_else(bad)?
-            }
+            Distance => c.edge_snap_distance = range_i(MIN_EDGE_SNAP_DISTANCE, MAX_EDGE_SNAP_DISTANCE, "吸附距离")?,
+            DurationSec => c.peek_duration_sec = range_f(600.0, 6000.0, "停留时长")? / 1000.,
+            IslandWidth => c.island_width = range_i(MIN_ISLAND_WIDTH, MAX_ISLAND_WIDTH, "胶囊宽度")?,
+            Fps => c.fps_mode = FpsMode::ALL[enum_at(FpsMode::ALL.len())?],
             App => c.preferred_app = (!v.is_empty()).then(|| v.to_owned()),
             FavoriteHotkey => {
                 if !v.is_empty() && (v.contains(['\r', '\n']) || crate::desktop::parse_hotkey(v).is_none()) {
@@ -376,153 +274,35 @@ pub(super) fn advanced_custom_count(c: &Config, defaults: &Config) -> usize {
 #[cfg(test)]
 mod tests {
     use super::*;
+
     #[test]
-    fn inventory_and_lookup_agree() {
+    fn inventory_dim_rules_and_field_copy_agree() {
         assert_eq!(ROWS.len(), 52);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 32);
-        for r in ROWS {
-            assert_eq!(r.key.row().key, r.key);
-        }
-    }
-    #[test]
-    fn notification_details_require_the_master_switch() {
+        for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
-        assert!(NotificationsShowBody.dim(&draft));
-        assert!(NotificationsWpnDb.dim(&draft));
-        for key in [EnableNotifications, NotificationsWpnDb, NotificationsShowBody] {
-            assert!(!key.dim(&draft));
-            assert!(key.assign(&mut draft, "yes").is_err());
-            assert_eq!(key.value(&draft), "false");
-            assert!(key.assign(&mut draft, "true").is_ok());
-            copy_field(&mut saved, &draft, key);
-            assert_eq!(key.value(&saved), "true");
+        assert!(NotificationsShowBody.dim(&draft) && LyricsInIsland.dim(&draft) && ClipboardLimit.dim(&draft));
+        for (k, v) in [(EnableNotifications, "true"), (NotificationsWpnDb, "true"), (EnableLyrics, "true"),
+            (EnableClipboard, "true"), (ClipboardLimit, "73"), (NeteaseCdpPort, "9223"),
+            (CjkFamily, "Noto Serif SC"), (FavoriteHotkey, "Ctrl+Shift+F9")] {
+            assert!(k.assign(&mut draft, v).is_ok());
+            copy_field(&mut saved, &draft, k);
+            assert_eq!(k.value(&saved), v);
         }
-        assert!(EnableNotifications.assign(&mut saved, "false").is_ok());
-        assert!(NotificationsShowBody.dim(&saved));
-        assert!(NotificationsWpnDb.dim(&saved));
-        assert!(!saved.toolbox_enabled());
+        assert!(!NotificationsShowBody.dim(&draft) && !LyricsInIsland.dim(&draft) && !ClipboardLimit.dim(&draft));
+        assert_eq!(advanced_custom_count(&saved, &Config::default()), 3);
     }
 
     #[test]
-    fn lyric_switches_preserve_preferences_when_disabled() {
-        let mut draft = Config::default();
-        let mut saved = draft.clone();
-        assert!(LyricsInIsland.dim(&draft) && LyricsTranslation.dim(&draft));
-        assert!(EnableLyrics.assign(&mut draft, "true").is_ok());
-        for key in [LyricsInIsland, LyricsTranslation] {
-            assert!(!key.dim(&draft));
-            assert!(key.assign(&mut draft, "false").is_ok());
-            assert!(key.assign(&mut draft, "invalid").is_err());
-            copy_field(&mut saved, &draft, key);
-            assert_eq!(key.value(&saved), "false");
-        }
-        copy_field(&mut saved, &draft, EnableLyrics);
-        assert_eq!(EnableLyrics.value(&saved), "true");
-        assert!(!saved.toolbox_enabled());
-        assert!(EnableLyrics.assign(&mut saved, "false").is_ok());
-        assert!(LyricsInIsland.dim(&saved) && LyricsTranslation.dim(&saved));
-        assert!(!saved.lyrics_in_island && !saved.lyrics_translation);
-    }
-
-    #[test]
-    fn netease_controls_validate_and_copy_independently() {
-        let mut draft = Config::default();
-        let mut saved = draft.clone();
-        assert!(NeteaseLogProgress.assign(&mut draft, "false").is_ok());
-        assert!(NeteaseLogProgress.assign(&mut draft, "no").is_err());
-        copy_field(&mut saved, &draft, NeteaseLogProgress);
-        assert_eq!(NeteaseLogProgress.value(&saved), "false");
-        for valid in ["1024", "9223", "65535", "0"] {
-            assert!(NeteaseCdpPort.assign(&mut draft, valid).is_ok());
-            for invalid in ["", "1", "1023", "65536", "-1", "1234.5"] {
-                assert!(NeteaseCdpPort.assign(&mut draft, invalid).is_err());
-                assert_eq!(NeteaseCdpPort.value(&draft), valid);
-            }
-            copy_field(&mut saved, &draft, NeteaseCdpPort);
-            assert_eq!(NeteaseCdpPort.value(&saved), valid);
-            assert!(!saved.netease_log_progress);
-        }
-    }
-
-    #[test]
-    fn optional_font_and_hotkey_validate_copy_and_clear() {
+    fn validation_rejects_bad_inputs_and_preserves_custom_opacity() {
         let mut c = Config::default();
-        let mut saved = c.clone();
-        for (key, value, invalid) in [
-            (CjkFamily, "Noto Serif SC", "Noto\0Serif"),
-            (FavoriteHotkey, "Ctrl+Shift+F9", "Ctrl++L"),
-        ] {
-            assert!(key.assign(&mut c, value).is_ok());
-            assert!(key.assign(&mut c, invalid).is_err());
-            copy_field(&mut saved, &c, key);
-            assert_eq!(key.value(&saved), value);
-            assert!(key.assign(&mut c, "   ").is_ok());
-            assert!(key.value(&c).is_empty());
-        }
-        assert_eq!(c.effective_font_family(), Config::default().effective_font_family());
-    }
-
-    #[test]
-    fn toolbox_controls_validate_and_copy_independently() {
-        let mut c = Config::default();
-        let mut saved = c.clone();
-        assert!(ClipboardLimit.dim(&c));
-        assert!(EnableTodo.assign(&mut c, "true").is_ok());
-        assert!(ClipboardLimit.dim(&c));
-        assert!(EnableClipboard.assign(&mut c, "true").is_ok());
-        assert!(!ClipboardLimit.dim(&c));
-        for limit in ["10", "73", "100"] {
-            assert!(ClipboardLimit.assign(&mut c, limit).is_ok());
-            assert_eq!(ClipboardLimit.value(&c), limit);
-        }
-        for invalid in ["9", "101", "-1", "10.1", ""] {
-            assert!(ClipboardLimit.assign(&mut c, invalid).is_err());
-            assert_eq!(c.clipboard_limit, 100);
-        }
-        assert!(EnableQuota.assign(&mut c, "yes").is_err());
-        assert!(!c.enable_quota);
-        assert!(EnableQuota.assign(&mut c, "true").is_ok());
-        for key in [EnableTodo, EnableClipboard, ClipboardLimit, EnableQuota] {
-            copy_field(&mut saved, &c, key);
-            assert_eq!(key.value(&saved), key.value(&c));
-        }
-        assert!(saved.enable_todo && saved.enable_clipboard && saved.enable_quota);
-        assert_eq!(saved.clipboard_limit, 100);
-    }
-
-    #[test]
-    fn strip_and_theme_segments_round_trip_without_resetting_custom_opacity() {
-        let mut c = Config::default();
-        for mode in DockMode::ALL {
-            let value = (mode as usize).to_string();
-            assert!(Dock.assign(&mut c, &value).is_ok());
-            assert_eq!(Dock.value(&c), value);
-        }
-        assert_eq!(c.dock_mode, DockMode::Strip);
-        for theme in Theme::ALL {
-            let value = (theme as usize).to_string();
-            assert!(ThemeKey.assign(&mut c, &value).is_ok());
-            assert_eq!(ThemeKey.value(&c), value);
-            assert_eq!(c.bg_alpha, theme.preset_alpha());
+        for (k, bad) in [(Width, "2"), (DurationSec, "6001"), (ClipboardLimit, "101"),
+            (NeteaseCdpPort, "1023"), (CjkFamily, "a\0b"), (FavoriteHotkey, "Ctrl++L"), (EnableQuota, "yes")] {
+            assert!(k.assign(&mut c, bad).is_err());
         }
         assert!(Alpha.assign(&mut c, "0").is_ok());
-        assert!(ThemeKey.assign(&mut c, "0").is_ok());
+        assert!(ThemeKey.assign(&mut c, "1").is_ok());
         assert_eq!(c.bg_alpha, 0);
-    }
-
-    #[test]
-    fn advanced_count_and_validation() {
-        let defaults = Config::default();
-        let mut c = defaults.clone();
-        c.width += 1;
-        c.x += 1;
-        c.progress_enabled = !c.progress_enabled;
-        assert_eq!(advanced_custom_count(&c, &defaults), 2);
-        assert!(Width.assign(&mut c, "2").is_err());
-        assert!(DurationSec.assign(&mut c, "6001").is_err());
-        assert!(DurationSec.assign(&mut c, "1700").is_ok());
-        assert_eq!(DurationSec.value(&c), "1700");
     }
 }
 

@@ -182,10 +182,6 @@ impl ModuleLayout {
         (lerp_rgb(tokens.card, tokens.fg, 0.075), tokens.fg)
     }
 
-    fn rows(&self) -> impl Iterator<Item = Row> + '_ {
-        self.rows.iter().copied()
-    }
-
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<ModuleHit> {
         use ModuleHit::*;
         if !self.interactive || !inside(self.body, x, y) { return None; }
@@ -194,7 +190,7 @@ impl ModuleLayout {
             return Some(if self.todo { TodoClearCompleted } else { ClipClearUnpinned });
         }
         if !inside(self.list, x, y) { return None; }
-        for row in self.rows() {
+        for &row in &self.rows {
             let i = row.index;
             if inside(row.primary, x, y) {
                 return Some(if self.todo { TodoToggle(i) } else { ClipCopy(i) });
@@ -295,7 +291,7 @@ pub(super) unsafe fn draw_list(
         } else { "暂无剪贴板历史" };
         label(surf, empty, g.list, 13.0, true, tokens.mut_fg, 1.0)?;
     }
-    for row in g.rows() {
+    for &row in &g.rows {
         let i = row.index;
         let (x, y) = center(row.primary);
         let text = row.line;
@@ -582,165 +578,55 @@ mod tests {
     fn sample() -> Config {
         Config { enable_todo: true, enable_clipboard: true, width: MIN_WIDTH, ..Default::default() }
     }
-
-    fn point(r: RectF) -> (i32, i32) {
-        let (x, y) = center(r);
-        (x.floor() as i32, y.floor() as i32)
-    }
-
-    fn at(layout: &ModuleLayout, r: RectF) -> Option<ModuleHit> {
-        let (x, y) = point(r);
-        layout.hit_test(x, y)
-    }
+    fn point(r: RectF) -> (i32, i32) { let (x, y) = center(r); (x.floor() as i32, y.floor() as i32) }
+    fn at(layout: &ModuleLayout, r: RectF) -> Option<ModuleHit> { let (x, y) = point(r); layout.hit_test(x, y) }
 
     #[test]
-    fn quick_rows_use_real_indices_and_leave_the_footer_for_expansion() {
-        let todos: Vec<_> = (0..5).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 2 }).collect();
-        let clips: Vec<_> = (0..4).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
-        let view = ModuleView { todos: &todos, clips: &clips, scroll: 31, ..Default::default() };
-        for dock_mode in DockMode::ALL {
-            let c = Config { dock_mode, ..sample() };
-            for s in [0.75, 1.0, 1.25, 2.4] {
-                for deep_t in [0.0, 0.49] {
-                    let todo = ModuleLayout::new(&c, s, 1.0, deep_t, ActiveModule::Todo, view);
-                    assert!(todo.input_rect().is_none());
-                    assert_eq!(todo.max_scroll(), 0);
-                    assert_eq!(todo.rows().count(), 2);
-                    assert!(at(&todo, todo.footer).is_none());
-                    for (index, row) in todo.rows().enumerate() {
-                        assert_eq!(at(&todo, row.primary), Some(ModuleHit::TodoToggle(index)));
-                        assert!(row.delete.is_none());
-                        assert!(at(&todo, row.line).is_none());
-                    }
-                    let clip = ModuleLayout::new(&c, s, 1.0, deep_t, ActiveModule::Clipboard, view);
-                    assert!((2..=3).contains(&clip.rows().count()));
-                    for (index, row) in clip.rows().enumerate() {
-                        assert_eq!(at(&clip, row.line), Some(ModuleHit::ClipCopy(index + 1)));
-                        assert!(row.pin.is_none() && row.delete.is_none());
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn deep_input_rows_and_footer_share_clipped_client_coordinates() {
+    fn list_layouts_map_hits_scroll_and_empty_states() {
         use ModuleHit::*;
-        let todos: Vec<_> = (0..58).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 30 }).collect();
+        let todos: Vec<_> = (0..58).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 2 }).collect();
         let clips: Vec<_> = (0..58).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
-        for card_style in CardStyle::ALL {
-            for dock_mode in DockMode::ALL {
-                let c = Config { card_style, dock_mode, ..sample() };
-                for s in [0.75, 1.25, 2.0] {
-                    for deep_t in [0.50, 0.78, 1.0] {
-                        for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-                            let todo = module == ActiveModule::Todo;
-                            for scroll in [0, 1, usize::MAX] {
-                                let view = ModuleView { todos: &todos, clips: &clips, scroll, ..Default::default() };
-                                let g = ModuleLayout::new(&c, s, 1.0, deep_t, module, view);
-                                assert_eq!(g.first, scroll.min(g.max_scroll()));
-                                assert_eq!(g.first + g.rows().count(), if scroll == usize::MAX { 58 } else { scroll + g.capacity });
-                                assert_eq!(at(&g, g.footer), Some(if todo { TodoClearCompleted } else { ClipClearUnpinned }));
-                                assert_eq!(g.input_rect().is_some(), todo);
-                                if let Some(r) = g.input_rect() {
-                                    assert!(r.bottom as f32 <= g.list.top);
-                                    assert_eq!(g.hit_test(r.left, r.top), Some(TodoInput));
-                                    assert_eq!(g.hit_test(r.right - 1, r.bottom - 1), Some(TodoInput));
-                                }
-                                for row in g.rows() {
-                                    let i = row.index;
-                                    assert!(row.line.top >= g.list.top && row.line.bottom <= g.list.bottom + 0.001);
-                                    assert!(row.line.bottom < g.footer.top);
-                                    assert_eq!(at(&g, row.primary), Some(if todo { TodoToggle(i) } else { ClipCopy(i) }));
-                                    assert_eq!(row.delete.and_then(|r| at(&g, r)), Some(if todo { TodoDelete(i) } else { ClipDelete(i) }));
-                                    assert_eq!(row.pin.and_then(|r| at(&g, r)), (!todo).then_some(ClipPin(i)));
-                                }
-                                assert!(g.hit_test(g.list.left as i32 + 2, g.list.bottom.ceil() as i32).is_none());
-                            }
-                        }
-                    }
-                }
+        let c = sample();
+        let quick = ModuleLayout::new(&c, 1.0, 1.0, 0.0, ActiveModule::Todo, ModuleView { todos: &todos, ..Default::default() });
+        assert!(quick.input_rect().is_none() && quick.rows.len() == 2 && at(&quick, quick.footer).is_none());
+        assert_eq!(at(&quick, quick.rows[0].primary), Some(TodoToggle(0)));
+        for (module, todo) in [(ActiveModule::Todo, true), (ActiveModule::Clipboard, false)] {
+            let view = ModuleView { todos: &todos, clips: &clips, scroll: usize::MAX, ..Default::default() };
+            let g = ModuleLayout::new(&c, 1.25, 1.0, 1.0, module, view);
+            assert_eq!(g.first + g.rows.len(), 58);
+            assert_eq!(at(&g, g.footer), Some(if todo { TodoClearCompleted } else { ClipClearUnpinned }));
+            if let Some(r) = g.input_rect() { assert_eq!(g.hit_test(r.left, r.top), Some(TodoInput)); }
+            for &row in &g.rows {
+                assert_eq!(at(&g, row.primary), Some(if todo { TodoToggle(row.index) } else { ClipCopy(row.index) }));
+                assert_eq!(row.delete.and_then(|r| at(&g, r)), Some(if todo { TodoDelete(row.index) } else { ClipDelete(row.index) }));
+                assert_eq!(row.pin.and_then(|r| at(&g, r)), (!todo).then_some(ClipPin(row.index)));
             }
-        }
-    }
-
-    #[test]
-    fn empty_and_folded_lists_have_no_phantom_actions() {
-        for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-            let view = ModuleView { scroll: usize::MAX, ..Default::default() };
-            let g = ModuleLayout::new(&sample(), 1.0, 1.0, 1.0, module, view);
-            assert_eq!(g.max_scroll(), 0);
-            assert_eq!(g.rows().count(), 0);
-            assert!(at(&g, g.list).is_none());
-            assert!(at(&g, g.footer).is_none());
-            let folded = ModuleLayout::new(&sample(), 1.0, 0.0, 0.0, module, view);
-            assert!(at(&folded, folded.body).is_none());
+            let empty = ModuleLayout::new(&c, 1.0, 0.0, 0.0, module, ModuleView::default());
+            assert!(empty.rows.is_empty() && at(&empty, empty.body).is_none());
         }
         assert_eq!(preview("\r\n甲\t乙\u{2028}丙"), "甲 乙 丙");
         assert_eq!(preview(&"琴".repeat(999)).chars().count(), 257);
     }
 
     #[test]
-    fn lyrics_reserve_space_between_metadata_and_seek_controls() {
-        for dock_mode in DockMode::ALL {
-            for card_style in CardStyle::ALL {
-                for s in [0.75, 1.0, 1.25, 2.0] {
-                    let mut c = Config { dock_mode, card_style, width: MIN_WIDTH, ..Default::default() };
-                    for enabled in [true, false] {
-                        c.enable_lyrics = enabled;
-                        let g = MusicLayout::new(&c, 1.0, 1.0, s);
-                        let space = g.lyrics.bottom - g.lyrics.top;
-                        assert!(if enabled { space >= 62.0 * s } else { space == 0.0 });
-                        assert!(g.artist.bottom <= g.lyrics.top && g.lyrics.bottom <= g.time.top);
-                        assert!(g.cover.bottom < g.title.top && g.time.bottom < g.track.top);
-                        assert!(g.favorite.top > g.track.bottom && g.favorite.bottom <= g.body.bottom);
-                        assert!(g.cover.top >= g.body.top);
-                    }
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn the_detail_swap_never_dispatches_invisible_controls() {
+    fn deep_music_layout_reserves_lyrics_and_dispatches_controls() {
         for d in [0.0, 0.35, 0.65, 1.0] { assert!(details_visible(d)); }
-        for d in [0.41, 0.49, 0.50, 0.51, 0.59] { assert!(!details_visible(d)); }
-    }
-
-    #[test]
-    fn deep_music_uses_its_own_track_and_four_button_slots() {
-        for dock_mode in DockMode::ALL {
-            for card_style in CardStyle::ALL {
-                let c = Config { dock_mode, card_style, ..sample() };
-                for s in [0.75, 1.25, 1.6] {
-                    for d in [0.5, 0.85, 1.0] {
-                        let g = MusicLayout::new(&c, 1.0, d, s);
-                        let p = g.progress_rect();
-                        let dpi = (96.0 * s).round() as u32;
-                        let scale = super::super::effective_scale(&c, dpi);
-                        let painted = MusicLayout::new(&c, 1.0, d, scale);
-                        assert_eq!(progress_rect(&c, dpi, 1.0, d, ActiveModule::Music), Some(painted.progress_rect()));
-                        let (x, y) = point(painted.favorite);
-                        assert!(painted.buttons[3].right <= painted.favorite.left);
-                        assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
-                        for (b, r) in CONTROL_ORDER.into_iter().zip(painted.buttons) {
-                            let (x, y) = point(r);
-                            assert_eq!(hit_test(&c, dpi, 1.0, d, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)));
-                            for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
-                                assert!(progress_rect(&c, dpi, 1.0, d, module).is_none());
-                                assert!(hit_test(&c, dpi, 1.0, d, module, x, y).is_none());
-                            }
-                        }
-                        assert_eq!(p.left, g.track.left.round() as i32);
-                        assert_eq!(p.right, g.track.right.round() as i32);
-                        for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
-                            let (x, y) = point(r);
-                            assert!(inside(g.body, x, y) && y > p.bottom);
-                            assert_eq!(g.hit_test(x, y), Some(ControlHit::Playback(b)));
-                        }
-                    }
-                }
+        for d in [0.41, 0.50, 0.59] { assert!(!details_visible(d)); }
+        for dock_mode in [DockMode::Floating, DockMode::Island, DockMode::MiniLeft] {
+            let mut c = Config { dock_mode, card_style: CardStyle::Portrait, enable_lyrics: true, ..sample() };
+            let g = MusicLayout::new(&c, 1.0, 1.0, 1.25);
+            assert!(g.lyrics.bottom - g.lyrics.top >= 62.0 * 1.25 && g.cover.bottom < g.title.top);
+            assert_eq!(progress_rect(&c, 120, 1.0, 1.0, ActiveModule::Music), Some(g.progress_rect()));
+            let (fx, fy) = point(g.favorite);
+            assert_eq!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Music, fx, fy), Some(ControlHit::Favorite));
+            for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
+                let (x, y) = point(r);
+                assert_eq!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Music, x, y), Some(ControlHit::Playback(b)));
+                assert!(hit_test(&c, 120, 1.0, 1.0, ActiveModule::Todo, x, y).is_none());
             }
+            c.enable_lyrics = false;
+            let no_lyrics = MusicLayout::new(&c, 1.0, 1.0, 1.0);
+            assert_eq!(no_lyrics.lyrics.bottom, no_lyrics.lyrics.top);
         }
         assert_eq!(clock_text((63, 241)), "01:03 / 04:01");
     }

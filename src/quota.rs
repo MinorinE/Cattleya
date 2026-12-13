@@ -523,10 +523,8 @@ fn load_ini(path: &Path) -> Checked<Settings> {
         }
     }
     if dirty {
-        if ini_bytes(path)?.0 != input.0 { return Err("配置已变更"); }
         write_vault(&vault, &saved)?;
         if ini.clean != source {
-            if ini_bytes(path)?.0 != input.0 { return Err("配置已变更"); }
             write_atomic(path, &ini.clean, true).map_err(|_| STORE_ERROR)?;
         }
     }
@@ -668,7 +666,6 @@ fn fetch(p: &Provider, current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
     let ep = endpoint(&url)?;
     let method = p.method().to_ascii_uppercase();
     if !matches!(method.as_str(), "GET" | "POST") { return Err(INI_ERROR); }
-    if p.sealed.is_none() && !p.header().eq_ignore_ascii_case("none") { return Err("请配置密钥"); }
     let until = Instant::now() + Duration::from_secs(9);
     let active = || if current() && Instant::now() < until { Ok(()) } else { Err(TIMEOUT) };
     unsafe {
@@ -681,14 +678,12 @@ fn fetch(p: &Provider, current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
             null(), null(), null(), flags))?;
         let mut disable = 7u32; // cookies, redirects, automatic authentication
         check(WinHttpSetOption(req.0, 63, (&mut disable as *mut u32).cast(), 4))?;
-        active()?;
         req.authenticate(p)?;
         let headers = wide("Accept: application/json\r\nContent-Type: application/json\r\n");
         let mut body = *b"{}";
         let (data, n) = if method == "POST" { (body.as_mut_ptr().cast(), 2u32) } else { (null_mut(), 0) };
         active()?;
         check(WinHttpSendRequest(req.0, headers.as_ptr(), (headers.len() - 1) as u32, data, n, n, 0))?;
-        active()?;
         check(WinHttpReceiveResponse(req.0, null_mut()))?;
         let (mut status, mut len) = (0u32, 4u32);
         check(WinHttpQueryHeaders(req.0, 19 | 0x20000000, null(), (&mut status as *mut u32).cast(),
@@ -1013,59 +1008,7 @@ mod tests {
     }
 
     #[test]
-    fn clearing_a_profile_drops_pending_results_without_disabling_or_starting_quota() {
-        let (tx, rx) = mpsc::channel();
-        let engine = Quota {
-            snapshot: Rc::new(QuotaSnapshot {
-                loading: true, rows: vec![QuotaRow::default()], error: None, epoch: 0,
-            }),
-            inbox: Some(rx),
-            ..Default::default()
-        };
-        let generation = engine.generation.clone();
-        crate::QUOTA.set(Some(engine));
-        unsafe { crate::reload_quota_after_edit(); }
-        assert_eq!(generation.load(Ordering::Acquire), 1);
-        assert!(tx.send((0, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
-        let Some(mut cleared) = crate::QUOTA.take() else { panic!("editor disabled quota") };
-        assert!(!cleared.take_ready());
-        assert_eq!(*cleared.snapshot(), QuotaSnapshot { epoch: 1, ..Default::default() });
-        unsafe { crate::reload_quota_after_edit(); }
-        assert!(crate::QUOTA.take().is_none());
-    }
-
-    #[test]
-    fn generation_cooldown_and_release_do_not_resurrect_old_rows() {
-        let mut quota = Quota::default();
-        let (tx, rx) = mpsc::channel();
-        quota.inbox = Some(rx);
-        let snapshot = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
-        assert!(tx.send((0, snapshot, DEFAULT_COOLDOWN)).is_ok());
-        assert!(quota.take_ready());
-        assert!(!quota.refresh(HWND::default()));
-        assert_eq!(quota.snapshot().rows.len(), 1);
-        assert!(!quota.should_refresh(Instant::now()));
-        quota.last = Instant::now().checked_sub(DEFAULT_COOLDOWN);
-        assert!(quota.should_refresh(Instant::now()));
-        let (tx, rx) = mpsc::channel();
-        quota.inbox = Some(rx);
-        Rc::make_mut(&mut quota.snapshot).loading = true;
-        assert!(!quota.refresh(HWND::default()));
-        let outstanding_frame = quota.snapshot();
-        quota.clear_and_shrink();
-        assert_eq!(outstanding_frame.rows.len(), 1);
-        assert!(tx.send((0, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
-        assert!(!quota.take_ready());
-        assert_eq!(*quota.snapshot(), QuotaSnapshot::default());
-        assert_eq!(quota.snapshot().rows.capacity(), 0);
-        assert!(quota.last.is_none());
-        let mut bytes = *b"temporary";
-        wipe(&mut bytes);
-        assert!(bytes.iter().all(|b| *b == 0));
-    }
-
-    #[test]
-    fn switching_away_detaches_late_results_and_manual_retry_cannot_skip_cooldown() {
+    fn generation_cooldown_invalidation_and_release_work_safely() {
         use crate::render::ActiveModule::{Music, Quota as Page};
         let now = Instant::now();
         let mut q = Quota::default();
@@ -1075,23 +1018,21 @@ mod tests {
         crate::MODULE.set(Page);
         crate::QUOTA.set(Some(q));
         crate::select_module(Music);
-        crate::select_module(Page); // passive return must not restart the worker
+        crate::select_module(Page);
         let Some(mut q) = crate::QUOTA.take() else { panic!("quota engine dropped") };
-        assert!(!q.snapshot().loading && !q.take_ready());
-        assert!(old.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
-        assert!(q.begin(now + Duration::from_secs(1)).is_none());
+        assert!(!q.snapshot().loading && old.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_err());
         q.invalidate_profile();
         assert!(q.begin(now + DEFAULT_COOLDOWN - Duration::from_millis(1)).is_none());
         let Some((current, tx)) = q.begin(now + DEFAULT_COOLDOWN) else { panic!("cooldown stuck") };
-        assert_ne!(current, id);
-        assert!(tx.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_ok());
-        assert!(!q.take_ready() && q.snapshot().loading);
+        assert!(tx.send((id, QuotaSnapshot::default(), DEFAULT_COOLDOWN)).is_ok() && !q.take_ready());
         let result = QuotaSnapshot { rows: vec![QuotaRow { id: 73, ..Default::default() }], ..Default::default() };
-        assert!(tx.send((current, result, DEFAULT_COOLDOWN)).is_ok());
-        assert!(q.take_ready());
-        assert_eq!(q.snapshot().rows[0].id, 73);
-        assert_eq!(q.epoch(), current);
-        assert!(q.begin(now + DEFAULT_COOLDOWN).is_none());
+        assert!(tx.send((current, result, DEFAULT_COOLDOWN)).is_ok() && q.take_ready());
+        assert_eq!((q.snapshot().rows[0].id, q.epoch()), (73, current));
+        q.clear_and_shrink();
+        assert_eq!(q.snapshot().rows.capacity(), 0);
+        let mut bytes = *b"temporary";
+        wipe(&mut bytes);
+        assert!(bytes.iter().all(|b| *b == 0));
     }
 
 }

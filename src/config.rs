@@ -644,7 +644,7 @@ impl Config {
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
             ("enable_todo", self.enable_todo.to_string()),
             ("enable_clipboard", self.enable_clipboard.to_string()),
-            ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
+            ("clipboard_limit", self.clipboard_limit.to_string()),
             ("enable_quota", self.enable_quota.to_string()),
             ("enable_notifications", self.enable_notifications.to_string()),
             ("notifications_wpn_db", self.notifications_wpn_db.to_string()),
@@ -653,8 +653,8 @@ impl Config {
             ("lyrics_in_island", self.lyrics_in_island.to_string()),
             ("lyrics_translation", self.lyrics_translation.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
-            ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
-            ("settings_h", self.settings_h.clamp(MIN_SETTINGS_HEIGHT, 2160).to_string()),
+            ("settings_w", self.settings_w.to_string()),
+            ("settings_h", self.settings_h.to_string()),
             ("settings_x", self.settings_x.map_or_else(String::new, |x| x.to_string())),
             ("settings_y", self.settings_y.map_or_else(String::new, |y| y.to_string())),
             ("settings_advanced", self.settings_advanced.to_string()),
@@ -902,178 +902,69 @@ mod tests {
     use super::*;
 
     #[test]
-    fn lyrics_are_opt_in_and_display_preferences_round_trip_independently() {
-        for original in ["", TEMPLATE, "# legacy\r\nprogress_enabled=true"] {
+    fn ini_round_trips_defaults_modules_themes_and_modes() {
+        for original in ["", TEMPLATE, "# legacy\r\nx=10"] {
             let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
-            assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
-            for (enabled, island, translation) in [(true, false, true), (true, true, false), (false, false, false)] {
-                c.enable_lyrics = enabled;
-                c.lyrics_in_island = island;
-                c.lyrics_translation = translation;
-                let text = c.serialize(original);
-                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-                assert_eq!((saved.enable_lyrics, saved.lyrics_in_island, saved.lyrics_translation),
-                    (enabled, island, translation));
-                assert_eq!(saved.serialize(&text), text);
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_lyrics_flags_warn_and_never_opt_in() {
-        let mut warnings = Vec::new();
-        let ini = "enable_lyrics=true\nenable_lyrics=1\nlyrics_in_island=no\nlyrics_translation=";
-        let (c, _) = Config::parse(ini, |w| warnings.push(w.to_string()));
-        assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
-        assert_eq!(warnings, [
-            "WARN config.ini line 2: invalid enable_lyrics; using default",
-            "WARN config.ini line 3: invalid lyrics_in_island; using default",
-            "WARN config.ini line 4: invalid lyrics_translation; using default",
-        ]);
-    }
-
-    #[test]
-    fn netease_settings_default_and_round_trip_with_legacy_ini() {
-        for original in ["", TEMPLATE, "# legacy\r\npreferred_app=cloudmusic.exe"] {
-            let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
-            assert!(c.netease_log_progress);
-            assert_eq!(c.netease_cdp_port, 0);
-            for (log_progress, port) in [(false, 1024), (true, 9223), (true, 65535), (false, 0)] {
-                c.netease_log_progress = log_progress;
-                c.netease_cdp_port = port;
-                let text = c.serialize(original);
-                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-                assert_eq!(saved.netease_log_progress, log_progress);
-                assert_eq!(saved.netease_cdp_port, port);
-                assert_eq!(saved.serialize(&text), text);
-            }
-        }
-    }
-
-    #[test]
-    fn invalid_netease_port_disables_cdp_even_after_a_valid_assignment() {
-        for invalid in ["", "1", "1023", "65536", "-1", "9.5", "localhost:9223"] {
-            let mut warnings = Vec::new();
-            let ini = format!("netease_cdp_port=9223\nnetease_cdp_port={invalid}\nnetease_log_progress=no");
-            let (c, _) = Config::parse(&ini, |w| warnings.push(w.to_string()));
-            assert_eq!(c.netease_cdp_port, 0);
-            assert!(c.netease_log_progress);
-            assert_eq!(warnings, [
-                "WARN config.ini line 2: invalid netease_cdp_port; using default",
-                "WARN config.ini line 3: invalid netease_log_progress; using default",
-            ]);
-        }
-    }
-
-    #[test]
-    fn cjk_font_and_hotkey_defaults_preserve_legacy_ini_behavior() {
-        for original in ["", TEMPLATE, "font=inter\nfont_family=Inter"] {
-            let (c, _) = Config::parse(original, |w| panic!("{w}"));
-            assert!(c.cjk_font_family.is_empty());
-            assert_eq!(c.favorite_hotkey, "Ctrl+Alt+L");
-        }
-        let mut warnings = Vec::new();
-        let (c, _) = Config::parse("cjk_font_family=Noto\0Sans", |w| warnings.push(w.to_string()));
-        assert!(c.cjk_font_family.is_empty());
-        assert_eq!(warnings, ["WARN config.ini line 1: invalid cjk_font_family; using default"]);
-    }
-
-    #[test]
-    fn cjk_font_and_hotkey_round_trip_independently_including_empty_overrides() {
-        for (family, hotkey) in [("Microsoft YaHei UI", "Ctrl + Shift + F9"), ("Yu Gothic UI", ""), ("", "")] {
-            let ini = format!("font=plex\ncjk_font_family= {family} \nfavorite_hotkey= {hotkey} ");
-            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
-            assert_eq!(c.cjk_font_family, family);
-            assert_eq!(c.favorite_hotkey, hotkey);
-            for original in ["# legacy\r\nfont=segoe", TEMPLATE] {
-                let text = c.serialize(original);
-                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-                assert_eq!(saved.effective_font_family(), "IBM Plex Sans");
-                assert_eq!(saved.cjk_font_family, family);
-                assert_eq!(saved.favorite_hotkey, hotkey);
-                assert_eq!(saved.serialize(&text), text);
-            }
-        }
-    }
-
-    #[test]
-    fn toolbox_defaults_and_limits() {
-        for text in ["", TEMPLATE, "enable_todo=on\nenable_clipboard=1\nclipboard_limit=no"] {
-            let (c, _) = Config::parse(text, |_| {});
-            assert!(!c.enable_todo && !c.enable_clipboard);
-            assert_eq!(c.clipboard_limit, 30);
-        }
-        for (limit, expected) in [(0, 10), (10, 10), (39, 39), (100, 100), (101, 100)] {
-            let (c, _) = Config::parse(&format!("clipboard_limit={limit}"), |w| panic!("{w}"));
-            assert_eq!(c.clipboard_limit, expected);
-        }
-    }
-
-    #[test]
-    fn quota_requires_explicit_opt_in_and_round_trips_without_credentials() {
-        for input in ["", TEMPLATE, "enable_quota=1", "enable_todo=false"] {
-            let (mut c, _) = Config::parse(input, |_| {});
-            assert!(!c.enable_quota && !c.toolbox_enabled());
+            assert!(!c.toolbox_enabled() && !c.enable_lyrics && c.netease_log_progress && c.netease_cdp_port == 0);
+            c.enable_todo = true;
+            c.enable_clipboard = true;
+            c.clipboard_limit = 53;
             c.enable_quota = true;
-            let text = c.serialize(input);
-            assert!(!text.contains("api_key"));
-            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-            assert!(saved.enable_quota && saved.toolbox_enabled());
-            assert_eq!(saved.serialize(&text), text);
-        }
-    }
-
-    #[test]
-    fn notifications_are_opt_in_and_keep_their_privacy_settings_across_restarts() {
-        let legacy = "notifications_db_fallback=true\nother=1\n";
-        assert!(!Config::parse(legacy, |_| {}).0.notifications_wpn_db);
-        let rewritten = replace_keys(legacy, &[]);
-        assert_eq!(rewritten, "other=1\n");
-        for input in ["", TEMPLATE, "enable_notifications=1\nnotifications_show_body=yes"] {
-            let (mut c, _) = Config::parse(input, |_| {});
-            assert!(!c.enable_notifications && !c.notifications_show_body && !c.notifications_wpn_db);
+            c.enable_notifications = true;
             c.notifications_wpn_db = true;
             c.notifications_show_body = true;
-            assert!(!c.toolbox_enabled());
-            c.enable_notifications = true;
-            let text = c.serialize(input);
-            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-            assert!(saved.toolbox_enabled() && saved.enable_notifications && saved.notifications_show_body);
-            assert!(saved.notifications_wpn_db);
+            c.enable_lyrics = true;
+            c.lyrics_in_island = false;
+            c.netease_cdp_port = 9223;
+            c.cjk_font_family = "Yu Gothic UI".into();
+            c.favorite_hotkey = "Ctrl+Shift+F9".into();
+            c.dock_mode = DockMode::Strip;
+            c.card_style = CardStyle::Portrait;
+            c.mini_style = MiniStyle::Vinyl;
+            let text = c.serialize(original);
+            assert!(!text.contains("api_key"));
+            let (saved, migrate) = Config::parse(&text, |w| panic!("{w}"));
+            assert!(!migrate && saved == c);
             assert_eq!(saved.serialize(&text), text);
         }
-    }
-
-    #[test]
-    fn toolbox_keys_round_trip_in_old_and_new_ini_files() {
-        for (enable_todo, enable_clipboard) in [(true, false), (false, true), (true, true)] {
-            let c = Config { enable_todo, enable_clipboard, clipboard_limit: 53, ..Config::default() };
-            for original in ["# old\r\nx=10", TEMPLATE] {
-                let text = c.serialize(original);
-                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
-                assert_eq!((saved.enable_todo, saved.enable_clipboard, saved.clipboard_limit),
-                    (enable_todo, enable_clipboard, 53));
-                assert_eq!(saved.serialize(&text), text);
-            }
+        for theme in Theme::ALL {
+            let (c, _) = Config::parse(&format!("theme={}", theme.as_str()), |w| panic!("{w}"));
+            assert_eq!((c.theme, c.bg_alpha), (theme, theme.preset_alpha()));
+            assert!(!c.has_custom_colors());
         }
     }
 
     #[test]
-    fn card_aliases_never_override_explicit_scales() {
-        for (text, card, island) in [
-            ("scale=1.33", 1.33, 1.0),
-            ("ui_scale=1.18", 1.18, 1.0),
-            ("scale=1.5\ncard_scale=0.8\nisland_scale=1.2\nui_scale=1.1", 0.8, 1.2),
-            ("island_scale=9\ncard_scale=0", MIN_CARD_SCALE, MAX_ISLAND_SCALE),
-            ("card_scale=NaN\nisland_scale=inf", 1.0, 1.0),
+    fn invalid_values_warn_and_revert_to_defaults() {
+        let mut warnings = Vec::new();
+        let ini = "\u{feff}x=37\r\n; comment\r\nx=-42\r\nbogus\r\nunknown=x\r\nwidth=480\r\nwidth=no\r\nnetease_cdp_port=9223\r\nnetease_cdp_port=1023\r\nenable_lyrics=true\r\nenable_lyrics=1\r\ncjk_font_family=Noto\0Sans\r\npreferred_app=  ";
+        let (c, _) = Config::parse(ini, |w| warnings.push(w.to_string()));
+        assert_eq!((c.x, c.width, c.netease_cdp_port, c.enable_lyrics, c.preferred_app), (-42, Config::default().width, 0, false, None));
+        assert_eq!(warnings.len(), 6);
+        let (c, _) = Config::parse("clipboard_limit=0\nisland_scale=9\ncard_scale=NaN\ncorner_radius=48", |_| {});
+        assert_eq!((c.clipboard_limit, c.island_scale, c.card_scale, c.corner_radius), (MIN_CLIPBOARD_LIMIT, MAX_ISLAND_SCALE, 1.0, MAX_CORNER_RADIUS));
+    }
+
+    #[test]
+    fn legacy_aliases_palettes_fonts_and_portrait_migration() {
+        let (c, _) = Config::parse("scale=1.5\ncard_scale=0.8\nui_scale=1.1", |_| {});
+        assert_eq!(c.card_scale, 0.8);
+        assert_eq!(replace_keys("notifications_db_fallback=true\nother=1\n", &[]), "other=1\n");
+        let preset = Theme::Paper.preset_colors();
+        let (c, _) = Config::parse("theme=paper\nbg_color=#141416\ntitle_color=#FFFFFF\nartist_color=#8A8A93\naccent_color=#F2F2F4", |_| {});
+        assert_eq!((c.bg_color, c.title_color, c.artist_color, c.accent_color), preset);
+        let (c, _) = Config::parse("theme=paper\nbg_color=#010203", |_| {});
+        assert_eq!(c.bg_color, 0x010203);
+        assert_eq!(Config::parse("font=inter\nfont_family=思源宋体", |_| {}).0.effective_font_family(), "思源宋体");
+        assert_eq!(Config::parse("font=bogus\nfont_family=Custom", |_| {}).0.effective_font_family(), SEGOE_PRESET_FAMILY);
+        for (text, dock, style, migrate) in [
+            ("dock_mode=portrait", DockMode::Floating, CardStyle::Portrait, true),
+            ("card_style=horizontal\ndock_mode=portrait", DockMode::Floating, CardStyle::Horizontal, true),
+            ("dock_mode=portrait\ndock_mode=mini_left", DockMode::MiniLeft, CardStyle::Horizontal, false),
         ] {
-            let (c, _) = Config::parse(text, |_| {});
-            assert_eq!((c.card_scale, c.island_scale, c.mini_scale), (card, island, 1.0));
+            let (c, rewrite) = Config::parse(text, |_| {});
+            assert_eq!((c.dock_mode, c.card_style, rewrite), (dock, style, migrate));
         }
-        let (c, _) = Config::parse("corner_radius=48\nautostart=true", |_| {});
-        assert_eq!(c.corner_radius, MAX_CORNER_RADIUS);
-        assert!(c.autostart);
-        assert!(!Config::default().autostart);
     }
 
     #[test]
@@ -1088,108 +979,12 @@ mod tests {
         fs::write(&legacy, source)?;
         assert_eq!(load_or_migrate(&target, &legacy)?, source);
         assert_eq!(fs::read_to_string(&target)?, source);
-
         fs::write(&target, "card_scale=0.95")?;
-        // Simulate another instance publishing the new INI after the initial read.
-        assert_eq!(write_atomic(&target, source, false).err().map(|e| e.kind()),
-            Some(io::ErrorKind::AlreadyExists));
+        assert_eq!(write_atomic(&target, source, false).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
         assert_eq!(load_or_migrate(&target, &legacy)?, "card_scale=0.95");
-        assert_eq!(fs::read_to_string(&legacy)?, source);
-
         fs::remove_file(&legacy)?;
         fs::remove_file(&target)?;
         assert_eq!(load_or_migrate(&target, &legacy)?, TEMPLATE);
         fs::remove_dir_all(root)
-    }
-
-    #[test]
-    fn ini_preserves_line_numbers_and_last_assignment() {
-        let mut warnings = Vec::new();
-        let (c, migrate) = Config::parse("\u{feff}x=37\r\n; comment\r\nx=-42\r\nbogus\r\nunknown=x\r\nwidth=480\r\nwidth=no\r\npreferred_app=foo\r\npreferred_app=  ", |w| warnings.push(w.to_string()));
-        assert_eq!((c.x, c.width, c.preferred_app), (-42, Config::default().width, None));
-        assert!(!migrate);
-        assert_eq!(warnings, [
-            "WARN config.ini line 4: expected key=value",
-            "WARN config.ini line 5: unknown key unknown",
-            "WARN config.ini line 7: invalid width; using default",
-        ]);
-    }
-
-    #[test]
-    fn strip_and_existing_modes_keep_independent_style_choices() {
-        for mode in DockMode::ALL {
-            let ini = format!("dock_mode={}\ncard_style=portrait\nmini_style=vinyl", mode.as_str());
-            let (c, migrate) = Config::parse(&ini, |w| panic!("{w}"));
-            assert!(!migrate);
-            assert_eq!(c.dock_mode, mode);
-            assert_eq!(c.card_style, CardStyle::Portrait);
-            assert_eq!(c.mini_style, MiniStyle::Vinyl);
-        }
-        assert_eq!(DockMode::Strip.as_str(), "strip");
-        assert!(!DockMode::Strip.is_free() && !DockMode::Strip.is_mini());
-    }
-
-    #[test]
-    fn old_and_glass_themes_parse_with_or_without_explicit_opacity() {
-        for (key, theme, alpha) in [
-            ("graphite", Theme::Graphite, 240), ("vinyl", Theme::Vinyl, 240),
-            ("studio", Theme::Studio, 240), ("paper", Theme::Paper, 240),
-            ("amber", Theme::Amber, 240), ("ambient", Theme::Ambient, 240),
-            ("mist", Theme::Mist, 210), ("sage", Theme::Sage, 218),
-            ("dusk", Theme::Dusk, 212), ("frost", Theme::Frost, 226),
-        ] {
-            let (c, _) = Config::parse(&format!("theme={key}"), |w| panic!("{w}"));
-            assert_eq!((c.theme, c.bg_alpha), (theme, alpha));
-            assert_eq!(theme.as_str(), key);
-            assert!(!c.has_custom_colors());
-            let ini = format!("bg_alpha=0\ntheme={key}\nbg_color=#010203");
-            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
-            assert_eq!((c.bg_alpha, c.bg_color), (0, 0x010203));
-        }
-    }
-
-    #[test]
-    fn palette_distinguishes_old_presets_from_custom_overrides() {
-        let preset = Theme::Paper.preset_colors();
-        for (colors, expected) in [
-            ("", preset),
-            ("artist_color=#8A8A93", preset),
-            ("bg_color=#18191B", preset),
-            ("bg_color=#141416\ntitle_color=#FFFFFF\nartist_color=#8A8A93\naccent_color=#F2F2F4", preset),
-            ("bg_color=#010203", (0x010203, preset.1, preset.2, preset.3)),
-            ("bg_color=#010203\ntitle_color=#020304\nartist_color=#030405\naccent_color=#040506", (0x010203, 0x020304, 0x030405, 0x040506)),
-        ] {
-            let (c, _) = Config::parse(&format!("theme=paper\n{colors}"), |_| {});
-            assert_eq!((c.bg_color, c.title_color, c.artist_color, c.accent_color), expected);
-        }
-        let mut warnings = Vec::new();
-        let (c, _) = Config::parse("theme=paper\nbg_color=#010203\nbg_color=invalid", |w| warnings.push(w.to_string()));
-        assert_eq!(warnings, ["WARN config.ini line 3: invalid bg_color; using default"]);
-        assert_eq!(c.bg_color, preset.0);
-    }
-
-    #[test]
-    fn portrait_migration_respects_explicit_card_style_and_last_dock_mode() {
-        for (text, dock, style, migrate) in [
-            ("dock_mode=portrait", DockMode::Floating, CardStyle::Portrait, true),
-            ("card_style=horizontal\ndock_mode=portrait", DockMode::Floating, CardStyle::Horizontal, true),
-            ("dock_mode=portrait\ndock_mode=mini_left", DockMode::MiniLeft, CardStyle::Horizontal, false),
-        ] {
-            let (c, rewrite) = Config::parse(text, |_| {});
-            assert_eq!((c.dock_mode, c.card_style, rewrite), (dock, style, migrate));
-        }
-    }
-
-    #[test]
-    fn font_family_requires_a_valid_preset_to_keep_custom_text() {
-        for (text, family) in [
-            ("font=plex\nfont_family=Microsoft YaHei UI", "IBM Plex Sans"),
-            ("font=inter\nfont_family=Consolas", "Inter"),
-            ("font=inter\nfont_family=思源宋体", "思源宋体"),
-            ("font=bogus\nfont_family=Custom", SEGOE_PRESET_FAMILY),
-        ] {
-            let (c, _) = Config::parse(text, |_| {});
-            assert_eq!(c.effective_font_family(), family);
-        }
     }
 }

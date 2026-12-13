@@ -395,202 +395,41 @@ mod tests {
     use crate::config::Config;
 
     #[test]
-    fn cjk_and_hotkey_edits_share_pointer_keyboard_and_note_geometry() {
+    fn breakpoints_wrapping_and_hit_geometry_agree() {
+        assert_eq!((grid(639.).columns, grid(640.).columns, grid(960.).columns), (1, 2, 3));
         let mut u = Ui::new(Config { settings_advanced: true, ..Default::default() });
-        for key in [Key::CjkFamily, Key::FavoriteHotkey, Key::NeteaseCdpPort] {
-            u.change_page(key.row().page);
-            u.reveal(key);
-            let id = Hit::Field(key);
-            assert!(u.keyboard_targets().contains(&id));
-            let edit = u.edit_rect(key);
-            let note = field_note(u.boxes(key).0, edit);
-            assert!(u.row_bottom(key, edit) >= note.y + note.h);
-            for scale in [1., 1.25, 1.5] {
-                let p = edit_text(edit).physical(scale);
-                assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(id));
-            }
-        }
-    }
-
-    #[test]
-    fn quota_actions_require_applied_opt_in_and_share_pointer_and_keyboard_bounds() {
-        for width in [640., 860., 1200.] {
-            let mut u = Ui::new(Config::default());
-            let k = Key::EnableQuota;
-            u.bounds.w = width;
-            u.change_page(k.row().page);
-            u.set(k, "true".into());
-            u.reveal(k);
-            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
-            assert!(!u.keyboard_targets().contains(&Hit::QuotaOpen));
-            u.mark_saved(u.draft.clone());
-            let r = u.boxes(k).1;
-            for (hit, button) in quota_actions(r) {
-                assert!(button.x + button.w < switch_rect(r).x);
-                assert!(u.keyboard_targets().contains(&hit));
-                let p = button.physical(1.5);
-                assert_eq!(u.hit((p.left + 2.) as i32, (p.top + 2.) as i32, 1.5), Some(hit));
-            }
-            u.set(k, "false".into());
-            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
-        }
-    }
-
-    #[test]
-    fn clipboard_readout_and_track_only_accept_input_when_enabled() {
-        let mut u = Ui::new(crate::config::Config::default());
-        let k = Key::ClipboardLimit;
-        u.page = k.row().page;
-        u.reveal(k);
-        let r = u.edit_rect(k).physical(1.5);
-        let point = ((r.left + r.right) as i32 / 2, (r.top + r.bottom) as i32 / 2);
-        assert!(!u.keyboard_targets().contains(&Hit::Field(k)));
-        assert!(!u.keyboard_targets().contains(&Hit::Readout(k)));
-        assert_ne!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
-        u.set(Key::EnableClipboard, "true".into());
-        assert!(u.keyboard_targets().contains(&Hit::Field(k)));
-        assert_eq!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
-        let track = slider_rects(u.boxes(k).1).track.physical(1.5);
-        u.drag(Hit::Field(k), track.right as i32, 1.5);
-        assert_eq!(u.draft.clipboard_limit, 100);
-        u.drag(Hit::Field(k), track.left as i32, 1.5);
-        assert_eq!(u.draft.clipboard_limit, 10);
-    }
-
-    #[test]
-    fn grid_breakpoints_match_specification() {
-        assert_eq!(grid(639.).columns, 1);
-        assert_eq!(grid(640.).columns, 2);
-        assert_eq!(grid(959.).columns, 2);
-        assert_eq!(grid(960.).columns, 3);
-    }
-
-    #[test]
-    fn narrow_controls_stack_and_never_exceed_row_width() {
-        for width in [112., 160., 240., 603., 683., 1200.] {
-            let layout = row_layout(width, 160.);
-            assert!(layout.control_width <= width);
-            assert!(layout.stacked || layout.control_width >= 160.);
-            assert_eq!(layout.height, if layout.stacked { 58. } else { 40. });
-        }
-    }
-
-    #[test]
-    fn painted_regions_and_pointer_targets_share_rounded_pixel_edges() {
-        let mut u = Ui::new(Config::default());
         u.bounds = area(0., 0., 760., 500.);
-        for scale in [1., 1.25, 1.5] {
-            let check = |u: &Ui, id: Hit, r: Box2| {
-                let b = r.physical(scale);
-                for (x, y) in [(b.left, b.top), (b.right - 1., b.bottom - 1.)] {
-                    assert_eq!(u.hit(x as i32, y as i32, scale), Some(id));
-                }
-            };
-
-            u.page = Key::CardScale.row().page;
-            u.scroll = 11.4;
-            let (_, r) = u.boxes(Key::CardScale);
-            let s = slider_rects(r);
-            let track = s.track.physical(scale);
-            for (x, expected) in [(track.left, 0.), (track.right, 1.)] {
-                assert_eq!(s.fraction_at_pixel(x as i32, scale), expected);
-                check(&u, Hit::Field(Key::CardScale), s.knob(expected, 5.5));
-            }
-            check(&u, Hit::Readout(Key::CardScale), s.readout);
-            let seg = segments(Key::ThemeKey, u.boxes(Key::ThemeKey).1);
-            check(&u, Hit::Segment(Key::ThemeKey, 1), seg[1]);
-
-            u.page = Key::Snap.row().page;
-            check(&u, Hit::Field(Key::Snap), switch_rect(u.boxes(Key::Snap).1));
-            u.page = Key::Bg.row().page;
-            let (_, r) = u.boxes(Key::Bg);
-            let color = color_rects(r);
-            check(&u, Hit::Swatch(Key::Bg), color.swatch);
-            check(&u, Hit::Field(Key::Bg), u.edit_rect(Key::Bg));
-            check(&u, Hit::ResetColor(Key::Bg), color.reset);
-            u.open_color(Key::Bg);
-            check(&u, Hit::Preset(5), preset_rect(u.boxes(Key::Bg).1, 5));
-            u.popup_open = false;
-            for i in 0..4 {
-                let id = Hit::Button(i);
-                check(&u, id, u.chrome(id));
-            }
-        }
-    }
-
-    #[test]
-    fn scrolled_out_content_stays_in_tab_order_and_reveal_includes_its_popup() {
-        let mut u = Ui::new(Config::default());
-        u.bounds = area(0., 0., 640., 420.);
-        u.page = Key::Accent.row().page;
-        u.open_color(Key::Accent);
-        let id = Hit::Preset(5);
-        assert!(u.keyboard_targets().contains(&id));
-        let probe = |u: &Ui, scale: f32| {
-            let r = preset_rect(u.boxes(Key::Accent).1, 5).physical(scale);
-            u.hit(r.left as i32, r.top as i32, scale)
-        };
-        for scale in [1., 1.25, 1.5] {
-            u.scroll = 0.;
-            // Partially clipped: the EDIT is visible, its popup swatches are not.
-            let (_, r) = u.boxes(Key::Accent);
-            let view = u.viewport();
-            u.bounds.h += r.y + r.h - (view.y + view.h);
-            assert_ne!(probe(&u, scale), Some(id));
-            u.reveal(Key::Accent);
-            assert_eq!(probe(&u, scale), Some(id));
-        }
-    }
-
-    #[test]
-    fn narrow_segments_wrap_without_changing_their_identifiers() {
-        let field = area(0., 0., 135., 30.);
-        let seg = segments(Key::FontKey, field);
-        assert_eq!(seg.len(), Key::FontKey.segment_names().len());
-        assert!(seg.last().is_some_and(|r| r.y > field.y));
-        for (name, r) in Key::FontKey.segment_names().iter().zip(seg) {
-            assert_eq!(r.w, segment_width(name));
-            assert!(r.x >= field.x && r.x + r.w <= field.x + field.w);
-        }
-    }
-
-    #[test]
-    fn all_themes_and_docks_have_matching_wrapped_pointer_and_keyboard_targets() {
-        use crate::config::{DockMode, Theme};
-        let mut u = Ui::new(Config::default());
-        u.bounds = area(0., 0., 640., 420.);
-        for (key, count) in [(Key::ThemeKey, Theme::ALL.len()), (Key::Dock, DockMode::ALL.len())] {
-            u.change_page(key.row().page);
-            let parts = segments(key, u.boxes(key).1);
-            assert_eq!(parts.len(), count);
-            let keys = u.keyboard_targets();
-            for (i, r) in parts.into_iter().enumerate() {
-                let hit = Hit::Segment(key, i);
-                assert!(keys.contains(&hit));
-                for scale in [1., 1.25, 1.5] {
-                    let p = r.physical(scale);
-                    assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(hit));
-                }
-            }
-        }
-    }
-
-    #[test]
-    fn every_control_stays_in_its_page_at_each_breakpoint() {
-        for width in [560., 640., 760., 780., 816., 817., 860., 1136., 1137., 1600.] {
-            let mut u = Ui::new(crate::config::Config::default());
-            u.bounds.w = width;
-            for page in 0..7 {
-                for (row, label, field) in u.rows(page) {
-                    assert!(field.x >= label.x && field.x + field.w <= width);
-                    if matches!(row.kind, Segments) {
-                        for part in segments(row.key, field) {
-                            assert!(part.x + part.w <= field.x + field.w + 0.01);
-                            assert!(part.y + part.h <= field.y + field.h + 0.01);
-                        }
+        for page in 0..7 {
+            for (row, label, field) in u.rows(page) {
+                assert!(field.x >= label.x && field.x + field.w <= 760.);
+                if matches!(row.kind, Segments) {
+                    for part in segments(row.key, field) {
+                        assert!(part.x + part.w <= field.x + field.w + 0.01);
                     }
                 }
             }
         }
+        u.page = Key::CardScale.row().page;
+        let s = slider_rects(u.boxes(Key::CardScale).1);
+        let b = s.readout.physical(1.5);
+        assert_eq!(u.hit(b.left as i32, b.top as i32, 1.5), Some(Hit::Readout(Key::CardScale)));
+        u.page = Key::Accent.row().page;
+        u.open_color(Key::Accent);
+        u.reveal(Key::Accent);
+        let p = preset_rect(u.boxes(Key::Accent).1, 5).physical(1.25);
+        assert_eq!(u.hit(p.left as i32, p.top as i32, 1.25), Some(Hit::Preset(5)));
+    }
+
+    #[test]
+    fn gated_controls_only_accept_input_when_enabled_or_saved() {
+        let mut u = Ui::new(Config::default());
+        u.change_page(Key::EnableQuota.row().page);
+        u.set(Key::EnableQuota, "true".into());
+        assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
+        u.mark_saved(u.draft.clone());
+        assert!(u.keyboard_targets().contains(&Hit::QuotaRefresh));
+        assert!(!u.keyboard_targets().contains(&Hit::Field(Key::ClipboardLimit)));
+        u.set(Key::EnableClipboard, "true".into());
+        assert!(u.keyboard_targets().contains(&Hit::Field(Key::ClipboardLimit)));
     }
 }

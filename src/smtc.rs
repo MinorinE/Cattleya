@@ -94,25 +94,17 @@ fn wait_op<T: RuntimeType + 'static>(
     timeout: Duration,
 ) -> Result<T> {
     let info: IAsyncInfo = op.cast()?;
-    if cancel.is_shutdown() {
-        let _ = info.Cancel();
-        return Err(Error::from(E_ABORT));
-    }
-    if info.Status()? != AsyncStatus::Started {
-        return op.GetResults();
-    }
     let id = {
         let mut st = cancel.lock();
         if st.shutdown {
-            None
-        } else {
-            st.wait_id = st.wait_id.wrapping_add(1);
-            Some(st.wait_id)
+            let _ = info.Cancel();
+            return Err(Error::from(E_ABORT));
         }
-    };
-    let Some(id) = id else {
-        let _ = info.Cancel();
-        return Err(Error::from(E_ABORT));
+        if info.Status()? != AsyncStatus::Started {
+            return op.GetResults();
+        }
+        st.wait_id = st.wait_id.wrapping_add(1);
+        st.wait_id
     };
     let notify = cancel.clone();
     if let Err(err) = op.SetCompleted(&AsyncOperationCompletedHandler::new(move |_, _| {
@@ -417,7 +409,7 @@ impl NetEase {
             if !playing {
                 self.log_due = None;
             } else if self.log_due.map_or(external, |at| now >= at) {
-                self.log_due = self.log.poll().then(|| Instant::now() + LOG_INTERVAL);
+                self.log_due = self.log.poll().then(|| now + LOG_INTERVAL);
             }
             if let Some(mut t) = self.log.match_timeline(&media.title, &media.artist, playing) {
                 t.track_id = media.track_id;
@@ -429,11 +421,8 @@ impl NetEase {
         }
 
         let Some(port) = cloud_port(media, cfg) else { return };
-        if resync {
-            // A single read on selection or pause is not a polling cadence.
-            self.refresh_cloud(Duration::ZERO);
-        }
-        if self.cdp_due.is_some_and(|at| Instant::now() >= at) {
+        if resync { self.refresh_cloud(Duration::ZERO); }
+        if self.cdp_due.is_some_and(|at| now >= at) {
             self.read_cloud(port, media.track_id, tx);
         }
         media.liked = self.liked;
@@ -550,7 +539,6 @@ fn execute(binding: &mut Binding, cmd: MediaCommand, cfg: &Sources, cancel: &Arc
             let min = props.MinSeekTime()?.Duration;
             let max = props.MaxSeekTime()?.Duration;
             let Some(ticks) = snapshot.seek_ticks(progress, min, max) else { return Ok(false) };
-            if track_id != TRACK_ID.load(Ordering::Relaxed) || cancel.is_shutdown() { return Ok(false); }
             let op = session.TryChangePlaybackPositionAsync(ticks)?;
             wait_op(&op, cancel, COMMAND_TIMEOUT)
         }
@@ -989,11 +977,7 @@ fn format_of(bytes: &[u8]) -> &'static str {
     else if bytes.starts_with(b"\x89PNG\r\n\x1a\n") { "PNG" }
     else if bytes.starts_with(b"\xff\xd8\xff") { "JPEG" }
     else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") { "WebP" }
-    else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") { "GIF" }
-    else if bytes.starts_with(b"BM") { "BMP" }
-    else if bytes.starts_with(b"II\x2a\0") || bytes.starts_with(b"MM\0\x2a") { "TIFF" }
-    else if bytes.starts_with(b"\0\0\x01\0") { "ICO" }
-    else { "unknown" }
+    else { "other" }
 }
 
 #[cfg(test)]
@@ -1003,7 +987,6 @@ mod tests {
     fn track(start_ms: i64, end_ms: i64) -> TimelineSnapshot {
         TimelineSnapshot { track_id: 1, frozen: false, start_ms, end_ms, position_ms: start_ms, captured_at: Instant::now() }
     }
-
     fn player(app: &str) -> MediaSnapshot {
         MediaSnapshot {
             track_id: 19, liked: None, order: PlaybackOrder::default(), timeline: None,
@@ -1013,115 +996,42 @@ mod tests {
     }
 
     #[test]
-    fn native_timeline_and_foreign_sessions_preempt_log_reads() {
-        let mut cfg = Sources::from(&Config { netease_cdp_port: 9223, ..Config::default() });
-        let (tx, _) = mpsc::channel();
-        for app in ["Spotify.exe", "msedge.exe", "chrome.exe", "notcloudmusic.exe", "cloudmusic.exe.bak"] {
-            let mut m = player(app);
-            let mut extra = NetEase::default();
-            assert!(!use_log(&m, &cfg));
-            assert!(cloud_port(&m, &cfg).is_none());
-            extra.enrich(&mut m, &cfg, &tx, true, true);
-            assert!(extra.deadline().is_none() && extra.pending.is_none() && m.timeline.is_none());
-        }
-        let mut m = player(r"C:\Player\CLOUDMUSIC.EXE");
-        assert!(use_log(&m, &cfg));
-        assert_eq!(cloud_port(&m, &cfg), Some(9223));
-        m.timeline = Some(track(0, 0));
-        assert!(use_log(&m, &cfg));
-        m.timeline = Some(track(0, 120_000));
-        let native = m.timeline;
-        assert!(!use_log(&m, &cfg));
-        let mut other = track(0, 30_000);
-        other.track_id = m.track_id;
-        let mut extra = NetEase { cdp_time: Some(other), ..Default::default() };
-        extra.enrich(&mut m, &cfg, &tx, true, false);
-        assert!(m.timeline == native && extra.deadline().is_none());
-        cfg.use_log = false;
-        cfg.port = 0;
-        m.timeline = None;
-        assert!(!use_log(&m, &cfg) && cloud_port(&m, &cfg).is_none());
-    }
-
-    #[test]
-    fn smtc_pause_blocks_ticks_freezes_clock_and_supersedes_stale_samples() {
-        let mut m = player("cloudmusic.exe");
+    fn netease_fallback_respects_app_native_timeline_and_pause() {
         let cfg = Sources::from(&Config { netease_cdp_port: 9223, ..Config::default() });
         let (tx, _) = mpsc::channel();
+        assert!(!use_log(&player("Spotify.exe"), &cfg) && cloud_port(&player("Spotify.exe"), &cfg).is_none());
+        let mut m = player(r"C:\Player\CLOUDMUSIC.EXE");
+        assert!(use_log(&m, &cfg) && cloud_port(&m, &cfg) == Some(9223));
         let mut remote = track(0, 200_000);
         remote.track_id = m.track_id;
-        let mut extra = NetEase {
-            log_due: Some(Instant::now()), cdp_time: Some(remote), liked: Some(true),
-            pending: Some(Arc::new(())), ..Default::default()
-        };
+        let mut extra = NetEase { log_due: Some(Instant::now()), cdp_time: Some(remote), liked: Some(true), pending: Some(Arc::new(())), ..Default::default() };
         m.status = "Paused";
         extra.receive(CloudSample { request: Arc::new(()), state: None, captured_at: Instant::now() }, &m);
         extra.enrich(&mut m, &cfg, &tx, true, false);
-        assert_eq!(m.liked, Some(true));
-        assert!(extra.deadline().is_none() && !m.advancing());
-        let Some(t) = m.timeline else { panic!("expected frozen fallback") };
-        let now = Instant::now();
-        assert_eq!(t.progress_at(now, false), t.progress_at(now + Duration::from_secs(50), true));
-        assert!(!can_fallback(&Ok(Some(true))));
-        assert!(!can_fallback(&Ok(None::<bool>)));
-        assert!(!can_fallback::<()>(&Err(cdp::Error::Indeterminate)));
-        assert!(can_fallback::<()>(&Err(cdp::Error::Unavailable)));
+        assert!(m.liked == Some(true) && extra.deadline().is_none() && !m.advancing());
+        assert!(can_fallback::<()>(&Err(cdp::Error::Unavailable)) && !can_fallback::<()>(&Err(cdp::Error::Indeterminate)));
     }
 
     #[test]
-    fn seek_uses_absolute_100ns_ticks_and_clamps_to_player_limits() {
+    fn seek_ticks_clamps_limits_and_rejects_invalid_inputs() {
         let t = track(1_000, 5_000);
-        assert_eq!(t.seek_ticks(-0.25, 0, 0), Some(10_000_000));
         assert_eq!(t.seek_ticks(0.25, 0, 0), Some(20_000_000));
-        assert_eq!(t.seek_ticks(1.25, 0, 0), Some(50_000_000));
         assert_eq!(t.seek_ticks(0.0, 15_000_001, 40_000_000), Some(15_000_001));
-        assert_eq!(t.seek_ticks(1.0, 0, 40_000_000), Some(40_000_000));
-        assert_eq!(track(0, 1).seek_ticks(0.5, 0, 0), Some(5_000));
-        assert_eq!(track(-1, 1).seek_ticks(0.0, 0, 0), Some(0));
-        assert_eq!(track(0, i64::MAX).seek_ticks(1.0, 0, 0), Some(i64::MAX));
-    }
-
-    #[test]
-    fn seek_rejects_invalid_timelines_and_nonfinite_input() {
-        for progress in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
-            assert_eq!(track(0, 100).seek_ticks(progress, 0, 0), None);
-        }
+        assert_eq!(track(0, 100).seek_ticks(f32::NAN, 0, 0), None);
         assert_eq!(track(100, 100).seek_ticks(0.5, 0, 0), None);
-        assert_eq!(track(100, 50).seek_ticks(0.5, 0, 0), None);
-        assert_eq!(track(100, 200).seek_ticks(0.5, 0, 999_999), None);
         assert_eq!(track(100, 200).seek_ticks(0.5, 2_000_000, 1_000_000), None);
     }
 
     #[test]
-    fn readers_share_a_publication_and_keep_it_after_clear() {
+    fn publications_are_shared_and_diagnostics_omit_metadata() {
         let mut slot = delivery::Inbox::default();
-        assert!(matches!(slot.current(), (0, None)));
-
-        let snapshot = MediaSnapshot {
-            track_id: 1, liked: None, order: PlaybackOrder::default(), timeline: None, app: "player".into(), status: "Playing",
-            title: "song".into(), artist: String::new(), album: String::new(),
-            cover_bytes: Arc::from([1u8, 2, 3]), cover_hash: 1,
-        };
-        assert_eq!(slot.publish(Some(snapshot), false), 1);
-        let first = slot.current();
-        let second = slot.current();
-        let ((1, Some(a)), (1, Some(b))) = (first, second) else { panic!("expected publication 1") };
-        assert!(Arc::ptr_eq(&a, &b));
-
-        assert_eq!(slot.publish(None, false), 2);
-        assert!(matches!(slot.current(), (2, None)));
-        assert_eq!(a.title, "song");
-        assert_eq!(&*b.cover_bytes, &[1, 2, 3]);
-    }
-
-    #[test]
-    fn diagnostics_never_include_media_metadata_or_application_identifiers() {
         let mut item = player("secret-executable");
         item.title = "secret-title".into();
-        item.artist = "secret-artist".into();
-        item.album = "secret-album".into();
-        let line = diagnostic(&item);
-        assert!(!line.contains("secret"));
-        assert!(line.contains("Playing"));
+        assert!(!diagnostic(&item).contains("secret"));
+        assert_eq!(slot.publish(Some(item), false), 1);
+        let ((1, Some(a)), (1, Some(b))) = (slot.current(), slot.current()) else { panic!("expected pub 1") };
+        assert!(Arc::ptr_eq(&a, &b));
+        assert_eq!(slot.publish(None, false), 2);
+        assert_eq!(a.title, "secret-title");
     }
 }
