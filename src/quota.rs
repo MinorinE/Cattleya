@@ -139,7 +139,7 @@ struct Permit;
 
 impl Permit {
     fn acquire() -> Option<Self> {
-        WORKERS.fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
+        WORKERS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| (n < 2).then_some(n + 1))
             .ok().map(|_| Self)
     }
 }

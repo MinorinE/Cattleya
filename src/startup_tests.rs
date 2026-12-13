@@ -83,15 +83,17 @@ fn hosted_release_exe_starts_without_a_log_and_survives_an_unwritable_directory(
     fs::write(&config, "preferred_app=synthetic-no-player\nfallback_any_player=false\nhide_on_fullscreen=false\nspectrum_enabled=false\n\
         enable_lyrics=false\nenable_clipboard=false\nenable_quota=false\nenable_todo=false\n\
         enable_notifications=false\nnetease_log_progress=false\nnetease_cdp_port=0\n")?;
-    let test = env::current_exe()?;
-    let release = test.parent().and_then(Path::parent).ok_or_else(|| io::Error::other("release path"))?;
+    // Cargo's internal test runner location is not stable. Use exactly the
+    // artifact path built and uploaded by the Build Cattleya workflow.
+    let release = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/x86_64-pc-windows-msvc/release");
     let exe = bin.join("cattleya.exe");
-    fs::copy(release.join("cattleya.exe"), &exe)?;
+    fs::copy(release.join("cattleya.exe"), &exe)
+        .map_err(|e| io::Error::other(format!("copy release: {e}")))?;
     let log = bin.join("debug.log");
-    launch(&exe, &profile, false)?;
+    launch(&exe, &profile, false).map_err(|e| io::Error::other(format!("default launch: {e}")))?;
     assert!(!log.exists());
-    launch(&exe, &profile, true)?;
-    let text = fs::read_to_string(&log)?;
+    launch(&exe, &profile, true).map_err(|e| io::Error::other(format!("diagnostic launch: {e}")))?;
+    let text = fs::read_to_string(&log).map_err(|e| io::Error::other(format!("diagnostic log: {e}")))?;
     assert!(text.contains("Starting Cattleya") && text.contains("Clean exit"));
     assert!(!text.contains("title=") && !text.contains("artist=") && !text.contains("album="));
     fs::remove_file(&log)?;
@@ -106,8 +108,9 @@ fn hosted_release_exe_starts_without_a_log_and_survives_an_unwritable_directory(
     // Directory only. No inheritance or recursion. Existing EXE remains readable.
     assert!(Command::new(acl).arg(&bin).args(["/deny", "*S-1-1-0:(WD,AD)"]).status()?.success());
     assert_eq!(fs::write(bin.join("probe"), "").err().map(|e| e.kind()), Some(io::ErrorKind::PermissionDenied));
-    launch(&exe, &profile, true)?;
+    launch(&exe, &profile, true).map_err(|e| io::Error::other(format!("read-only launch: {e}")))?;
     assert!(!log.exists());
+    writeln!(io::stdout(), "Hosted EXE startup OK: default, diagnostics, denied write")?;
     fs::remove_file(exe)?;
     fs::remove_dir(bin)?;
     fs::remove_file(config)?;
