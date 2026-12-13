@@ -38,6 +38,7 @@ extern "system" {
 
 #[derive(Clone)]
 pub(crate) struct Clip {
+    pub(crate) id: u64,
     pub(crate) text: String,
     pub(crate) pinned: bool,
 }
@@ -136,7 +137,7 @@ impl Clipboard {
             if index <= first { return false; }
             Rc::make_mut(&mut self.entries)[first..=index].rotate_right(1);
         } else {
-            Rc::make_mut(&mut self.entries).insert(first, Clip { text, pinned: false });
+            Rc::make_mut(&mut self.entries).insert(first, Clip { id: crate::next_row_id(), text, pinned: false });
             self.trim();
         }
         true

@@ -13,6 +13,9 @@ use windows::Win32::Graphics::DirectWrite::{
     IDWriteFactory2, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_RANGE,
 };
 
+mod manifest;
+pub(crate) use manifest::{CardAction, CardManifest, CardPose, RowAnchor};
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum ModuleHit {
     Quota(super::QuotaHit),
@@ -36,6 +39,9 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) notification_badge: Option<&'a str>,
     pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
     pub(crate) revision: u64,
+    pub(crate) anchor: Option<RowAnchor>,
+    pub(crate) card: Option<&'a CardManifest>,
+    pub(crate) save_failed: bool,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
     pub(crate) copied: Option<usize>,
@@ -57,7 +63,9 @@ fn center(r: RectF) -> (f32, f32) {
     ((r.left + r.right) * 0.5, (r.top + r.bottom) * 0.5)
 }
 
+#[derive(Clone, Copy)]
 struct Row {
+    object: RowAnchor,
     index: usize,
     line: RectF,
     primary: RectF,
@@ -78,17 +86,24 @@ pub(crate) struct ModuleLayout {
     total: usize,
     first: usize,
     capacity: usize,
-    pitch: f32,
+    rows: Vec<Row>,
 }
 
 impl ModuleLayout {
+    #[cfg(test)]
     pub(crate) fn new(
         c: &Config, s: f32, morph: f32, deep_t: f32, module: ActiveModule, view: ModuleView<'_>,
+    ) -> Self {
+        Self::for_card(c, card_rect_at(c, morph, deep_t, s), s, morph, deep_t, module, view)
+    }
+
+    fn for_card(
+        c: &Config, card: RECT, s: f32, morph: f32, deep_t: f32, module: ActiveModule, view: ModuleView<'_>,
     ) -> Self {
         let module = module.resolve(c);
         let todo = module == ActiveModule::Todo;
         let deep = deep_t >= 0.5;
-        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+        let body = content_rect(c, card, s);
         // TodoList maintains a stable unfinished prefix, Clipboard a pinned one.
         let (total, can_clear) = match module {
             ActiveModule::Todo => {
@@ -98,6 +113,7 @@ impl ModuleLayout {
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
             ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications => (0, false),
         };
+        let can_clear = can_clear && !(todo && view.save_failed);
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let (left, right) = ((body.left + pad).round(), (body.right - pad).round());
         let top = body.top + (if deep { 9.0 } else { 3.0 }) * s;
@@ -117,7 +133,9 @@ impl ModuleLayout {
         };
         let pitch = (available / capacity.max(1) as f32).min((if deep { 40.0 } else { 34.0 }) * s);
         let last = total.saturating_sub(capacity);
-        let first = if deep {
+        let first = if let Some(index) = view.resolve(module, total) {
+            index.min(last)
+        } else if deep {
             view.scroll.min(last)
         } else if module == ActiveModule::Clipboard {
             // Prioritize recent entries in L2, filling spare slots with pins.
@@ -128,14 +146,28 @@ impl ModuleLayout {
         let blank = available - pitch * capacity as f32;
         let y = list_top + blank * 0.5;
         let list = rect(left, y, right, y + pitch * capacity as f32);
+        let width = (29.0 * s).min(pitch);
+        let rows = (0..capacity.min(total - first)).filter_map(|n| {
+            let top = list.top + n as f32 * pitch;
+            let bottom = top + pitch;
+            let slot = |x| rect(x, top, x + width, bottom);
+            let delete = deep.then(|| slot(list.right - width));
+            let pin = (deep && !todo).then(|| slot(list.right - 2.0 * width));
+            let right = pin.or(delete).map_or(list.right, |r| r.left);
+            let primary = if todo { slot(list.left) } else { rect(list.left, top, right, bottom) };
+            let left = if todo { primary.right } else { list.left + 7.0 * s };
+            let line = rect(left, top, right - 5.0 * s, bottom);
+            let index = first + n;
+            Some(Row { object: view.row(module, index)?, index, line, primary, pin, delete })
+        }).collect();
         Self {
             body, todo, deep, interactive: morph >= 0.90 && matches!(module, ActiveModule::Todo | ActiveModule::Clipboard),
-            s, input, list, footer, can_clear, total, first, capacity, pitch,
+            s, input, list, footer, can_clear, total, first, capacity, rows,
         }
     }
 
     pub(crate) fn max_scroll(&self) -> usize {
-        if self.deep { self.total.saturating_sub(self.capacity) } else { 0 }
+        self.total.saturating_sub(self.capacity)
     }
 
     // Leave the rounded border and the plus sign on the main surface.
@@ -151,21 +183,7 @@ impl ModuleLayout {
     }
 
     fn rows(&self) -> impl Iterator<Item = Row> + '_ {
-        let width = (29.0 * self.s).min(self.pitch);
-        let l = self.list;
-        let count = self.capacity.min(self.total - self.first);
-        (0..count).map(move |n| {
-            let top = l.top + n as f32 * self.pitch;
-            let bottom = top + self.pitch;
-            let slot = |x| rect(x, top, x + width, bottom);
-            let delete = self.deep.then(|| slot(l.right - width));
-            let pin = (self.deep && !self.todo).then(|| slot(l.right - 2.0 * width));
-            let right = pin.or(delete).map_or(l.right, |r| r.left);
-            let primary = if self.todo { slot(l.left) } else { rect(l.left, top, right, bottom) };
-            let left = if self.todo { primary.right } else { l.left + 7.0 * self.s };
-            let line = rect(left, top, right - 5.0 * self.s, bottom);
-            Row { index: self.first + n, line, primary, pin, delete }
-        })
+        self.rows.iter().copied()
     }
 
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<ModuleHit> {
@@ -230,10 +248,11 @@ pub(super) fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_list(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
-    s: f32, a: &Animation, morph: f32, view: ModuleView<'_>, opacity: f32,
+    s: f32, a: &Animation, view: ModuleView<'_>, opacity: f32,
 ) -> Result<()> {
     use ModuleHit::*;
-    let g = ModuleLayout::new(c, s, morph, a.deep_t, a.module, view);
+    let card = view.card.ok_or(windows::Win32::Foundation::E_FAIL)?;
+    let g = &card.layout;
     let shadow = c.bg_alpha == 0;
     let hot = |hit| view.hovered == Some(hit);
     let label = |surf: &mut Surface<'_>, text: &str, r: RectF, em: f32, centered, rgb, alpha| -> Result<f32> {
@@ -243,7 +262,7 @@ pub(super) unsafe fn draw_list(
     };
     surf.set_clip(g.body);
     surf.set_opacity(opacity * detail_alpha(a.deep_t));
-    if let (Some(r), Some(field)) = (g.input, g.input_rect()) {
+    if let (Some(r), Some((field, _))) = (g.input, card.editor()) {
         let (bg, fg) = ModuleLayout::input_colors(tokens);
         surf.fill_rounded_rect(r, 10.0 * s, bg, 1.0);
         surf.stroke_rounded_rect_width(r, 10.0 * s, tokens.ac, if hot(TodoInput) { 0.52 } else { 0.12 }, s);
@@ -255,7 +274,10 @@ pub(super) unsafe fn draw_list(
         label(surf, "添加待办...", box_, 13.0, false, fg, 0.58)?;
     }
     let clear = if g.todo { TodoClearCompleted } else { ClipClearUnpinned };
-    if g.deep {
+    if g.deep && g.todo && view.save_failed {
+        let area = RectF { left: g.list.left, right: g.list.right, ..g.footer };
+        label(surf, "保存失败 · Enter 重试", area, 12.0, true, tokens.fg, 1.0)?;
+    } else if g.deep {
         let title = if g.todo { "清除已完成" } else { "清空非置顶" };
         let alpha = if !g.can_clear { 0.40 } else if hot(clear) { 1.0 } else { 0.76 };
         surf.fill_rounded_rect(g.footer, 14.0 * s, tokens.ac, 0.10 * alpha);
@@ -573,8 +595,8 @@ mod tests {
 
     #[test]
     fn quick_rows_use_real_indices_and_leave_the_footer_for_expansion() {
-        let todos: Vec<_> = (0..5).map(|i| TodoItem { text: i.to_string(), done: i >= 2 }).collect();
-        let clips: Vec<_> = (0..4).map(|i| Clip { text: i.to_string(), pinned: i == 0 }).collect();
+        let todos: Vec<_> = (0..5).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 2 }).collect();
+        let clips: Vec<_> = (0..4).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
         let view = ModuleView { todos: &todos, clips: &clips, scroll: 31, ..Default::default() };
         for dock_mode in DockMode::ALL {
             let c = Config { dock_mode, ..sample() };
@@ -604,8 +626,8 @@ mod tests {
     #[test]
     fn deep_input_rows_and_footer_share_clipped_client_coordinates() {
         use ModuleHit::*;
-        let todos: Vec<_> = (0..58).map(|i| TodoItem { text: i.to_string(), done: i >= 30 }).collect();
-        let clips: Vec<_> = (0..58).map(|i| Clip { text: i.to_string(), pinned: i == 0 }).collect();
+        let todos: Vec<_> = (0..58).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 30 }).collect();
+        let clips: Vec<_> = (0..58).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
         for card_style in CardStyle::ALL {
             for dock_mode in DockMode::ALL {
                 let c = Config { card_style, dock_mode, ..sample() };

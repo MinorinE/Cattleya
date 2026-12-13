@@ -30,7 +30,7 @@ use self::theme::ThemeAnimator;
 
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring, FOLD_DEPTH};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
-pub(crate) use self::modules::{details_visible, ModuleHit, ModuleLayout, ModuleView};
+pub(crate) use self::modules::{details_visible, CardAction, CardManifest, CardPose, ModuleHit, ModuleView, RowAnchor};
 pub(crate) use self::notifications::{island_badge, notice_back_hit, NotificationHit, NotificationLayout};
 pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
@@ -42,6 +42,7 @@ pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
 pub(crate) use self::theme::{contrast_ratio, ThemePalette};
 
+#[cfg(test)]
 pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32) -> f32 {
     layout::content_rect(c, card_rect_at(c, morph, depth, scale), scale).top
 }
@@ -150,6 +151,7 @@ pub(crate) struct Renderer {
     depth: Spring,
     theme: ThemeAnimator,
     cache: Cache,
+    pub(crate) presented: Option<CardManifest>,
     dib: Option<Dib>,
     fonts: Option<Fonts>,
     icon_family: PCWSTR,
@@ -184,6 +186,7 @@ impl Renderer {
             depth: Spring::fixed(0.0, Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::default(),
+            presented: None,
             dib: None,
             fonts: None,
             icon_family,
@@ -191,6 +194,10 @@ impl Renderer {
             write,
             _apartment: apartment,
         })
+    }
+
+    pub(crate) fn presented_card(&self, pose: CardPose) -> Option<&CardManifest> {
+        self.presented.as_ref().filter(|card| card.pose == pose)
     }
 
     pub fn morph(&self) -> f32 {
@@ -202,7 +209,7 @@ impl Renderer {
     }
 
     pub(crate) fn input_colors(&self) -> (u32, u32) {
-        ModuleLayout::input_colors(&self.theme.tokens())
+        modules::ModuleLayout::input_colors(&self.theme.tokens())
     }
 
     pub(crate) fn deep_t(&self) -> f32 {
@@ -215,7 +222,7 @@ impl Renderer {
         self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, now);
         self.depth = Spring::fixed(0.0, now);
         self.animation.deep_t = 0.0;
-        self.cache.clear_static_base();
+        self.clear_static_cache();
     }
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
@@ -285,6 +292,7 @@ impl Renderer {
     }
 
     pub fn clear_static_cache(&mut self) {
+        self.presented = None;
         self.cache.clear_static_base();
     }
 
@@ -361,6 +369,8 @@ impl Renderer {
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
+        // An unsuccessful/partial frame cannot leave the old hit map live.
+        let prior = self.presented.take();
         let now = Instant::now();
         let old_morph = self.morph.value;
         let old_depth = self.depth.value;
@@ -441,10 +451,18 @@ impl Renderer {
         let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
             && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.value)
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
-        if list_key.is_some() && list_key == self.cache.list_key {
+        let pose = CardManifest::supports(self.animation.module).then_some(CardPose {
+            hwnd, dpi, module: self.animation.module, revision: view.revision,
+            morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
+        });
+        if list_key.is_some() && list_key == self.cache.list_key
+            && prior.as_ref().map(|card| card.pose) == pose {
+            self.presented = prior;
             return Ok(pace);
         }
         self.cache.list_key = None;
+        let plan = pose.map(|pose| CardManifest::prepare(c, pose, view));
+        let view = ModuleView { card: plan.as_ref(), ..view };
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
@@ -492,6 +510,7 @@ impl Renderer {
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
+        self.presented = plan.filter(|p| p.pose.morph >= 0.90);
         self.cache.list_key = list_key;
         self.mini_stamp = stamp;
         Ok(pace)
@@ -770,9 +789,13 @@ mod tests {
                 (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
+                let card = CardManifest::supports(module).then(|| CardManifest::prepare(&c, CardPose {
+                    hwnd: HWND::default(), dpi: 120, module, revision: 0, morph: 1.0, depth: deep_t, scale: s,
+                    size: (size.cx, size.cy),
+                }, ModuleView::default()));
                 unsafe {
                     renderer.cache.draw(&mut surf, &c, &tokens, None, fonts, s,
-                        &renderer.animation, 1.0, &renderer.write, ModuleView::default())?;
+                        &renderer.animation, 1.0, &renderer.write, ModuleView { card: card.as_ref(), ..Default::default() })?;
                 }
                 assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
                 let card = card_rect_at(&c, 1.0, deep_t, s);

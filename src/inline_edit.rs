@@ -16,6 +16,7 @@ use windows::{
 };
 
 pub(crate) const WM_TODO_SUBMIT: u32 = WM_APP + 7;
+pub(crate) const WM_TODO_REDRAW: u32 = WM_APP + 13;
 const CLASS: PCWSTR = w!("CattleyaInlineTodo");
 
 #[derive(Clone, Copy)]
@@ -27,6 +28,9 @@ struct Editor {
     fg: COLORREF,
     bounds: (i32, i32, i32, i32),
     composing: bool,
+    saving: bool,
+    failed: bool,
+    dpi: u32,
 }
 
 thread_local! {
@@ -82,7 +86,7 @@ fn color(rgb: u32) -> COLORREF {
 pub(crate) unsafe fn open(
     owner: HWND, screen_rect: RECT, bg_rgb: u32, fg_rgb: u32, dpi: u32,
 ) -> Result<()> {
-    hide();
+    if is_open() { return Ok(()); }
     let instance = if let Some(instance) = INSTANCE.get() {
         instance
     } else {
@@ -110,6 +114,7 @@ pub(crate) unsafe fn open(
         CURRENT.set(Some(Editor {
             host, edit, owner, bg: color(bg_rgb), fg: color(fg_rgb),
             bounds: (x, y, width, height), composing: false,
+            saving: false, failed: false, dpi,
         }));
         let handle = font.0;
         FONT.set(Some(font));
@@ -124,13 +129,26 @@ pub(crate) unsafe fn open(
     result
 }
 
-pub(crate) unsafe fn reposition(screen_rect: RECT) -> Result<()> {
+pub(crate) unsafe fn suspend() {
+    if let Some(state) = CURRENT.get() {
+        if IsWindowVisible(state.host).as_bool() { let _ = ShowWindow(state.host, SW_HIDE); }
+    }
+}
+
+pub(crate) unsafe fn reposition(screen_rect: RECT, dpi: u32) -> Result<()> {
     let Some(state) = CURRENT.get() else { return Ok(()) };
     let next = bounds(screen_rect);
-    if state.bounds == next { return Ok(()); }
+    if state.dpi != dpi {
+        let font = edit_font(dpi)?;
+        SendMessageW(state.edit, WM_SETFONT, WPARAM(font.0.0 as usize), LPARAM(1));
+        let Some(now) = CURRENT.get().filter(|s| s.edit == state.edit) else { return Ok(()); };
+        FONT.set(Some(font));
+        CURRENT.set(Some(Editor { dpi, ..now }));
+    }
+    if state.bounds == next && IsWindowVisible(state.host).as_bool() { return Ok(()); }
     let (x, y, width, height) = next;
     let flags = SWP_NOACTIVATE | SWP_NOZORDER;
-    SetWindowPos(state.host, None, x, y, width, height, flags)?;
+    SetWindowPos(state.host, None, x, y, width, height, flags | SWP_SHOWWINDOW)?;
     SetWindowPos(state.edit, None, 0, 0, width, height, flags)?;
     if let Some(now) = CURRENT.get().filter(|now| now.host == state.host) {
         CURRENT.set(Some(Editor { bounds: next, ..now }));
@@ -139,10 +157,13 @@ pub(crate) unsafe fn reposition(screen_rect: RECT) -> Result<()> {
 }
 
 pub(crate) fn is_open() -> bool { CURRENT.get().is_some() }
+pub(crate) fn save_failed() -> bool { CURRENT.get().is_some_and(|s| s.failed) }
 
 pub(crate) unsafe fn hide() {
     if let Some(state) = CURRENT.take() {
+        let font = FONT.take();
         let _ = DestroyWindow(state.host);
+        drop(font);
     }
 }
 
@@ -171,8 +192,10 @@ unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
         }
         WM_NCDESTROY => {
             // The child no longer selects the HFONT, even on implicit owner destruction.
-            CURRENT.set(None);
-            FONT.set(None);
+            if CURRENT.get().is_some_and(|s| s.host == hwnd) {
+                CURRENT.set(None);
+                FONT.set(None);
+            }
         }
         _ => {}
     }
@@ -195,25 +218,38 @@ unsafe extern "system" fn edit_proc(
                 && (w.0 == VK_RETURN.0 as usize || w.0 == VK_ESCAPE.0 as usize) =>
             {
                 // Do not turn a held candidate-confirmation key into a second Enter.
-                if l.0 & (1 << 30) != 0 { return LRESULT(0); }
-                let text = if w.0 == VK_RETURN.0 as usize {
+                if state.saving || l.0 & (1 << 30) != 0 { return LRESULT(0); }
+                if w.0 == VK_ESCAPE.0 as usize {
+                    hide();
+                } else {
                     let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
                     let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-                    submission(&String::from_utf16_lossy(&buf[..len]))
-                } else { None };
-                hide();
-                if let Some(text) = text {
+                    let Some(text) = submission(&String::from_utf16_lossy(&buf[..len])) else {
+                        return LRESULT(0);
+                    };
+                    // Keep the EDIT (and its exact text/selection) alive across
+                    // dispatch. The owner acknowledges only a persisted write.
+                    CURRENT.set(Some(Editor { saving: true, ..state }));
                     SUBMISSION.set(Some(text));
-                    SendMessageW(state.owner, WM_TODO_SUBMIT, WPARAM(0), LPARAM(0));
+                    let saved = SendMessageW(state.owner, WM_TODO_SUBMIT, WPARAM(0), LPARAM(0)).0 == 1;
                     SUBMISSION.set(None);
+                    let Some(now) = CURRENT.get().filter(|s| s.edit == hwnd && s.saving) else {
+                        return LRESULT(0);
+                    };
+                    if saved {
+                        hide();
+                    } else {
+                        CURRENT.set(Some(Editor { saving: false, failed: true, ..now }));
+                    }
+                }
+                // Only repaint is deferred. No delayed close can destroy a
+                // draft after a focus/IME transition or a subsequent retry.
+                if PostMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0)).is_err() {
+                    SendMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0));
                 }
                 return LRESULT(0);
             }
-            WM_KILLFOCUS => {
-                // Do not destroy or activate a window in the middle of a focus change.
-                let _ = PostMessageW(state.host, WM_CLOSE, WPARAM(0), LPARAM(0));
-            }
-            WM_MOUSEWHEEL => return SendMessageW(state.owner, msg, w, l),
+            WM_MOUSEWHEEL => return LRESULT(0),
             _ => {}
         }
     }
@@ -224,8 +260,11 @@ unsafe extern "system" fn edit_proc(
 mod tests {
     use super::*;
 
+    static EDIT_CLASS: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
     #[test]
     fn native_edit_follows_field_and_only_accepts_a_committed_line() -> Result<()> {
+        let _guard = EDIT_CLASS.lock().map_err(|_| Error::from(E_FAIL))?;
         thread_local! {
             static RECEIVED: Cell<Option<String>> = const { Cell::new(None) };
         }
@@ -234,7 +273,7 @@ mod tests {
         ) -> LRESULT {
             if msg == WM_TODO_SUBMIT {
                 RECEIVED.set(take_submission());
-                return LRESULT(0);
+                return LRESULT(1);
             }
             DefSubclassProc(hwnd, msg, w, l)
         }
@@ -250,7 +289,7 @@ mod tests {
             let field = CURRENT.get().ok_or(E_FAIL)?.edit;
             assert_eq!(GetFocus(), field);
             let moved = RECT { left: r.left + 15, top: r.top + 3, ..r };
-            reposition(moved)?;
+            reposition(moved, 96)?;
             let mut actual = RECT::default();
             GetWindowRect(field, &mut actual)?;
             assert_eq!(actual, moved);
@@ -273,6 +312,83 @@ mod tests {
             shutdown();
             DestroyWindow(owner)?;
         }
+        Ok(())
+    }
+
+    #[test]
+    fn native_failed_save_keeps_the_exact_draft_and_retry_commits_once()
+        -> std::result::Result<(), Box<dyn std::error::Error>>
+    {
+        use crate::interaction::{DEEP, MODULE};
+        use crate::render::ActiveModule::{Clipboard, Todo};
+        use crate::{CONFIG, TODOS, TodoStore};
+        use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+        unsafe extern "system" fn receive(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+        ) -> LRESULT {
+            if msg == WM_TODO_SUBMIT { return crate::window_proc(hwnd, msg, w, l); }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+        let _guard = EDIT_CLASS.lock().map_err(|_| Error::from(E_FAIL))?;
+        let dir = std::env::temp_dir().join(format!("cattleya-retry-{}-{}",
+            std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("todos.txt");
+        TODOS.set(Some(TodoStore::open(path.clone())?));
+        fs::create_dir(&path)?; // fail atomic replacement, never touch an actual todo file
+        CONFIG.with(|slot| {
+            let mut c = slot.borrow_mut();
+            c.enable_todo = true;
+            c.enable_clipboard = true;
+        });
+        MODULE.set(Todo);
+        DEEP.set(true);
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let owner = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP,
+                -30000, -30000, 400, 400, None, None, instance, None)?;
+            SetWindowSubclass(owner, Some(receive), 1, 0).ok()?;
+            let r = RECT { left: -30000, top: -30000, right: -29750, bottom: -29980 };
+            open(owner, r, 0xffffff, 0, 96)?;
+            let state = CURRENT.get().ok_or("missing draft")?;
+            let edit = state.edit;
+            SetWindowTextW(edit, w!("  草稿 かな  "))?;
+            let enter = WPARAM(VK_RETURN.0 as usize);
+            SendMessageW(edit, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+            SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
+            SendMessageW(edit, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
+            crate::window_proc(owner, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
+            crate::window_proc(owner, WM_ACTIVATEAPP, WPARAM(0), LPARAM(0));
+            crate::select_module(Clipboard);
+            assert!(is_open() && !save_failed() && DEEP.get() && MODULE.get() == Todo);
+            SendMessageW(edit, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+            // Synthetic IME messages need no installed input method.
+            SetWindowTextW(edit, w!("  草稿 かな  "))?;
+            SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
+            assert!(is_open() && save_failed() && IsWindow(edit).as_bool());
+            assert!(TODOS.with(|s| s.borrow().as_ref().is_some_and(|v| v.items().is_empty())));
+            let _ = SetFocus(owner);
+            assert!(!PeekMessageW(&mut MSG::default(), state.host, WM_CLOSE, WM_CLOSE, PM_NOREMOVE).as_bool());
+            suspend();
+            reposition(r, 144)?;
+            let _ = SetFocus(edit);
+            let mut text = [0; 32];
+            let len = GetWindowTextW(edit, &mut text) as usize;
+            assert_eq!(String::from_utf16_lossy(&text[..len]), "  草稿 かな  ");
+            fs::remove_dir(&path)?;
+            SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(1 << 30));
+            assert!(save_failed() && !path.exists());
+            SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
+            assert!(!is_open() && !save_failed() && !IsWindow(edit).as_bool());
+            assert_eq!(fs::read_to_string(&path)?, "0\t草稿 かな\n");
+            assert!(TODOS.with(|s| s.borrow().as_ref().is_some_and(|v| v.items().len() == 1)));
+            assert!(take_submission().is_none());
+            shutdown();
+            DestroyWindow(owner)?;
+        }
+        TODOS.take();
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
         Ok(())
     }
 

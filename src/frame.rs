@@ -53,6 +53,15 @@ fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::Acti
 }
 
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
+    let result = redraw_inner(hwnd);
+    if result.is_err() {
+        crate::runtime::try_update_renderer(render::Renderer::clear_static_cache);
+        crate::inline_edit::suspend();
+    }
+    result
+}
+
+unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() {
         dismiss_notification();
         PACE.set(Pace::Idle);
@@ -101,6 +110,9 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
                 interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi, shown, caption,
                     show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()))
             };
+            if PAINT_AGAIN.get() || interaction::is_dragging() || interaction::settling() {
+                renderer.presented = None;
+            }
             if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
                 if end.is_some() { sync_dock_timer(hwnd, deadline.into_iter().chain(end).min())?; }
@@ -135,6 +147,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
         }
         Ok(())
     })?;
+    if PAINT_AGAIN.get() { return Ok(()); }
     interaction::sync_inline(hwnd)
 }
 

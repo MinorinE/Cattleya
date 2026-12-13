@@ -87,6 +87,8 @@ pub(super) struct ListKey {
     notification_revision: u64,
     activity: Option<(u64, bool)>,
     scroll: usize,
+    anchor: Option<super::RowAnchor>,
+    save_failed: bool,
     hovered: Option<ModuleHit>,
     copied: Option<usize>,
 }
@@ -97,6 +99,7 @@ impl ListKey {
             appearance: AppearanceKey::new(c, tokens),
             scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
             revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
+            anchor: view.anchor, save_failed: view.save_failed,
             notification_revision: view.notifications.map_or(0, |n| n.revision),
             activity: view.activity.map(|(row, opened)| (row.id, opened)),
         }

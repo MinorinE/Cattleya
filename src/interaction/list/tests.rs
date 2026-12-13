@@ -1,6 +1,14 @@
 use super::*;
 use crate::{config::DockMode, render::ControlHit};
 
+fn plan(c: &config::Config, module: ActiveModule, scale: f32, depth: f32, view: ModuleView<'_>) -> CardManifest {
+    let size = render::physical_size(c, scale);
+    CardManifest::prepare(c, CardPose {
+        hwnd: HWND::default(), module, dpi: (96.0 * scale) as u32, revision: view.revision,
+        scale, morph: 1.0, depth, size: (size.cx, size.cy),
+    }, view)
+}
+
 #[test]
 fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
     use ActiveModule::*;
@@ -22,7 +30,7 @@ fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
     assert_eq!(state.page_by(&c, Music, -120), None);
     let r = render::card_rect_at(&c, 1.0, 1.0, 1.0);
     let p = POINT { x: (r.left + r.right) / 2, y: (r.top + r.bottom) / 2 };
-    assert_eq!(wheel_region(&c, 1.0, 1.0, true, 1.0, Music, p), None);
+    assert_eq!(wheel_region(&c, 1.0, 1.0, true, 1.0, Music, p, None), None);
 }
 
 #[test]
@@ -44,7 +52,7 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
             let card = render::card_rect_at(&c, 1.0, depth, scale);
             let top = render::module_content_top(&c, 1.0, depth, scale);
             let x = (card.left + card.right) / 2;
-            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y });
+            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Quota, POINT { x, y }, None);
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
             let center = (top as i32 + card.bottom) / 2;
@@ -74,7 +82,7 @@ fn notification_wheel_respects_enabled_order_and_deep_content_bounds() {
             let card = render::card_rect_at(&c, 1.0, depth, scale);
             let top = render::module_content_top(&c, 1.0, depth, scale);
             let x = (card.left + card.right) / 2;
-            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Notifications, POINT { x, y });
+            let route = |y| wheel_region(&c, scale, 1.0, depth > 0.5, depth, Notifications, POINT { x, y }, None);
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top + 18.0 * scale) as i32), Some(Pages));
             assert_eq!(route((top as i32 + card.bottom) / 2), Some(if depth > 0.5 { List } else { Pages }));
@@ -116,11 +124,12 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
                 let body = POINT { x, y: top };
                 let header = POINT { x, y: top - 1 };
                 for module in [Music, Todo, Clipboard] {
-                    let route = |p| wheel_region(&c, s, 1.0, deep, d, module, p);
+                    let card = CardManifest::supports(module).then(|| plan(&c, module, s, d, ModuleView::default()));
+                    let route = |p| wheel_region(&c, s, 1.0, deep, d, module, p, card.as_ref());
                     assert_eq!(route(header), Some(Pages));
                     assert_eq!(route(POINT { x: r.right, y: top }), None);
-                    assert_eq!(wheel_region(&c, s, 0.89, deep, d, module, body), None);
-                    if module != Music && deep && d >= 0.5 {
+                    assert_eq!(wheel_region(&c, s, 0.89, deep, d, module, body, card.as_ref()), None);
+                    if module != Music {
                         assert_eq!(route(body), Some(List));
                         let mut state = ListState::default();
                         assert!(!state.scroll_by(-120, 0));
@@ -209,4 +218,191 @@ fn switching_enabled_modules_keeps_depth_and_disabling_restores_music() {
             Some(ControlHit::Module(_))));
     }
     DEEP.set(false);
+}
+
+#[test]
+fn list_anchors_follow_objects_across_reorder_deletion_and_resize_then_drop_on_disable() {
+    use crate::render::ActiveModule::{Clipboard, Todo};
+    use crate::{clipboard::Clip, todo::TodoItem};
+    let mut c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+    let mut todos: Vec<_> = (1..=40).map(|id| TodoItem { id, text: "same".into(), done: false }).collect();
+    let mut clips: Vec<_> = (101..=140).map(|id| Clip { id, text: id.to_string(), pinned: false }).collect();
+    let mut state = ListState::default();
+    state.remember(Todo, Some(RowAnchor { id: 6, index: 5 }));
+    state.remember(Clipboard, Some(RowAnchor { id: 110, index: 9 }));
+    LIST.set(state);
+    MODULE.set(ActiveModule::Music);
+    list_changed(true);
+    let mut state = LIST.get();
+    assert_eq!(state.anchor(Todo), Some(RowAnchor { id: 6, index: 5 }));
+    assert_eq!(state.anchor(Clipboard), Some(RowAnchor { id: 110, index: 9 }));
+    todos.insert(0, TodoItem { id: 80, text: "same".into(), done: false });
+    clips.remove(1);
+    for depth in [0.0, 1.0] {
+        for s in [0.75, 1.0, 1.5] {
+            for (module, first) in [(Todo, 6), (Clipboard, 8)] {
+                let view = ModuleView { todos: &todos, clips: &clips, anchor: state.anchor(module), ..Default::default() };
+                let card = plan(&c, module, s, depth, view);
+                assert_eq!(card.scroll().0, first);
+                state.remember(module, view.resolved_anchor(module));
+            }
+        }
+    }
+    todos.remove(6);
+    let view = ModuleView { todos: &todos, anchor: state.anchor(Todo), ..Default::default() };
+    assert_eq!(view.resolved_anchor(Todo), Some(RowAnchor { id: 7, index: 6 }));
+    let short = ModuleView { todos: &todos[..2], ..view };
+    assert_eq!(plan(&c, Todo, 1.0, 1.0, short).scroll(), (0, 0));
+    assert_eq!(short.resolved_anchor(Todo), Some(RowAnchor { id: 1, index: 1 }));
+    c.enable_todo = false;
+    release_disabled(&c);
+    assert_eq!(LIST.get().anchor(Todo), None);
+    assert_eq!(LIST.get().anchor(Clipboard), Some(RowAnchor { id: 110, index: 9 }));
+    c.enable_clipboard = false;
+    release_disabled(&c);
+    assert_eq!(LIST.get().anchor(Clipboard), None);
+}
+
+fn find_hit(card: &CardManifest, hit: ModuleHit) -> Option<(i32, i32)> {
+    let (width, height) = card.pose.size;
+    for y in (0..height).step_by(3) {
+        for x in (0..width).step_by(3) {
+            if card.action(x, y).is_some_and(|a| a.hit == hit) { return Some((x, y)); }
+        }
+    }
+    None
+}
+
+#[test]
+fn action_tokens_reject_invisible_changed_and_replaced_rows_even_with_identical_text() {
+    use crate::{clipboard::Clip, todo::TodoItem};
+    let c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+    let todos = [TodoItem { id: 14, text: "abc".into(), done: false }];
+    let clips = [Clip { id: 25, text: "abc".into(), pinned: false }];
+    let view = ModuleView { todos: &todos, clips: &clips, revision: 3, ..Default::default() };
+    for (module, hit, id) in [(ActiveModule::Todo, ModuleHit::TodoToggle(0), 14),
+        (ActiveModule::Clipboard, ModuleHit::ClipPin(0), 25)] {
+        let card = plan(&c, module, 1.5, 1.0, view);
+        let Some((x, y)) = find_hit(&card, hit) else { panic!("action absent") };
+        let Some(ListPress::Row(action)) = ListPress::on_card(&card, x, y) else { panic!("row absent") };
+        assert_eq!(action.object, Some(RowAnchor { id, index: 0 }));
+        assert!(action.live(view));
+        assert!(!action.live(ModuleView { revision: 4, ..view }));
+        assert!(!action.live(ModuleView { todos: &[], clips: &[], ..view }));
+        let new_todos = [TodoItem { id: 15, ..todos[0].clone() }];
+        let new_clips = [Clip { id: 26, ..clips[0].clone() }];
+        assert!(!action.live(ModuleView { todos: &new_todos, clips: &new_clips, ..view }));
+        let fade = plan(&c, module, 1.5, 0.5, view);
+        let Some((x, y)) = find_hit(&fade, hit) else { panic!("fading row absent") };
+        assert_eq!(ListPress::on_card(&fade, x, y), None);
+        if let Some((rect, dpi)) = card.editor() {
+            assert_eq!(module, ActiveModule::Todo);
+            assert_eq!(dpi, 144);
+            assert_eq!(card.action(rect.left, rect.top).map(|a| a.hit), Some(ModuleHit::TodoInput));
+        } else { assert_eq!(module, ActiveModule::Clipboard); }
+    }
+}
+
+#[test]
+fn presented_layered_card_reuses_the_map_then_invalidates_it_on_error_and_close() -> Result<()> {
+    use windows::core::w;
+    use windows::Win32::{Foundation::{E_FAIL, HINSTANCE}, System::LibraryLoader::GetModuleHandleW};
+    use windows::Win32::UI::WindowsAndMessaging::*;
+    unsafe {
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+            -30000, -30000, 400, 400, None, None, instance, None)?;
+        let c = config::Config { dock_mode: DockMode::Floating, enable_clipboard: true, ..Default::default() };
+        let clips = [crate::clipboard::Clip { id: 221, text: "abc".into(), pinned: false }];
+        let view = ModuleView { clips: &clips, revision: 1, ..Default::default() };
+        let mut renderer = render::Renderer::new(1.0)?;
+        let draw = |r: &mut render::Renderer, host| r.paint(host, &c, 96, None, None,
+            true, false, ActiveModule::Clipboard, view, None, None);
+        assert!(draw(&mut renderer, hwnd)? == render::Pace::Idle);
+        let first = renderer.presented.as_ref().ok_or(E_FAIL)?;
+        let tabs = first.tabs.as_ptr();
+        let pose = first.pose;
+        let (x, y) = find_hit(first, ModuleHit::ClipCopy(0)).ok_or(E_FAIL)?;
+        assert!(draw(&mut renderer, hwnd)? == render::Pace::Idle);
+        let cached = renderer.presented_card(pose).ok_or(E_FAIL)?;
+        assert_eq!(cached.tabs.as_ptr(), tabs);
+        assert_eq!(cached.action(x, y).and_then(|a| a.object).map(|a| a.id), Some(221));
+        for stale in [CardPose { dpi: 144, ..pose }, CardPose { depth: 0.9, ..pose },
+            CardPose { module: ActiveModule::Todo, ..pose }, CardPose { revision: 2, ..pose },
+            CardPose { size: (22, 33), ..pose }, CardPose { hwnd: HWND::default(), ..pose }] {
+            assert!(renderer.presented_card(stale).is_none());
+        }
+        assert!(draw(&mut renderer, HWND::default()).is_err());
+        assert!(renderer.presented.is_none());
+        draw(&mut renderer, hwnd)?;
+        assert!(renderer.presented_card(pose).is_some());
+        renderer.suspend();
+        assert!(renderer.presented.is_none());
+        draw(&mut renderer, hwnd)?;
+        renderer.release_modules();
+        assert!(renderer.presented.is_none());
+        DestroyWindow(hwnd)?;
+    }
+    Ok(())
+}
+
+#[test]
+fn real_pointer_capture_rechecks_version_live_id_and_visibility_before_dispatch()
+    -> std::result::Result<(), Box<dyn std::error::Error>>
+{
+    use windows::core::w;
+    use windows::Win32::{Foundation::HINSTANCE, System::LibraryLoader::GetModuleHandleW};
+    use windows::Win32::UI::{Input::KeyboardAndMouse::{GetCapture, ReleaseCapture}, WindowsAndMessaging::*};
+    use std::{fs, time::{SystemTime, UNIX_EPOCH}};
+    let path = std::env::temp_dir().join(format!("cattleya-press-{}-{}.txt",
+        std::process::id(), SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos()));
+    let mut store = TodoStore::open(path.clone())?;
+    store.add("one")?;
+    TODOS.set(Some(store));
+    let mut c = config::Config { dock_mode: DockMode::Floating, enable_todo: true, ..Default::default() };
+    CONFIG.set(c.clone());
+    MODULE.set(ActiveModule::Todo);
+    unsafe {
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+            -30000, -30000, 400, 400, None, None, instance, None)?;
+        RENDERER.set(Some(render::Renderer::new(1.0)?));
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+        redraw(hwnd)?;
+        let (x, y) = presented(hwnd, |card| find_hit(card, ModuleHit::TodoToggle(0)))
+            .flatten().ok_or("missing rendered toggle")?;
+        let click = |msg| crate::window_proc(hwnd, msg, WPARAM(0), LPARAM((x | y << 16) as isize));
+        click(WM_LBUTTONDOWN);
+        assert_eq!(GetCapture(), hwnd);
+        list_changed(false);
+        click(WM_LBUTTONUP);
+        click(WM_LBUTTONDOWN); // invalid frame cannot fall through to a drag
+        assert!(!pointer_busy());
+        redraw(hwnd)?;
+        click(WM_LBUTTONDOWN);
+        ReleaseCapture()?;
+        click(WM_CAPTURECHANGED);
+        click(WM_LBUTTONUP);
+        assert_eq!(fs::read_to_string(&path)?, "0\tone\n");
+        click(WM_LBUTTONDOWN);
+        assert!(todo_change(|store| store.add("two"))); // same index, stale ID, even without a bump
+        click(WM_LBUTTONUP);
+        assert_eq!(fs::read_to_string(&path)?, "0\ttwo\n0\tone\n");
+        list_changed(false);
+        redraw(hwnd)?;
+        click(WM_LBUTTONDOWN);
+        click(WM_LBUTTONUP);
+        assert_eq!(fs::read_to_string(&path)?, "0\tone\n1\ttwo\n");
+        let _ = ShowWindow(hwnd, SW_HIDE);
+        assert!(presented(hwnd, |_| ()).is_none());
+        c.enable_todo = false;
+        crate::apply_modules(hwnd, &c)?;
+        assert!(TODOS.with(|s| s.borrow().is_none()));
+        assert_eq!(MODULE.get(), ActiveModule::Music);
+        assert_eq!(fs::read_to_string(&path)?, "0\tone\n1\ttwo\n");
+        RENDERER.take();
+        DestroyWindow(hwnd)?;
+    }
+    fs::remove_file(path)?;
+    Ok(())
 }

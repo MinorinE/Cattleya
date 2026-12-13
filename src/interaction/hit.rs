@@ -60,6 +60,9 @@ pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
 
 pub(super) unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit> {
     if crate::notice::active() { return None; }
+    if render::CardManifest::supports(MODULE.get()) {
+        return super::list::presented(hwnd, |card| card.tab_at(x, y)).flatten().map(ControlHit::Module);
+    }
     let dpi = GetDpiForWindow(hwnd);
     CONFIG.with(|slot| {
         let c = slot.borrow();

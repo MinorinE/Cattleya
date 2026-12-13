@@ -21,7 +21,9 @@ pub(crate) use dock::{
     holding_card, landing_origin, open_module, reset_dock, settling, toggle_dock_pin,
 };
 pub(crate) use hit::{finish_resize, on_card, over_favorite, rebase_resize, resize_frame_due, seek_preview};
-pub(crate) use list::{apply_list_action, list_changed, list_deadline, submit_todo, sync_inline, with_module_view};
+pub(crate) use list::{
+    apply_list_action, list_changed, list_deadline, release_disabled, submit_todo, sync_inline, with_module_view,
+};
 pub(crate) use placement::{
     card_screen_rect, dock_frame_origin, float_from_strip, monitor_bounds, position, save_position, settings_origin,
 };
@@ -31,7 +33,7 @@ use hit::{
     button_at, control_at, music_tap, on_progress, resize_grip, resize_origin, seek_at,
     update_resize, ResizeDrag, ResizeEdge, SeekDrag,
 };
-use list::{hover_list, module_hit, open_todo_input, reset_wheel, route_wheel, ListState};
+use list::{hover_list, module_hit, open_todo_input, reset_wheel, route_wheel, ListPress, ListState};
 
 #[derive(Clone, Copy)]
 enum DragTarget {
@@ -86,7 +88,7 @@ enum Release { Drop, Expand, ToggleDepth, Notice(crate::notice::Hit) }
 thread_local! {
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
     static LIST: Cell<ListState> = Cell::new(ListState::default());
-    static LIST_PRESS: Cell<Option<(ModuleHit, u64)>> = const { Cell::new(None) };
+    static LIST_PRESS: Cell<Option<ListPress>> = const { Cell::new(None) };
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
     static CARD_PRESS: Cell<Option<CardPress>> = const { Cell::new(None) };
@@ -187,7 +189,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             return Some(LRESULT(0));
         }
     }
-    if LIST_PRESS.get().is_some() && (matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS)
+    if LIST_PRESS.get().is_some() && (matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
+        | WM_DPICHANGED | WM_DISPLAYCHANGE | WM_SETTINGCHANGE | WM_SHOWWINDOW)
         || (message == WM_ACTIVATEAPP && wparam.0 == 0)
         || (message == WM_KEYDOWN && wparam.0 == crate::VK_ESCAPE_KEY)) {
         LIST_PRESS.set(None);
@@ -272,7 +275,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         WM_LBUTTONDOWN => {
             reset_wheel();
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
-            inline_edit::hide();
+            if inline_edit::is_open() || LIST_PRESS.get().is_some() { return Some(LRESULT(0)); }
             let (x, y) = mouse_xy(lparam);
             if crate::notice::active() {
                 if resize_grip(hwnd, x, y).is_none() {
@@ -281,7 +284,19 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 }
                 crate::notice::dismiss();
             }
-            let hit = control_at(hwnd, x, y);
+            let migrated = render::CardManifest::supports(MODULE.get());
+            if migrated && MORPH.get() >= 0.90 {
+                let Some(target) = list::presented(hwnd, |card| ListPress::on_card(card, x, y)) else {
+                    // No authoritative frame: don't reinterpret a stale row as a body press.
+                    return Some(LRESULT(0));
+                };
+                if let Some(target) = target {
+                    SetCapture(hwnd);
+                    if GetCapture() == hwnd { LIST_PRESS.set(Some(target)); }
+                    return Some(LRESULT(0));
+                }
+            }
+            let hit = if migrated { None } else { control_at(hwnd, x, y) };
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
             if hit == Some(ControlHit::Favorite) {
                 if let Some(media) = smtc::shared_snapshot().1.filter(|m| m.is_cloudmusic()) {
@@ -304,10 +319,10 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             // old controls nor the card body should steal a click mid-fade.
             if !render::details_visible(DEEP_T.get()) { return Some(LRESULT(0)); }
             // Do not let row controls turn into a body drag or depth toggle.
-            if let Some(target) = module_hit(hwnd, x, y) {
+            if let Some(target) = (!migrated).then(|| module_hit(hwnd, x, y)).flatten() {
                 let revision = LIST.get().revision;
                 SetCapture(hwnd);
-                if GetCapture() == hwnd { LIST_PRESS.set(Some((target, revision))); }
+                if GetCapture() == hwnd { LIST_PRESS.set(Some(ListPress::Other(target, revision))); }
                 return Some(LRESULT(0));
             }
             // The lane stays a control even if the current track cannot seek.
@@ -327,6 +342,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 SetCapture(hwnd);
                 if GetCapture() != hwnd { return Some(LRESULT(0)); }
                 RESIZING.set(Some(drag));
+                crate::runtime::try_update_renderer(render::Renderer::clear_static_cache);
                 if !mode.is_free() {
                     DOCK.with(|slot| {
                         let mut dock = slot.borrow_mut();
@@ -360,12 +376,21 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         }
         WM_LBUTTONUP => {
             music_tap(None);
-            if let Some((target, revision)) = LIST_PRESS.take() {
-                if GetCapture() != hwnd { return Some(LRESULT(0)); }
-                let _ = ReleaseCapture();
-                // An intervening clipboard notification may have reordered the rows.
+            if let Some(press) = LIST_PRESS.take() {
+                // ReleaseCapture itself can dispatch messages. Validate identity,
+                // current presentation and live store *after* those callbacks.
+                if GetCapture() != hwnd || ReleaseCapture().is_err() { return Some(LRESULT(0)); }
                 let (x, y) = mouse_xy(lparam);
-                if revision == LIST.get().revision && module_hit(hwnd, x, y) == Some(target) {
+                if press.valid(hwnd, x, y) {
+                    let target = match press {
+                        ListPress::Tab(_, module) => {
+                            crate::select_module(module);
+                            warn("switch module", redraw(hwnd));
+                            return Some(LRESULT(0));
+                        }
+                        ListPress::Row(action) => action.hit,
+                        ListPress::Other(hit, _) => hit,
+                    };
                     if target == ModuleHit::TodoInput {
                         warn("open todo input", open_todo_input(hwnd));
                     } else if target == ModuleHit::Quota(render::QuotaHit::Configure) {

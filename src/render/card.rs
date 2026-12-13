@@ -72,10 +72,11 @@ impl Cache {
     unsafe fn draw_module_tabs(
         &mut self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts,
         write: &IDWriteFactory2, card: RECT, s: f32, active: ActiveModule,
+        view: ModuleView<'_>,
     ) -> Result<()> {
         // Masks are fixed at the current font/DPI, not re-laid out as the card grows.
         let (w, h) = (48.0 * s, 20.0 * s);
-        for (module, area) in module_tabs(c, card, s) {
+        let draw = |(module, area): (ActiveModule, RectF)| -> Result<()> {
             let (index, label) = match module {
                 ActiveModule::Music => (0, "音乐"),
                 ActiveModule::Todo => (1, "待办"),
@@ -101,8 +102,13 @@ impl Cache {
             let y = (area.top + area.bottom - h) * 0.5;
             let color = if selected { tokens.fg } else { tokens.mut_fg };
             surf.draw_card_mask(mask, x, y, area, color, if selected { 1.0 } else { 0.84 }, c.bg_alpha == 0);
+            Ok(())
+        };
+        if let Some(plan) = view.card {
+            plan.tabs.iter().copied().try_for_each(draw)
+        } else {
+            module_tabs(c, card, s).try_for_each(draw)
         }
-        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -245,14 +251,14 @@ impl Cache {
         if ae > 0.001 {
             surf.set_opacity(ae);
             if view.activity.is_none() {
-                self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
+                self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module, view)?;
             }
             if a.module == ActiveModule::Quota {
                 self.draw_quota(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             } else if a.module == ActiveModule::Notifications {
                 self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             } else if !music {
-                modules::draw_list(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
+                modules::draw_list(surf, c, tokens, fonts, write, s, a, view, ae)?;
             }
         }
         surf.set_opacity(ae * detail);

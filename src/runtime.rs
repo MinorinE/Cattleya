@@ -169,6 +169,8 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         shown.copy_modules_from(c);
         (changed, closing, start_lyrics, reset_notifications)
     });
+    interaction::release_disabled(c);
+    if !c.enable_todo { crate::inline_edit::hide(); }
     if reset_notifications || !c.enable_notifications { stop_notifications(); }
     if closing { try_update_renderer(render::Renderer::release_modules); }
     if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {

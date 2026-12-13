@@ -79,6 +79,14 @@ pub(crate) fn log(message: std::fmt::Arguments<'_>) {
     }
 }
 
+// Session-local identity follows a row across insertions, sorts and snapshots.
+// It is never derived from private text or added to the on-disk format.
+fn next_row_id() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static NEXT: AtomicU64 = AtomicU64::new(1);
+    NEXT.fetch_add(1, Ordering::Relaxed)
+}
+
 // A frame may hold the old vector across a reentrant Win32 callback. Detach
 // instead of cloning its strings just to free them.
 fn clear_rows<T>(rows: &mut std::rc::Rc<Vec<T>>) {
@@ -240,6 +248,7 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
 
 pub(crate) fn select_module(requested: ActiveModule) {
     let module = CONFIG.with(|slot| requested.resolve(&slot.borrow()));
+    if inline_edit::is_open() && module != MODULE.get() { return; }
     if module == ActiveModule::Todo {
         TODOS.with(|slot| {
             if slot.borrow().is_none() {
@@ -253,7 +262,6 @@ pub(crate) fn select_module(requested: ActiveModule) {
     if MODULE.replace(module) != module {
         if module == ActiveModule::Quota { refresh_quota(false); }
         interaction::list_changed(true);
-        unsafe { inline_edit::hide(); }
         interaction::HOVER.set(None);
         sync_audio();
     }
@@ -364,7 +372,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         || c.netease_log_progress != old.netease_log_progress || c.netease_cdp_port != old.netease_cdp_port
         || c.favorite_hotkey != old.favorite_hotkey;
     if geometry || player_changed || c.progress_enabled != old.progress_enabled || c.click_through != old.click_through {
-        inline_edit::hide();
+        runtime::try_update_renderer(render::Renderer::clear_static_cache);
         interaction::discard_pointer(hwnd);
     }
     if dock_changed {
@@ -430,6 +438,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
     if let Some(value) = interaction::pointer_message(hwnd, message, wparam, lparam) { return value; }
     match message {
+        WM_MOUSEACTIVATE if inline_edit::is_open() => return LRESULT(MA_NOACTIVATEANDEAT as isize),
+        WM_SHOWWINDOW if wparam.0 == 0 => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
+            inline_edit::suspend();
+        }
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
@@ -456,11 +469,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         inline_edit::WM_TODO_SUBMIT => {
-            if let Some(text) = inline_edit::take_submission() {
-                if MODULE.get() == ActiveModule::Todo && interaction::submit_todo(&text) {
-                    warn("add todo", redraw(hwnd));
-                }
-            }
+            let saved = inline_edit::take_submission().is_some_and(|text|
+                MODULE.get() == ActiveModule::Todo && CONFIG.with(|c| c.borrow().enable_todo)
+                    && interaction::submit_todo(&text));
+            return LRESULT(saved as isize);
+        }
+        inline_edit::WM_TODO_REDRAW => {
+            warn("refresh todo", redraw(hwnd));
             return LRESULT(0);
         }
         WM_APP_TRAY => {
@@ -468,6 +483,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DPICHANGED => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
             if let Some(pos) = (lparam.0 as *const RECT).as_ref().copied() {
                 if let Err(err) = SetWindowPos(hwnd, None, pos.left, pos.top, 0, 0,
                     SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE) {
@@ -487,6 +503,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            runtime::try_update_renderer(render::Renderer::clear_static_cache);
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);
         }
@@ -545,12 +562,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
-        WM_KILLFOCUS if inline_edit::is_open() => {
-            // The owned EDIT takes focus synchronously during ShowWindow.
+        WM_KILLFOCUS | WM_ACTIVATEAPP if inline_edit::is_open() => {
+            // Showing the owned EDIT and switching IME candidates can both move focus.
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
         WM_KILLFOCUS | WM_ACTIVATEAPP if message == WM_KILLFOCUS || wparam.0 == 0 => {
-            inline_edit::hide();
             if interaction::dismiss_deep() { warn("leave deep card", redraw(hwnd)); }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }

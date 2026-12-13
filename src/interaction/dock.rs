@@ -132,9 +132,8 @@ pub(crate) fn clear_dock_hover() {
     });
 }
 pub(crate) fn reset_dock() {
-    DEEP.set(false);
+    DEEP.set(inline_edit::is_open());
     list_changed(true);
-    unsafe { inline_edit::hide(); }
     LANDING.set(None);
     DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
 }
@@ -176,10 +175,10 @@ fn toggle_depth() {
 }
 
 pub(crate) fn dismiss_deep() -> bool {
+    if inline_edit::is_open() { return false; }
     if crate::notice::dismiss() { return true; }
     if !DEEP.replace(false) { return false; }
     list_changed(true);
-    unsafe { inline_edit::hide(); }
     expand_on_click();
     true
 }
@@ -194,6 +193,7 @@ pub(crate) fn escape() -> bool {
 }
 
 pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()> {
+    if inline_edit::is_open() { return Ok(()); }
     if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
     discard_pointer(hwnd);
     crate::select_module(module);
@@ -319,7 +319,7 @@ pub(super) unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
     if !dragging {
         DRAGGING.set(true);
         if press.notice.is_some() && crate::notice::dismiss() { redraw(hwnd)?; }
-        inline_edit::hide();
+        crate::runtime::try_update_renderer(render::Renderer::clear_static_cache);
     }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
