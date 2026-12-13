@@ -194,12 +194,13 @@ impl Drop for Permit {
 
 // The UI thread owns the cooldown even if the module is disabled and re-created.
 thread_local! {
-    static LAST_REQUEST: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
+    static LAST_REQUEST: std::cell::Cell<[Option<Instant>; 4]> = const { std::cell::Cell::new([None; 4]) };
 }
 
 #[derive(Default)]
 pub(crate) struct Quota {
     snapshot: Rc<QuotaSnapshot>,
+    sealed: Vec<u8>,
     generation: Arc<AtomicU64>,
     inbox: Option<mpsc::Receiver<Reply>>,
 }
@@ -210,20 +211,48 @@ impl Quota {
     pub(crate) fn epoch(&self) -> u64 { self.snapshot.epoch }
 
     pub(crate) fn prepare(&mut self) {
-        let snapshot = Rc::make_mut(&mut self.snapshot);
-        match Settings::load() {
-            Ok(config) => snapshot.rows = config.rows(),
-            Err(error) => snapshot.error = Some(error),
+        self.apply_profile(Settings::load());
+    }
+
+    fn apply_profile(&mut self, profile: Checked<Settings>) {
+        self.inbox = None;
+        let epoch = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let mut view = QuotaSnapshot { epoch, ..Default::default() };
+        match profile {
+            Ok(settings) => {
+                view.rows = settings.rows();
+                for row in &mut view.rows {
+                    if row.id == DEEPSEEK as u64 && self.sealed != settings.sealed { continue; }
+                    if let Some(old) = self.snapshot.rows.iter().find(|old| old.id == row.id) {
+                        *row = old.clone();
+                    }
+                }
+                self.sealed = settings.sealed;
+            }
+            Err(error) => view.error = Some(error),
         }
+        self.snapshot = Rc::new(view);
     }
 
-    fn should_refresh(&self, now: Instant) -> bool {
-        !self.snapshot.loading && LAST_REQUEST.get().is_none_or(|at|
-            now.saturating_duration_since(at) >= DEFAULT_COOLDOWN)
+    fn due(&self, now: Instant) -> [bool; 4] {
+        let last = LAST_REQUEST.get();
+        let mut due = [false; 4];
+        for row in &self.snapshot.rows {
+            let i = row.id as usize;
+            due[i] = last[i].is_none_or(|at| now.saturating_duration_since(at) >= DEFAULT_COOLDOWN);
+        }
+        due
     }
 
-    fn begin(&mut self, now: Instant) -> Option<(u64, mpsc::Sender<Reply>)> {
-        if !self.should_refresh(now) { return None; }
+    fn begin(&mut self, now: Instant) -> Option<(u64, mpsc::Sender<Reply>, [bool; 4])> {
+        if self.snapshot.loading { return None; }
+        let due = self.due(now);
+        if !due.contains(&true) { return None; }
+        let mut last = LAST_REQUEST.get();
+        for (i, refresh) in due.into_iter().enumerate() {
+            if refresh { last[i] = Some(now); }
+        }
+        LAST_REQUEST.set(last);
         let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (tx, rx) = mpsc::channel();
         let view = Rc::make_mut(&mut self.snapshot);
@@ -231,37 +260,35 @@ impl Quota {
         view.loading = true;
         view.error = None;
         self.inbox = Some(rx);
-        LAST_REQUEST.set(Some(now));
-        Some((id, tx))
+        Some((id, tx, due))
     }
 
     pub(crate) fn refresh(&mut self, hwnd: HWND) -> bool {
         if self.snapshot.rows.is_empty() { return false; }
         let Some(permit) = Permit::acquire() else { return false };
-        let Some((id, tx)) = self.begin(Instant::now()) else { return false };
+        let previous = LAST_REQUEST.get();
+        let Some((id, tx, due)) = self.begin(Instant::now()) else { return false };
         let generation = self.generation.clone();
         let target = hwnd.0 as isize;
         let cached = self.snapshot.rows.clone();
+        let sealed = self.sealed.clone();
         let job = std::thread::Builder::new().name("quota".into()).spawn(move || {
             let _permit = permit;
             let current = || generation.load(Ordering::Acquire) == id;
             if !current() { return; }
-            let mut snapshot = QuotaSnapshot::default();
-            match Settings::load() {
-                Ok(settings) => {
-                    snapshot.rows = settings.rows();
-                    for row in &mut snapshot.rows {
-                        if !current() { return; }
-                        let i = row.id as usize;
-                        let result = if unix_now() < BACKOFF[i].load(Ordering::Relaxed) {
-                            Err(LIMITED)
-                        } else {
-                            http::fetch(i, &settings.sealed, &current)
-                        };
-                        merge_row(row, result, &cached);
-                    }
-                }
-                Err(error) => snapshot.error = Some(error),
+            let mut snapshot = QuotaSnapshot { rows: cached.clone(), ..Default::default() };
+            for row in &mut snapshot.rows {
+                if !current() { return; }
+                let i = row.id as usize;
+                if !due[i] { continue; }
+                let result = if unix_now() < BACKOFF[i].load(Ordering::Relaxed) {
+                    Err(LIMITED)
+                } else {
+                    http::fetch(i, &sealed, &current)
+                };
+                let name = std::mem::take(&mut row.name);
+                *row = QuotaRow { id: row.id, name, ..Default::default() };
+                merge_row(row, result, &cached);
             }
             if current() && tx.send((id, snapshot)).is_ok() {
                 unsafe { let _ = PostMessageW(HWND(target as _), WM_QUOTA_READY, WPARAM(0), LPARAM(0)); }
@@ -269,7 +296,7 @@ impl Quota {
         });
         if job.is_err() {
             self.inbox = None;
-            LAST_REQUEST.set(None);
+            LAST_REQUEST.set(previous);
             let view = Rc::make_mut(&mut self.snapshot);
             view.loading = false;
             view.error = Some("无法启动刷新");
@@ -295,14 +322,13 @@ impl Quota {
     }
 
     pub(crate) fn invalidate_profile(&mut self) {
-        self.clear_and_shrink();
         self.prepare();
-        Rc::make_mut(&mut self.snapshot).epoch = self.generation.load(Ordering::Acquire);
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.inbox = None;
+        self.sealed = Vec::new();
         self.snapshot = Rc::default();
     }
 }
@@ -509,12 +535,52 @@ mod tests {
         Ok(())
     }
 
+    fn profile(agy: bool) -> Settings {
+        Settings { enabled: [true, false, agy, false], ..Default::default() }
+    }
+
+    #[test]
+    fn toggling_antigravity_keeps_codex_and_only_refreshes_the_new_source() {
+        let mut q = Quota::default();
+        let now = Instant::now();
+        q.apply_profile(Ok(profile(false)));
+        let Some((id, tx, _)) = q.begin(now) else { panic!("first refresh") };
+        let mut rows = profile(false).rows();
+        rows[0].windows.push(Window { label: "5h".into(), remaining: 82., reset_at: Some(777) });
+        rows[0].updated = "04:30".into();
+        let codex = rows[0].clone();
+        assert!(tx.send((id, QuotaSnapshot { rows, ..Default::default() })).is_ok());
+        assert!(q.take_ready());
+        q.apply_profile(Ok(profile(true)));
+        assert_eq!(q.snapshot.rows[0], codex);
+        assert_eq!(q.due(now), [false, false, true, false]);
+        let Some((id, late, _)) = q.begin(now) else { panic!("new source blocked") };
+        q.apply_profile(Ok(profile(false)));
+        assert!(late.send((id, QuotaSnapshot::default())).is_err());
+        assert_eq!(q.snapshot.rows, [codex]);
+        assert!(q.begin(now).is_none());
+        assert!(q.begin(now + DEFAULT_COOLDOWN).is_some());
+    }
+
+    #[test]
+    fn changing_the_deepseek_key_invalidates_its_balance() {
+        let mut q = Quota::default();
+        let config = |key| Settings { enabled: [false, false, false, true], sealed: vec![key] };
+        q.apply_profile(Ok(config(1)));
+        Rc::make_mut(&mut q.snapshot).rows[0].balance = "42 CNY".into();
+        q.apply_profile(Ok(config(1)));
+        assert_eq!(q.snapshot.rows[0].balance, "42 CNY");
+        q.apply_profile(Ok(config(2)));
+        assert!(q.snapshot.rows[0].balance.is_empty());
+    }
+
     #[test]
     fn generation_cooldown_invalidation_and_release_work_safely() {
         use crate::render::ActiveModule::{Music, Quota as Page};
         let now = Instant::now();
         let mut q = Quota::default();
-        let Some((id, old)) = q.begin(now) else { panic!("missing first request") };
+        q.apply_profile(Ok(profile(false)));
+        let Some((id, old, _)) = q.begin(now) else { panic!("missing first request") };
         assert!(q.begin(now).is_none());
         crate::CONFIG.with(|s| s.borrow_mut().enable_quota = true);
         crate::MODULE.set(Page);
@@ -523,15 +589,15 @@ mod tests {
         crate::select_module(Page);
         let Some(mut q) = crate::QUOTA.take() else { panic!("quota engine dropped") };
         assert!(!q.snapshot().loading && old.send((id, QuotaSnapshot::default())).is_err());
-        q.invalidate_profile();
+        q.apply_profile(Ok(profile(false)));
         assert!(q.begin(now + DEFAULT_COOLDOWN - Duration::from_millis(1)).is_none());
-        let Some((current, tx)) = q.begin(now + DEFAULT_COOLDOWN) else { panic!("cooldown stuck") };
+        let Some((current, tx, _)) = q.begin(now + DEFAULT_COOLDOWN) else { panic!("cooldown stuck") };
         assert!(tx.send((id, QuotaSnapshot::default())).is_ok() && !q.take_ready());
-        let result = QuotaSnapshot { rows: vec![QuotaRow { id: 73, ..Default::default() }], ..Default::default() };
+        let result = QuotaSnapshot { rows: vec![QuotaRow { id: CODEX as u64, ..Default::default() }], ..Default::default() };
         assert!(tx.send((current, result)).is_ok() && q.take_ready());
-        assert_eq!((q.snapshot().rows[0].id, q.epoch()), (73, current));
+        assert_eq!((q.snapshot().rows[0].id, q.epoch()), (CODEX as u64, current));
         let later = now + DEFAULT_COOLDOWN * 2;
-        let Some((pending, late)) = q.begin(later) else { panic!("missing request before disable") };
+        let Some((pending, late, _)) = q.begin(later) else { panic!("missing request before disable") };
         let queued = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
         assert!(late.send((pending, queued)).is_ok());
         q.clear_and_shrink();
@@ -539,6 +605,7 @@ mod tests {
         assert_eq!(q.snapshot().rows.capacity(), 0);
         assert!(late.send((pending, QuotaSnapshot::default())).is_err());
         let mut replacement = Quota::default();
+        replacement.apply_profile(Ok(profile(false)));
         assert!(replacement.begin(later).is_none());
         assert!(replacement.begin(later + DEFAULT_COOLDOWN).is_some());
         let mut bytes = *b"temporary";
