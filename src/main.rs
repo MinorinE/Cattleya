@@ -357,11 +357,15 @@ unsafe fn receive_notification(event: notifications::Event) {
     let change = NOTIFICATIONS.with(|slot| {
         let mut state = slot.try_borrow_mut().ok()?;
         let engine = state.as_mut()?;
+        let before = engine.snapshot().rows.first().map(|r| r.id);
         if !engine.receive(event) { return None; }
-        let badge = if CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
+        // A database status change is not a new notification.
+        let snapshot = engine.snapshot();
+        let badge = if before != snapshot.rows.first().map(|r| r.id)
+            && CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
             && IsWindowVisible(hwnd).as_bool() && engine.session_unlocked()
         {
-            engine.snapshot().rows.first().map(render::island_badge)
+            snapshot.rows.first().map(render::island_badge)
         } else { None };
         Some(badge)
     });
@@ -397,7 +401,7 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
             v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation);
         let notification_options = |v: &config::Config|
-            (v.enable_notifications, v.notifications_show_body);
+            (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
         let reset_notifications = notification_options(&shown) != notification_options(c);
         let changed = flags(&shown) != flags(c) || reset_notifications;
         let closing = (shown.enable_notifications && reset_notifications)
@@ -412,7 +416,7 @@ unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
     if reset_notifications || !c.enable_notifications { stop_notifications(); }
     if closing { release_module_pixels(); }
     if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
-        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body);
+        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_wpn_db);
         NOTIFICATIONS.replace(Some(engine));
     }
     if c.enable_quota {
@@ -618,6 +622,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             {
                 warn("spectrum wake", redraw(hwnd));
             }
+            return LRESULT(0);
+        }
+        notifications::WM_WPN_READY => {
+            receive_notification(notifications::Event::Wpn(wparam.0));
             return LRESULT(0);
         }
         notifications::WM_NOTIFICATIONS_READY => {

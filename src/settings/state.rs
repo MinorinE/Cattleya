@@ -446,14 +446,15 @@ mod tests {
         u.set(EnableQuota, "true".into());
         assert_eq!(u.dirty(), 4);
         u.set(EnableNotifications, "true".into());
+        u.set(NotificationsWpnDb, "true".into());
         u.set(NotificationsShowBody, "true".into());
-        assert_eq!(u.dirty(), 6);
+        assert_eq!(u.dirty(), 7);
         assert!(u.preview_candidate(&saved, 96).is_none());
         u.set(Alpha, "0".into());
         let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };
         assert_eq!(shown.bg_alpha, 0);
         assert!(!shown.toolbox_enabled());
-        assert!(!shown.notifications_show_body);
+        assert!(!shown.notifications_show_body && !shown.notifications_wpn_db);
         assert_eq!(shown.clipboard_limit, 30);
 
         let active = u.draft.clone();

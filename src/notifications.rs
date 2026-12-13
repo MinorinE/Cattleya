@@ -1,5 +1,6 @@
-//! Opt-in taskbar attention and local reminders. This is not a Toast reader.
+//! Taskbar and local reminders; a separately opted-in, current-user Toast mirror.
 mod pipe;
+mod wpn_db;
 
 pub(crate) use pipe::cli;
 
@@ -28,6 +29,7 @@ use windows::{
 };
 
 pub(crate) const WM_NOTIFICATIONS_READY: u32 = WM_APP + 10;
+pub(crate) const WM_WPN_READY: u32 = WM_APP + 11;
 const LIMIT: usize = 30;
 const DEBOUNCE: Duration = Duration::from_secs(5);
 const CLASS: PCWSTR = w!("CattleyaAttentionWindow");
@@ -141,6 +143,7 @@ unsafe extern "system" fn hook_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) 
 
 pub(crate) enum Event {
     Pipe(usize),
+    Wpn(usize),
     Shell { hook: HWND, source: HWND, flash: bool },
 }
 
@@ -158,6 +161,7 @@ pub(crate) struct Entry {
 pub(crate) struct Snapshot {
     pub(crate) rows: Vec<Entry>,
     pub(crate) status: &'static str,
+    pub(crate) db_status: &'static str,
     pub(crate) revision: u64,
 }
 
@@ -165,6 +169,7 @@ pub(crate) struct Snapshot {
 pub(crate) struct Notifications {
     hook: Option<Hook>,
     pipe: Option<pipe::Server>,
+    database: Option<wpn_db::Reader>,
     session_window: Option<HWND>,
     show_body: bool,
     snapshot: Rc<Snapshot>,
@@ -172,20 +177,24 @@ pub(crate) struct Notifications {
 }
 
 impl Notifications {
-    pub(crate) fn start(hwnd: HWND, show_body: bool) -> Self {
+    pub(crate) fn start(hwnd: HWND, show_body: bool, read_db: bool) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
         let hook = Hook::install();
-        let pipe = pipe::Server::start(hwnd, NEXT.fetch_add(1, Ordering::Relaxed), show_body);
+        let generation = NEXT.fetch_add(1, Ordering::Relaxed);
+        let pipe = pipe::Server::start(hwnd, generation, show_body);
+        let database = if read_db { wpn_db::Reader::start(hwnd, generation, show_body) } else { None };
+        let db_status = if !read_db { "" } else if database.is_some() { "通知库启动中" } else { "通知库不可用" };
         let status = match (hook.is_some(), pipe.is_some()) {
             (true, true) => "任务栏 + 本机",
             (true, false) => "仅任务栏 · 推送不可用",
             (false, true) => "仅本机 · 闪烁不可用",
+            (false, false) if read_db => "闪烁/本机不可用",
             (false, false) => "提醒不可用",
         };
         let session_window = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
             .ok().map(|_| hwnd);
-        Self { hook, pipe, session_window, show_body, recent: Vec::new(),
-            snapshot: Rc::new(Snapshot { status, revision: 1, rows: Vec::new() }) }
+        Self { hook, pipe, database, session_window, show_body, recent: Vec::new(),
+            snapshot: Rc::new(Snapshot { status, db_status, revision: 1, rows: Vec::new() }) }
     }
 
     pub(crate) fn snapshot(&self) -> Rc<Snapshot> { self.snapshot.clone() }
@@ -210,6 +219,18 @@ impl Notifications {
 
     pub(crate) fn receive(&mut self, event: Event) -> bool {
         match event {
+            Event::Wpn(id) => {
+                let Some(update) = self.database.as_ref().and_then(|db| db.drain(id)) else { return false; };
+                if self.snapshot.db_status != update.status {
+                    let snapshot = Rc::make_mut(&mut self.snapshot);
+                    snapshot.db_status = update.status;
+                    snapshot.revision = snapshot.revision.wrapping_add(1);
+                } else if update.rows.is_empty() { return false; }
+                for row in update.rows {
+                    self.push(format!("系统 · {}", row.app), row.body, None);
+                }
+                true
+            }
             Event::Pipe(id) => {
                 let Some(server) = &self.pipe else { return false; };
                 let rows = server.drain(id);
@@ -287,24 +308,28 @@ impl Notifications {
 
     pub(crate) fn clear(&mut self) {
         self.recent = Vec::new();
-        self.snapshot = Rc::new(Snapshot { status: self.snapshot.status, rows: Vec::new(),
+        if let Some(db) = &self.database { db.clear_pending(); }
+        self.snapshot = Rc::new(Snapshot { status: self.snapshot.status, db_status: self.snapshot.db_status, rows: Vec::new(),
             revision: self.snapshot.revision.wrapping_add(1) });
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {
         self.hook = None;
+        self.database = None;
         self.pipe = None;
         if let Some(hwnd) = self.session_window.take() {
             unsafe { let _ = WTSUnRegisterSessionNotification(hwnd); }
         }
         self.clear();
-        Rc::make_mut(&mut self.snapshot).status = "";
+        let snapshot = Rc::make_mut(&mut self.snapshot);
+        snapshot.status = "";
+        snapshot.db_status = "";
     }
 }
 
 impl Drop for Notifications {
     fn drop(&mut self) {
-        if self.hook.is_some() || self.pipe.is_some() || self.session_window.is_some() {
+        if self.hook.is_some() || self.pipe.is_some() || self.database.is_some() || self.session_window.is_some() {
             self.clear_and_shrink();
         }
     }
@@ -383,6 +408,7 @@ mod tests {
             n.push("app".into(), Some("preview".into()), Some(key(4)));
             n.clear_and_shrink();
             assert!(!n.receive(Event::Pipe(1)));
+            assert!(!n.receive(Event::Wpn(1)));
             assert_eq!(n.snapshot.rows.capacity(), 0);
             assert_eq!(n.recent.capacity(), 0);
         }

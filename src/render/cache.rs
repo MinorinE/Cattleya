@@ -38,6 +38,7 @@ struct AppearanceKey {
     enable_clipboard: bool,
     enable_quota: bool,
     enable_notifications: bool,
+    notifications_wpn_db: bool,
     notifications_show_body: bool,
     enable_lyrics: bool,
     lyrics_translation: bool,
@@ -66,6 +67,7 @@ impl AppearanceKey {
             enable_clipboard: c.enable_clipboard,
             enable_quota: c.enable_quota,
             enable_notifications: c.enable_notifications,
+            notifications_wpn_db: c.notifications_wpn_db,
             notifications_show_body: c.notifications_show_body,
             enable_lyrics: c.enable_lyrics,
             lyrics_translation: c.lyrics_translation,
@@ -378,7 +380,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 22] = [
+        let edits: [fn(&mut Config); 23] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -390,6 +392,7 @@ mod tests {
             |c| c.enable_clipboard = !c.enable_clipboard,
             |c| c.enable_quota = !c.enable_quota,
             |c| c.enable_notifications = !c.enable_notifications,
+            |c| c.notifications_wpn_db = !c.notifications_wpn_db,
             |c| c.notifications_show_body = !c.notifications_show_body,
             |c| c.enable_lyrics = !c.enable_lyrics,
             |c| c.lyrics_translation = !c.lyrics_translation,

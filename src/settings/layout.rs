@@ -176,7 +176,7 @@ impl Ui {
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
             let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::EnableQuota
-                | Key::EnableNotifications | Key::NotificationsShowBody)
+                | Key::EnableNotifications | Key::NotificationsWpnDb | Key::NotificationsShowBody)
                 || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;
@@ -195,7 +195,7 @@ impl Ui {
                 Switch => 32.,
             };
             let mut metrics = row_layout(width, min);
-            if row.key == Key::NeteaseCdpPort {
+            if matches!(row.key, Key::NeteaseCdpPort | Key::NotificationsWpnDb) {
                 metrics.label_width = 208.;
                 metrics.stacked = width < metrics.label_width + min;
                 metrics.control_width = if metrics.stacked { width } else { width - metrics.label_width };

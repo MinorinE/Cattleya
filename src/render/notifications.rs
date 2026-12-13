@@ -160,7 +160,9 @@ impl Cache {
         surf.set_clip(g.body);
         surf.set_opacity(opacity * detail_alpha(a.deep_t));
         let status = view.notifications.map_or("正在启动", |n| n.status);
-        let heading = if status.is_empty() { "通知".to_owned() } else { format!("通知 · {status}") };
+        let db = view.notifications.map_or("", |n| n.db_status);
+        let heading = if !db.is_empty() { format!("通知 · {db} · {status}") }
+            else if status.is_empty() { "通知".to_owned() } else { format!("通知 · {status}") };
         text(surf, &heading, g.heading, if g.deep { 13.0 } else { 11.0 }, false, t.mut_fg)?;
         if let Some(r) = g.clear_all {
             surf.fill_rounded_rect(r, 13.0 * s, t.ac, if hot(ClearAll) { 0.20 } else { 0.095 });

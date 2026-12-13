@@ -58,6 +58,7 @@ settings![
     (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.)),
     (EnableQuota, "Agent 额度", 2, Switch),
     (EnableNotifications, "闪烁与本机提醒", 2, Switch),
+    (NotificationsWpnDb, "读取 Windows 通知库（实验）", 2, Switch),
     (NotificationsShowBody, "显示提醒详情", 2, Switch),
     (EnableLyrics, "同步歌词", 2, Switch),
     (LyricsInIsland, "灵动岛歌词", 2, Switch),
@@ -135,6 +136,7 @@ impl Key {
             EnableClipboard => c.enable_clipboard.to_string(),
             EnableQuota => c.enable_quota.to_string(),
             EnableNotifications => c.enable_notifications.to_string(),
+            NotificationsWpnDb => c.notifications_wpn_db.to_string(),
             NotificationsShowBody => c.notifications_show_body.to_string(),
             EnableLyrics => c.enable_lyrics.to_string(),
             LyricsInIsland => c.lyrics_in_island.to_string(),
@@ -335,6 +337,7 @@ impl Key {
             EnableClipboard => c.enable_clipboard = v.parse().map_err(|_| bad())?,
             EnableQuota => c.enable_quota = v.parse().map_err(|_| bad())?,
             EnableNotifications => c.enable_notifications = v.parse().map_err(|_| bad())?,
+            NotificationsWpnDb => c.notifications_wpn_db = v.parse().map_err(|_| bad())?,
             NotificationsShowBody => c.notifications_show_body = v.parse().map_err(|_| bad())?,
             EnableLyrics => c.enable_lyrics = v.parse().map_err(|_| bad())?,
             LyricsInIsland => c.lyrics_in_island = v.parse().map_err(|_| bad())?,
@@ -357,7 +360,7 @@ impl Key {
             DurationSec => !c.peek_on_track_change,
             LyricsInIsland | LyricsTranslation => !c.enable_lyrics,
             ClipboardLimit => !c.enable_clipboard,
-            NotificationsShowBody => !c.enable_notifications,
+            NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
             _ => false,
@@ -375,8 +378,8 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 51);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 31);
+        assert_eq!(ROWS.len(), 52);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 32);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
@@ -386,7 +389,8 @@ mod tests {
         let mut draft = Config::default();
         let mut saved = draft.clone();
         assert!(NotificationsShowBody.dim(&draft));
-        for key in [EnableNotifications, NotificationsShowBody] {
+        assert!(NotificationsWpnDb.dim(&draft));
+        for key in [EnableNotifications, NotificationsWpnDb, NotificationsShowBody] {
             assert!(!key.dim(&draft));
             assert!(key.assign(&mut draft, "yes").is_err());
             assert_eq!(key.value(&draft), "false");
@@ -396,6 +400,7 @@ mod tests {
         }
         assert!(EnableNotifications.assign(&mut saved, "false").is_ok());
         assert!(NotificationsShowBody.dim(&saved));
+        assert!(NotificationsWpnDb.dim(&saved));
         assert!(!saved.toolbox_enabled());
     }
 
@@ -569,6 +574,7 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         EnableClipboard => dst.enable_clipboard = src.enable_clipboard,
         EnableQuota => dst.enable_quota = src.enable_quota,
         EnableNotifications => dst.enable_notifications = src.enable_notifications,
+        NotificationsWpnDb => dst.notifications_wpn_db = src.notifications_wpn_db,
         NotificationsShowBody => dst.notifications_show_body = src.notifications_show_body,
         EnableLyrics => dst.enable_lyrics = src.enable_lyrics,
         LyricsInIsland => dst.lyrics_in_island = src.lyrics_in_island,
