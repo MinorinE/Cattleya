@@ -611,15 +611,16 @@ mod tests {
         let sql = Sqlite::load().ok_or("winsqlite3")?;
         let db = tmp.create(&sql);
         exec(&sql, &db, "PRAGMA journal_mode=WAL");
+        exec(&sql, &db, "INSERT INTO Notification VALUES(2,1,101,'toast','<text>old</text>')");
         let fp = probe_files(&tmp.0)?;
         let mut base = Baseline::default();
         assert!(sql.read(&tmp.0, fp.file, &mut base, true)?.is_empty());
-        exec(&sql, &db, "INSERT INTO Notification VALUES(2,1,101,'ToAsT','<toast><text>测试 &amp; OK</text></toast>')");
+        exec(&sql, &db, "INSERT INTO Notification VALUES(3,1,102,'ToAsT','<toast><text>测试 &amp; OK</text></toast>')");
         let rows = sql.read(&tmp.0, fp.file, &mut base, true)?;
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].app, "Demo");
         assert_eq!(rows[0].body.as_deref(), Some("测试 & OK"));
-        exec(&sql, &db, "INSERT INTO Notification VALUES(3,1,102,'TOAST','<text>private</text>')");
+        exec(&sql, &db, "INSERT INTO Notification VALUES(4,1,103,'TOAST','<text>private</text>')");
         let private = sql.read(&tmp.0, fp.file, &mut base, false)?;
         assert_eq!(private.len(), 1);
         assert!(private[0].body.is_none());
