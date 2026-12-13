@@ -410,7 +410,7 @@ mod tests {
         let mut n = Notifications::default();
         for _ in 0..3 {
             n.repeated(key(4), Instant::now());
-            n.push("app".into(), Some("preview".into()), Some(key(4)));
+            n.push("app".into(), Some("preview".into()), Some(Target::Flash(key(4))));
             n.clear_and_shrink();
             assert!(!n.receive(Event::Pipe(1)));
             assert!(!n.receive(Event::Wpn(1)));
