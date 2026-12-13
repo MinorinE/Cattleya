@@ -4,13 +4,17 @@ mod card;
 mod cover;
 mod layout;
 mod mini;
+mod modules;
+mod notifications;
 mod portrait;
+mod quota;
 mod surface;
 mod text;
 mod theme;
 
-use crate::config::{CardStyle, Config};
+use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
+use crate::lyrics::Caption;
 use std::time::Instant;
 use windows::core::{w, Error, Result, PCWSTR};
 use windows::Win32::Foundation::{BOOL, E_FAIL, HWND, RPC_E_CHANGED_MODE};
@@ -18,21 +22,29 @@ use windows::Win32::Graphics::DirectWrite::{DWriteCreateFactory, IDWriteFactory2
 use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED};
 
 use self::animation::Animation;
-use self::cache::StaticBase;
+use self::cache::{ListKey, StaticBase};
 use self::cover::{CoverFade, CoverId};
 use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
 use self::theme::ThemeAnimator;
 
-pub(crate) use self::animation::{shape_ease, Pace, Spring};
+pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
+pub(crate) use self::modules::{ModuleHit, ModuleLayout, ModuleView};
+pub(crate) use self::notifications::{island_badge, NotificationHit, NotificationLayout};
+pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
-    card_rect, card_size_within_budget, contains, effective_scale, hit_test, in_resize_grip, island_effective_scale,
-    mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
+    anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
+    hit_test, in_resize_grip, island_effective_scale,
+    mini_base_width, physical_size, progress_rect, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
 pub(crate) use self::theme::{contrast_ratio, ThemePalette};
+
+pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32) -> f32 {
+    layout::content_rect(c, card_rect_at(c, morph, depth, scale), scale).top
+}
 
 struct Apartment(bool);
 impl Apartment {
@@ -72,7 +84,14 @@ struct ArtistMask {
 
 #[derive(Default)]
 struct Cache {
+    module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
+    quota_masks: quota::QuotaMasks,
+    caption: Option<Caption>,
+    caption_start: Option<Instant>,
+    caption_alpha: f32,
+    lyric_masks: [Option<(f32, f32, GlyphMask)>; 3],
     island_title: Option<(String, f32, f32, GlyphMask)>,
+    island_artist: Option<(String, f32, f32, GlyphMask)>,
     title: Option<TitleMask>,
     artist: Option<ArtistMask>,
     cover_id: Option<CoverId>,
@@ -82,17 +101,41 @@ struct Cache {
     previous_click: Option<Instant>,
     ambient: Option<ThemePalette>,
     static_base: Option<StaticBase>,
+    list_key: Option<ListKey>,
 }
 
 impl Cache {
+    fn update_caption(&mut self, caption: Option<Caption>, now: Instant) -> bool {
+        if self.caption != caption {
+            self.caption = caption;
+            self.caption_start = matches!(self.caption, Some(Caption::Line { .. })).then_some(now);
+            self.lyric_masks = Default::default();
+            self.island_title = None;
+            self.clear_static_base();
+        }
+        let Some(start) = self.caption_start else {
+            self.caption_alpha = 1.0;
+            return false;
+        };
+        let phase = now.saturating_duration_since(start).as_secs_f32() / 0.140;
+        self.caption_alpha = layout::smooth(phase);
+        if phase >= 1.0 { self.caption_start = None; }
+        self.caption_start.is_some()
+    }
+
     fn clear_text(&mut self) {
+        self.lyric_masks = Default::default();
+        self.module_labels = Default::default();
+        self.quota_masks = Default::default();
         self.title = None;
         self.island_title = None;
+        self.island_artist = None;
         self.artist = None;
     }
 
     fn clear_static_base(&mut self) {
         self.static_base = None;
+        self.list_key = None;
     }
 }
 
@@ -103,6 +146,7 @@ pub(crate) struct Renderer {
     mini_stamp: Option<mini::Stamp>,
     handoff: animation::Handoff,
     morph: Spring,
+    depth: animation::Depth,
     theme: ThemeAnimator,
     cache: Cache,
     dib: Option<Dib>,
@@ -137,6 +181,7 @@ impl Renderer {
             mini_stamp: None,
             handoff: animation::Handoff::fixed(initial == 1.0, Instant::now()),
             morph: Spring::fixed(initial, Instant::now()),
+            depth: animation::Depth::new(Instant::now()),
             theme: ThemeAnimator::new(),
             cache: Cache::default(),
             dib: None,
@@ -154,14 +199,29 @@ impl Renderer {
         self.morph.value
     }
 
+    pub(crate) fn input_colors(&self) -> (u32, u32) {
+        ModuleLayout::input_colors(&self.theme.tokens())
+    }
+
+    pub(crate) fn deep_t(&self) -> f32 {
+        self.depth.deep_t
+    }
+
     pub(crate) fn reset_morph(&mut self, expanded: bool) {
-        self.handoff = animation::Handoff::fixed(expanded, Instant::now());
-        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, Instant::now());
+        let now = Instant::now();
+        self.handoff = animation::Handoff::fixed(expanded, now);
+        self.morph = Spring::fixed(if expanded { 1.0 } else { 0.0 }, now);
+        self.depth = animation::Depth::new(now);
+        self.animation.deep_t = 0.0;
         self.cache.clear_static_base();
     }
 
     pub(crate) fn writer(&self) -> &IDWriteFactory2 {
         &self.write
+    }
+
+    pub(crate) unsafe fn cjk_missing(&self, requested: &str) -> Result<bool> {
+        self.catalog.cjk_missing(requested)
     }
 
     pub(crate) unsafe fn resolve_font_family(&self, requested: &str) -> Result<(String, bool)> {
@@ -183,12 +243,99 @@ impl Renderer {
         self.clear_static_cache();
     }
 
+    pub(crate) fn music_tap(&mut self, hit: Option<ControlHit>, now: Instant) {
+        match hit {
+            Some(ControlHit::Favorite) => self.animation.favorite_tap.press(now),
+            Some(ControlHit::Playback(ControlButton::Order)) => self.animation.order_tap.press(now),
+            None => {
+                self.animation.favorite_tap.release(now);
+                self.animation.order_tap.release(now);
+            }
+            _ => {}
+        }
+    }
+
+    // Only the low-rate progress timer uses this gate. Configuration, pointer,
+    // spectrum and media changes still invalidate the card immediately.
+    pub(crate) fn progress_due(&self, c: &Config, dpi: u32, m: &MediaSnapshot, now: Instant) -> bool {
+        let Some(next) = m.timeline.and_then(|t| t.progress_at(now, m.advancing())) else { return true };
+        if next >= 1.0 || !m.advancing() { return true; }
+        let old = self.animation.progress;
+        let width = if self.morph.value == 0.0 {
+            let scale = effective_scale(c, dpi);
+            if c.dock_mode.is_mini() {
+                return self.mini.ring_moved(next, scale * layout::mini_scale_ratio(c));
+            }
+            let r = card_rect_at(c, 0.0, 0.0, scale);
+            (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * 0.5
+        } else {
+            if self.depth.deep_t == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
+                return true;
+            }
+            progress_rect(c, dpi, 1.0, self.depth.deep_t, ActiveModule::Music)
+                .map_or(0.0, |r| (r.right - r.left) as f32)
+        };
+        (old * width).round() != (next * width).round()
+    }
+
     pub(crate) fn record_navigation(&mut self, previous: bool) {
         self.cache.previous_click = previous.then(Instant::now);
     }
 
     pub fn clear_static_cache(&mut self) {
         self.cache.clear_static_base();
+    }
+
+    // Drop the old DIB before allocating its compact replacement, even when
+    // fullscreen suppression will defer the next paint.
+    pub(crate) fn release_modules(&mut self) {
+        self.dib = None;
+        self.mini_stamp = None;
+        self.cache.update_caption(None, Instant::now());
+        self.cache.clear_text();
+        self.clear_static_cache();
+    }
+
+    unsafe fn ensure_canvas(&mut self, size: windows::Win32::Foundation::SIZE) -> Result<bool> {
+        if self.dib.as_ref().map(|d| d.size) == Some(size) { return Ok(false); }
+        let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
+        self.clear_static_cache();
+        self.dib = Some(next);
+        Ok(true)
+    }
+
+    fn advance_levels(&mut self, dock: DockMode, expanded: bool, deep: bool, now: Instant) -> bool {
+        // Sample the outgoing axis first. A reversed handoff can still have
+        // shape == 1 on the previous frame, even while it is closing.
+        let wants_deep = expanded && deep;
+        let closing = !wants_deep && self.depth.update(false, now);
+        let open = expanded || closing;
+        // Switching dock families on release must begin at the level that
+        // was actually painted, not a stale spring from a previous dock.
+        let was_mini = self.animation.layers.take().is_some();
+        if dock.is_mini() && !was_mini {
+            self.handoff = animation::Handoff::fixed(self.morph.value == 1.0, now);
+        } else if !dock.is_mini() && was_mini {
+            self.morph = Spring::fixed(self.morph.value, now);
+        }
+        let shape_moving = if dock.is_mini() {
+            let (layers, active) = self.handoff.update(open, now);
+            self.animation.layers = Some(layers);
+            self.morph.value = layers.shape;
+            active
+        } else if dock.is_free() {
+            self.morph = Spring::fixed(1.0, now);
+            false
+        } else {
+            self.morph.update(
+                if open { 1.0 } else { 0.0 },
+                if open { 24.0 } else { 18.0 },
+                now,
+            )
+        };
+        let opening = wants_deep && self.depth.update(self.morph.value == 1.0, now);
+        self.animation.deep_t = self.depth.deep_t;
+        shape_moving || opening || closing
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -198,53 +345,66 @@ impl Renderer {
         c: &Config,
         dpi: u32,
         media: Option<&MediaSnapshot>,
+        caption: Option<Caption>,
         expanded: bool,
+        deep: bool,
+        module: ActiveModule,
+        view: ModuleView<'_>,
         hovered: Option<ControlButton>,
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
         let now = Instant::now();
         let old_morph = self.morph.value;
-        self.cache.update_cover(media, c.cover_transition, !self.suspended, now);
+        let old_depth = self.depth.deep_t;
+        let moving = self.advance_levels(c.dock_mode, expanded, deep, now);
+        let caption_fading = self.cache.update_caption(caption, now);
+        self.animation.module = module.resolve(c);
+        let music = self.animation.module == ActiveModule::Music;
+        self.cache.update_cover(media, c.cover_transition, !self.suspended && (music || old_morph < 1.0), now);
         self.suspended = false;
         let cover_moving = self.cache.advance_cover(now);
         let target = self.cache.target_theme(c);
         let theme_moving = self.theme.update(target, now);
         let tokens = self.theme.tokens();
-        self.animation.layers = None;
-        let moving = if c.dock_mode.is_mini() {
-            let (layers, active) = self.handoff.update(expanded, now);
-            self.animation.layers = Some(layers);
-            self.morph.value = layers.shape;
-            active
-        } else if c.dock_mode.is_free() {
-            self.morph = Spring::fixed(1.0, now);
-            false
-        } else {
-            self.morph.update(
-                if expanded { 1.0 } else { 0.0 },
-                if expanded { 24.0 } else { 18.0 },
-                now,
-            )
-        };
         let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
-        let pace = if folded {
+        let pace = if c.dock_mode == DockMode::Strip && self.morph.value == 0.0 && !moving {
+            self.animation.reset_text();
+            self.mini.stop(now);
+            let (progress, pace) = mini::strip_sample(media, now);
+            self.animation.progress = progress;
+            if theme_moving { Pace::High } else { pace }
+        } else if folded {
             self.animation.reset_text();
             let pace = self.mini.update(c, media, now);
             if theme_moving || cover_moving { Pace::Mini } else { pace }
+        } else if !music && self.morph.value == 1.0 {
+            // A hidden spectrum, progress track or cover must not run the frame clock.
+            self.mini.stop(now);
+            self.animation.reset_text();
+            self.cache.fade = None;
+            if moving || theme_moving { Pace::High } else { Pace::Idle }
         } else {
             self.mini.stop(now);
             let (tween, steady) = self.animation.update(c, media, self.morph.value, hovered, pressed);
-            if moving || tween || theme_moving || cover_moving {
+            if let Some(progress) = crate::interaction::seek_preview(media) {
+                self.animation.progress = progress;
+            }
+            if moving || tween || theme_moving || cover_moving || caption_fading {
                 Pace::High
             } else if steady {
                 Pace::Steady
+            } else if self.morph.value == 1.0 && (c.progress_enabled || self.depth.deep_t == 1.0)
+                && media.is_some_and(MediaSnapshot::advancing) && self.animation.progress < 1.0
+                && crate::interaction::seek_preview(media).is_none() {
+                // The deep clock stays visible even when the track is disabled.
+                Pace::Progress
             } else {
                 Pace::Idle
             }
         };
         self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
         let steady_media = media.filter(|_| {
-            pace == Pace::Steady
+            music && matches!(pace, Pace::Steady | Pace::Progress)
                 && self.animation.playing
                 && hovered.is_none()
                 && pressed.is_none()
@@ -259,22 +419,18 @@ impl Renderer {
                         == if c.spectrum_enabled { 1.0 } else { 0.0 })
         });
         if steady_media.is_none() {
-            self.clear_static_cache();
+            self.cache.static_base = None;
         }
 
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
-        let stamp = (folded && !cover_moving && !theme_moving).then(|| {
+        let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.deep_t, now);
+        let stamp = (folded && landing.is_none() && !cover_moving && !theme_moving).then(|| {
             mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame())
         });
         let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
             .and_then(|(old, next)| next.damage(&old, c));
-        if self.dib.as_ref().map(|d| d.size) != Some(size) {
-            let next = Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)?;
-            self.clear_static_cache();
-            self.dib = Some(next);
-            damage = None;
-        }
+        if self.ensure_canvas(size)? { damage = None; }
         if damage.is_some_and(|areas| areas.iter().all(Option::is_none)) {
             self.mini_stamp = stamp;
             return Ok(pace);
@@ -288,6 +444,13 @@ impl Renderer {
             c,
             scale,
         )?;
+        let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
+            && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.deep_t)
+            .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
+        if list_key.is_some() && list_key == self.cache.list_key {
+            return Ok(pace);
+        }
+        self.cache.list_key = None;
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
@@ -296,7 +459,7 @@ impl Renderer {
                 let mut surf = Surface::new(dib);
                 surf.restrict_to(area);
                 self.cache.draw(&mut surf, c, &tokens, media, fonts, scale, &self.animation,
-                    self.morph.value, &self.write, None)?;
+                    self.morph.value, &self.write, view)?;
             }
         } else {
             let mut surf = Surface::new(dib);
@@ -323,17 +486,269 @@ impl Renderer {
                     &self.animation,
                     self.morph.value,
                     &self.write,
-                    None,
+                    view,
                 )?;
             }
         }
-        let origin = if c.dock_mode.is_mini() && self.morph.value != old_morph
+        let origin = if landing.is_some() {
+            landing
+        } else if (self.morph.value != old_morph || self.depth.deep_t != old_depth)
             && !crate::interaction::is_dragging() {
-            Some(crate::interaction::mini_frame_origin(hwnd, c, dpi, self.morph.value)?)
+            Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.deep_t)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, 255, origin.as_ref())?;
+        self.cache.list_key = list_key;
         self.mini_stamp = stamp;
         Ok(pace)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn folded_notification_uses_one_line_and_restores_media_on_the_same_canvas() -> Result<()> {
+        let mut r = unsafe { Renderer::new(0.0)? };
+        let mut c = Config { enable_notifications: true, ..Default::default() };
+        let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
+        let s = effective_scale(&c, 96);
+        for dock in [DockMode::Island, DockMode::IslandTop] {
+            c.dock_mode = dock;
+            unsafe {
+                r.ensure_canvas(physical_size(&c, s))?;
+                ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+            }
+            for badge in [Some("2 条 · Mail"), None] {
+                let view = ModuleView { notification_badge: badge, ..Default::default() };
+                unsafe {
+                    let mut surf = Surface::new(r.dib.as_mut().ok_or(E_FAIL)?);
+                    r.cache.draw(&mut surf, &c, &ThemePalette::preset(c.theme), Some(media),
+                        r.fonts.as_ref().ok_or(E_FAIL)?, s, &r.animation, 0.0, &r.write, view)?;
+                }
+                let expected = badge.unwrap_or(&media.title);
+                assert!(r.cache.island_title.as_ref().is_some_and(|v| v.0 == expected));
+                if badge.is_some() { assert!(r.cache.island_artist.is_none()); }
+            }
+            let large = physical_size(&c, s);
+            r.release_modules();
+            assert!(r.dib.is_none() && r.cache.island_title.is_none());
+            let compact = Config { enable_notifications: false, ..c.clone() };
+            assert!(physical_size(&compact, s).cy < large.cy);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn island_caption_fades_then_restores_the_title_and_releases_the_large_canvas() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(0.0)? };
+        let mut c = Config { dock_mode: DockMode::Island, enable_lyrics: true, ..Config::default() };
+        let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
+        let s = effective_scale(&c, 120);
+        let large = physical_size(&c, s);
+        unsafe {
+            assert!(r.ensure_canvas(large)?);
+            ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+        }
+        let draw = |r: &mut Renderer, c: &Config, level: f32| -> Result<Vec<u32>> {
+            let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
+            let mut surface = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
+            r.animation.deep_t = level;
+            unsafe {
+                r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
+                    s, &r.animation, level, &r.write, ModuleView::default())?;
+            }
+            Ok(surface.pixels().to_vec())
+        };
+        let line = Some(Caption::Line {
+            line: crate::lyrics::LyricLine {
+                at_ms: 1200, text: "One voice".into(), translation: Some("Translated line".into()),
+            },
+            next: Some("Next verse".into()),
+        });
+        let at = Instant::now();
+        for mode in [DockMode::Island, DockMode::IslandTop] {
+            c.dock_mode = mode;
+            let title = draw(&mut r, &c, 0.0)?;
+            assert!(r.cache.island_title.as_ref().is_some_and(|x| x.0 == media.title));
+            assert!(r.cache.update_caption(line.clone(), at));
+            assert_eq!(r.cache.caption_alpha, 0.0);
+            assert!(r.cache.update_caption(line.clone(), at + Duration::from_millis(70)));
+            assert!((r.cache.caption_alpha - 0.5).abs() < 0.001);
+            let half = draw(&mut r, &c, 0.0)?;
+            assert!(!r.cache.update_caption(line.clone(), at + Duration::from_millis(140)));
+            let full = draw(&mut r, &c, 0.0)?;
+            assert!(full != half && full != title && r.cache.island_artist.is_none());
+            assert!(!r.cache.update_caption(None, at));
+            assert!(draw(&mut r, &c, 0.0)? == title);
+        }
+        let no_lyrics = draw(&mut r, &c, 1.0)?;
+        assert!(!r.cache.update_caption(Some(Caption::Notice("Checking lyrics")), at));
+        assert!(draw(&mut r, &c, 1.0)? != no_lyrics);
+        assert!(r.cache.lyric_masks[0].is_some() && r.cache.lyric_masks[1].is_none());
+        r.cache.update_caption(line.clone(), at);
+        r.cache.update_caption(line, at + Duration::from_millis(140));
+        let bilingual = draw(&mut r, &c, 1.0)?;
+        assert!(r.cache.lyric_masks.iter().all(Option::is_some));
+        c.lyrics_translation = false;
+        assert!(draw(&mut r, &c, 1.0)? != bilingual);
+        c.enable_lyrics = false;
+        r.release_modules();
+        assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());
+        assert!(r.cache.caption.is_none() && r.cache.lyric_masks.iter().all(Option::is_none));
+        let small = physical_size(&c, s);
+        assert!(small.cx * small.cy < large.cx * large.cy);
+        unsafe {
+            assert!(r.ensure_canvas(small)?);
+            let pixels = r.dib.as_mut().ok_or(E_FAIL)?.as_slice_mut();
+            assert_eq!(pixels.len(), (small.cx * small.cy) as usize);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn reversing_an_outgoing_handoff_never_runs_both_geometry_axes() -> Result<()> {
+        use std::time::Duration;
+        let mut renderer = unsafe { Renderer::new(1.0)? };
+        for dock in [DockMode::MiniLeft, DockMode::Island, DockMode::Strip] {
+            renderer.reset_morph(true);
+            let start = Instant::now();
+            let at = |ms| start + Duration::from_millis(ms);
+            assert!(renderer.advance_levels(dock, false, false, at(0)));
+            // Reverse after a gap between frames, with the previous shape still at L2.
+            assert!(renderer.advance_levels(dock, true, true, at(150)));
+            assert!(renderer.advance_levels(dock, true, true, at(156)));
+            assert!(renderer.morph() < 1.0);
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(renderer.advance_levels(dock, true, true, at(600)));
+            assert_eq!(renderer.morph(), 1.0);
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(renderer.advance_levels(dock, false, false, at(730)));
+            assert_eq!(renderer.morph(), 1.0);
+            assert!(renderer.deep_t() > 0.0 && renderer.deep_t() < 1.0);
+            assert!(renderer.advance_levels(dock, false, false, at(860)));
+            assert_eq!(renderer.deep_t(), 0.0);
+            assert!(!renderer.advance_levels(dock, false, false, at(1460)));
+            assert_eq!(renderer.morph(), 0.0);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn progress_timer_skips_subpixel_frames_but_not_deep_clock_changes() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(1.0)? };
+        let c = Config { progress_enabled: true, ..Config::default() };
+        let mut media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?.clone();
+        let now = Instant::now();
+        media.status = "Playing";
+        media.timeline = Some(crate::smtc::TimelineSnapshot {
+            track_id: 1, frozen: false, start_ms: 0, end_ms: 3_600_000, position_ms: 0, captured_at: now,
+        });
+        assert!(!r.progress_due(&c, 96, &media, now + Duration::from_millis(250)));
+        assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(80)));
+        r.depth.deep_t = 1.0;
+        assert!(r.progress_due(&c, 96, &media, now + Duration::from_secs(1)));
+        Ok(())
+    }
+
+    #[test]
+    fn music_taps_only_move_the_clicked_icon_and_restore_l2_and_l3_pixels() -> Result<()> {
+        use std::time::Duration;
+        let mut r = unsafe { Renderer::new(1.0)? };
+        // The preview has a track but no repeat/shuffle capability.
+        let media = crate::settings::media_for_card(None, true);
+        assert!(media.is_some_and(|m| m.order.next().is_none()));
+        for card_style in CardStyle::ALL {
+            let c = Config { card_style, dock_mode: DockMode::Island, enable_todo: true, ..Default::default() };
+            let tokens = ThemePalette::preset(c.theme);
+            let s = effective_scale(&c, 120);
+            let size = physical_size(&c, s);
+            let mut dib = unsafe { Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)? };
+            unsafe {
+                ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+            }
+            let mut draw = |r: &mut Renderer, liked: Option<bool>| -> Result<Vec<u32>> {
+                let mut shown = media.ok_or(E_FAIL)?.clone();
+                shown.liked = liked;
+                let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
+                let mut surf = unsafe { Surface::new(&mut dib) };
+                unsafe {
+                    r.cache.draw(&mut surf, &c, &tokens, Some(&shown), fonts, s, &r.animation,
+                        1.0, &r.write, ModuleView::default())?;
+                }
+                Ok(surf.pixels().to_vec())
+            };
+            for depth in [0.0, 1.0] {
+                r.animation.deep_t = depth;
+                let rest = draw(&mut r, None)?;
+                assert!(draw(&mut r, Some(false))? == rest);
+                let filled = draw(&mut r, Some(true))?;
+                assert!(filled != rest);
+                for (i, (old, new)) in rest.iter().zip(&filled).enumerate() {
+                    if old == new { continue; }
+                    let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
+                    assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(ControlHit::Favorite));
+                }
+                for hit in [ControlHit::Favorite, ControlHit::Playback(ControlButton::Order)] {
+                    let now = Instant::now();
+                    r.music_tap(Some(hit), now);
+                    r.music_tap(None, now + Duration::from_millis(12));
+                    assert!(r.animation.advance_taps(now + Duration::from_millis(52)));
+                    let pressed = draw(&mut r, None)?;
+                    assert!(pressed != rest);
+                    for (i, (old, new)) in rest.iter().zip(&pressed).enumerate() {
+                        if old == new { continue; }
+                        let (x, y) = (i as i32 % size.cx, i as i32 / size.cx);
+                        assert_eq!(hit_test(&c, 120, 1.0, depth, ActiveModule::Music, x, y), Some(hit));
+                    }
+                    assert!(!r.animation.advance_taps(now + Duration::from_millis(220)));
+                    assert!(draw(&mut r, None)? == rest);
+                    assert_eq!(r.animation.order, None);
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn switching_modules_clears_cover_and_shrinking_clears_canvas() -> Result<()> {
+        use ActiveModule::*;
+        const PIXEL: u32 = 0xffc81374;
+        let mut renderer = unsafe { Renderer::new(1.0)? };
+        renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] });
+        for card_style in CardStyle::ALL {
+            let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
+                enable_todo: true, enable_clipboard: true, enable_quota: true, enable_notifications: true,
+                ..Default::default() };
+            let tokens = ThemePalette::preset(c.theme);
+            let s = effective_scale(&c, 120);
+            let size = physical_size(&c, s);
+            let mut dib = unsafe { Dib::new_with_budget(size, MAX_CARD_DIB_BYTES)? };
+            let mut surf = unsafe { Surface::new(&mut dib) };
+            unsafe {
+                ensure_fonts_for(&renderer.write, &renderer.catalog, renderer.icon_family,
+                    &mut renderer.fonts, &mut renderer.cache, &c, s)?;
+            }
+            let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
+            for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5),
+                (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0), (Music, 0.0)] {
+                renderer.animation.module = module;
+                renderer.animation.deep_t = deep_t;
+                unsafe {
+                    renderer.cache.draw(&mut surf, &c, &tokens, None, fonts, s,
+                        &renderer.animation, 1.0, &renderer.write, ModuleView::default())?;
+                }
+                assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
+                let card = card_rect_at(&c, 1.0, deep_t, s);
+                for (y, row) in surf.pixels().chunks_exact(size.cx as usize).enumerate() {
+                    let end = if y < card.bottom as usize { card.right as usize } else { 0 };
+                    assert!(row[end..].iter().all(|&pixel| pixel == 0));
+                }
+            }
+        }
+        Ok(())
     }
 }

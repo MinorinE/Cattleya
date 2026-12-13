@@ -1,15 +1,16 @@
 use super::animation::Animation;
-use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic, horizontal_progress_bounds};
+use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
 use super::cover::CoverId;
-use super::layout::{buttons, expanded_size, geometry, scaled_size};
+use super::layout::{buttons, card_rect_at, content_rect, expanded_size, geometry_at, progress_track, scaled_size};
 use super::surface;
 use super::text::Fonts;
-use super::{card_rect, portrait, rect, Cache, RectF, Surface, ThemePalette};
+use super::{modules, portrait, rect, ActiveModule, Cache, ModuleHit, ModuleView, RectF, Surface, ThemePalette};
 use crate::config::{
     CardStyle, Config, DockMode, MiniStyle, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
     MIN_HEIGHT, MIN_ISLAND_WIDTH, MIN_WIDTH,
 };
 use crate::smtc::{MediaSnapshot, Order};
+use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Foundation::SIZE;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
@@ -33,6 +34,14 @@ struct AppearanceKey {
     artist_size_bits: u32,
     spectrum_enabled: bool,
     progress_enabled: bool,
+    enable_todo: bool,
+    enable_clipboard: bool,
+    enable_quota: bool,
+    enable_notifications: bool,
+    notifications_wpn_db: bool,
+    notifications_show_body: bool,
+    enable_lyrics: bool,
+    lyrics_translation: bool,
 }
 
 impl AppearanceKey {
@@ -54,20 +63,58 @@ impl AppearanceKey {
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
             progress_enabled: c.progress_enabled,
+            enable_todo: c.enable_todo,
+            enable_clipboard: c.enable_clipboard,
+            enable_quota: c.enable_quota,
+            enable_notifications: c.enable_notifications,
+            notifications_wpn_db: c.notifications_wpn_db,
+            notifications_show_body: c.notifications_show_body,
+            enable_lyrics: c.enable_lyrics,
+            lyrics_translation: c.lyrics_translation,
         }
     }
 }
 
+// A settled list is already in the layered window. Keep only its stamp,
+// never another bitmap or any clipboard text in the static media cache.
 #[derive(Clone, Copy, PartialEq)]
+pub(super) struct ListKey {
+    appearance: AppearanceKey,
+    scale_bits: u32,
+    deep_bits: u32,
+    module: ActiveModule,
+    revision: u64,
+    notification_revision: u64,
+    scroll: usize,
+    hovered: Option<ModuleHit>,
+    copied: Option<usize>,
+}
+
+impl ListKey {
+    pub(super) fn new(c: &Config, tokens: ThemePalette, s: f32, a: &Animation, view: ModuleView<'_>) -> Self {
+        Self {
+            appearance: AppearanceKey::new(c, tokens),
+            scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
+            revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
+            notification_revision: view.notifications.map_or(0, |n| n.revision),
+        }
+    }
+}
+
+#[derive(Clone, PartialEq)]
 struct StaticKey {
     appearance: AppearanceKey,
+    cjk_font_family: Rc<str>,
     dib_size: (i32, i32),
     scale_bits: u32,
+    deep_bits: u32,
     playing: bool,
     has_cover: bool,
     cover: Option<CoverId>,
     order_mode: Option<Order>,
     order_enabled: bool,
+    liked: Option<bool>,
+    clock: Option<(i64, i64)>,
 }
 
 pub(super) struct StaticBase {
@@ -79,8 +126,8 @@ pub(super) struct StaticBase {
 }
 
 impl StaticBase {
-    fn matches(&self, key: StaticKey, text: [&str; 4]) -> bool {
-        self.key == key && self.text.each_ref().map(String::as_str) == text
+    fn matches(&self, key: &StaticKey, text: [&str; 4]) -> bool {
+        &self.key == key && self.text.each_ref().map(String::as_str) == text
     }
 }
 
@@ -137,20 +184,15 @@ fn dynamic_clears_corners(
     transform: (f32, f32, f32),
     controls_dynamic: bool,
 ) -> bool {
+    let track = progress_track(c, size, s);
+    let bar_ok = !c.progress_enabled || track.right <= track.left
+        || rect_clears_card_corners(track, bounds, radius, island_top, transform);
     match c.card_style {
         CardStyle::Portrait => {
             let area = |l: f32, t: f32, r: f32, b: f32| rect(l * s, t * s, r * s, b * s);
             let spectrum_ok = !c.spectrum_enabled
                 || rect_clears_card_corners(
                     area(62.0, 150.0, 131.0, 172.0),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            let bar_ok = !c.progress_enabled
-                || rect_clears_card_corners(
-                    area(12.0, 242.0, 180.0, 244.0),
                     bounds,
                     radius,
                     island_top,
@@ -163,17 +205,7 @@ fn dynamic_clears_corners(
             let left = 98.0 * s;
             let spectrum_ok = !c.spectrum_enabled
                 || rect_clears_card_corners(
-                    rect(left, h - 34.0 * s, left + 69.0 * s, h - 12.0 * s),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            let (bar_left, bar_right) = horizontal_progress_bounds(c, size, s);
-            let bar_ok = !c.progress_enabled
-                || bar_right <= bar_left
-                || rect_clears_card_corners(
-                    rect(bar_left, h - 8.0 * s, bar_right, h - 6.0 * s),
+                    rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s),
                     bounds,
                     radius,
                     island_top,
@@ -202,22 +234,27 @@ impl Cache {
         a: &Animation,
         write: &IDWriteFactory2,
     ) -> Result<()> {
+        let deep = a.deep_t >= 0.5;
         let key = StaticKey {
+            cjk_font_family: fonts.cjk_font_family.clone(),
             appearance: AppearanceKey::new(c, *tokens),
             dib_size: (dib_size.cx, dib_size.cy),
             scale_bits: s.to_bits(),
+            deep_bits: a.deep_t.to_bits(),
             playing: a.playing,
             has_cover: self.cover.is_some(),
             cover: self.cover_id,
             order_mode: a.order,
             order_enabled: media.order.next().is_some(),
+            liked: media.liked,
+            clock: if deep { modules::clock_seconds(Some(media), a.progress) } else { None },
         };
         let text = [fonts.family.as_str(), media.title.as_str(), media.artist.as_str(), media.app.as_str()];
 
-        let g = geometry(c, 1.0, s);
+        let g = geometry_at(c, 1.0, a.deep_t, s);
         let island_top = c.dock_mode == DockMode::IslandTop;
         let radius = g.r_bottom * s;
-        let card = card_rect(c, 1.0, s);
+        let card = card_rect_at(c, 1.0, a.deep_t, s);
         let bounds = rect(
             card.left as f32,
             card.top as f32,
@@ -230,7 +267,7 @@ impl Cache {
         let hit = self
             .static_base
             .as_ref()
-            .filter(|base| base.matches(key, text))
+            .filter(|base| base.matches(&key, text))
             .and_then(|base| {
                 surf.copy_from(&base.pixels)
                     .then_some((base.controls_dynamic, base.masked))
@@ -239,9 +276,10 @@ impl Cache {
         let (controls_dynamic, masked) = if let Some(flags) = hit {
             flags
         } else {
-            let controls_dynamic = c.card_style == CardStyle::Horizontal
+            let controls_dynamic = !deep && c.card_style == CardStyle::Horizontal
                 && horizontal_controls_dynamic(c, expanded, s);
-            let masked = dynamic_clears_corners(
+            // Deep dynamic pixels stay on the cover and the padded center track.
+            let masked = deep || dynamic_clears_corners(
                 c,
                 expanded,
                 s,
@@ -261,7 +299,7 @@ impl Cache {
                 a,
                 1.0,
                 write,
-                None,
+                ModuleView::default(),
                 false,
                 !controls_dynamic,
                 masked,
@@ -298,7 +336,11 @@ impl Cache {
         };
 
         surf.set_opacity(1.0);
-        surf.set_clip(bounds);
+        if deep {
+            modules::MusicLayout::new(c, 1.0, a.deep_t, s).draw_dynamic(surf, c, tokens, a);
+            return Ok(());
+        }
+        surf.set_clip(content_rect(c, card, s));
         surf.set_transform(transform.0, transform.1, transform.2);
         match c.card_style {
             CardStyle::Horizontal => {
@@ -338,7 +380,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 15] = [
+        let edits: [fn(&mut Config); 23] = [
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
@@ -346,6 +388,14 @@ mod tests {
             |c| c.corner_radius += 1.0, |c| c.bg_alpha ^= 1, |c| c.title_size += 1.0,
             |c| c.artist_size += 1.0, |c| c.spectrum_enabled = !c.spectrum_enabled,
             |c| c.progress_enabled = !c.progress_enabled,
+            |c| c.enable_todo = !c.enable_todo,
+            |c| c.enable_clipboard = !c.enable_clipboard,
+            |c| c.enable_quota = !c.enable_quota,
+            |c| c.enable_notifications = !c.enable_notifications,
+            |c| c.notifications_wpn_db = !c.notifications_wpn_db,
+            |c| c.notifications_show_body = !c.notifications_show_body,
+            |c| c.enable_lyrics = !c.enable_lyrics,
+            |c| c.lyrics_translation = !c.lyrics_translation,
         ];
         for (i, edit) in edits.into_iter().enumerate() {
             let mut changed = c.clone();
@@ -365,25 +415,65 @@ mod tests {
     }
 
     #[test]
+    fn list_pixels_invalidate_only_on_visible_changes() {
+        let c = Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
+        let mut a = Animation::new();
+        a.module = ActiveModule::Clipboard;
+        a.deep_t = 1.0;
+        let stamp = |a: &Animation, view| ListKey::new(&c, ThemePalette::preset(c.theme), 1.0, a, view);
+        let view = ModuleView::default();
+        let live = stamp(&a, view);
+        assert!(stamp(&a, view) == live);
+        for v in [
+            ModuleView { revision: 1, ..view },
+            ModuleView { scroll: 1, ..view },
+            ModuleView { hovered: Some(ModuleHit::ClipCopy(0)), ..view },
+            ModuleView { copied: Some(0), ..view },
+        ] { assert!(stamp(&a, v) != live); }
+        a.module = ActiveModule::Todo;
+        assert!(stamp(&a, view) != live);
+    }
+
+    #[test]
+    fn notification_cache_uses_revision_not_text() {
+        let c = Config { enable_notifications: true, ..Default::default() };
+        let mut a = Animation::new();
+        a.module = ActiveModule::Notifications;
+        let key = |revision| {
+            let snapshot = crate::notifications::Snapshot { revision, ..Default::default() };
+            let view = ModuleView { notifications: Some(&snapshot), ..Default::default() };
+            ListKey::new(&c, ThemePalette::preset(c.theme), 1.0, &a, view)
+        };
+        assert!(key(1) == key(1));
+        assert!(key(1) != key(2));
+    }
+
+    #[test]
     fn static_base_invalidates_on_render_inputs_and_text() {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
-            appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), playing: true,
-            has_cover: false, cover: None, order_mode: None, order_enabled: false,
+            cjk_font_family: Rc::from(""),
+            appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
+            has_cover: false, cover: None, order_mode: None, order_enabled: false, liked: None, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
-        let base = StaticBase { key: live, text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
-        assert!(base.matches(live, text));
+        let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
+        assert!(base.matches(&live, text));
         for changed in [
-            StaticKey { dib_size: (3, 2), ..live }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live },
-            StaticKey { playing: false, ..live }, StaticKey { has_cover: true, ..live },
-            StaticKey { order_mode: Some(Order::Shuffle), ..live }, StaticKey { order_enabled: true, ..live },
-        ] { assert!(!base.matches(changed, text)); }
+            StaticKey { cjk_font_family: Rc::from("Yu Gothic UI"), ..live.clone() },
+            StaticKey { dib_size: (3, 2), ..live.clone() }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live.clone() },
+            StaticKey { deep_bits: 1.0f32.to_bits(), ..live.clone() },
+            StaticKey { clock: Some((61, 120)), ..live.clone() },
+            StaticKey { liked: Some(true), ..live.clone() },
+            StaticKey { liked: Some(false), ..live.clone() },
+            StaticKey { playing: false, ..live.clone() }, StaticKey { has_cover: true, ..live.clone() },
+            StaticKey { order_mode: Some(Order::Shuffle), ..live.clone() }, StaticKey { order_enabled: true, ..live.clone() },
+        ] { assert!(!base.matches(&changed, text)); }
         for i in 0..text.len() {
             let mut changed = text;
             changed[i] = "changed";
-            assert!(!base.matches(live, changed));
+            assert!(!base.matches(&live, changed));
         }
     }
 }

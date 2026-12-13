@@ -1,8 +1,8 @@
 use super::animation::Animation;
-use super::card::{draw_controls, CONTROL_ORDER};
+use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
 use super::layout::{cover_radius, lerp, ControlButton, ControlHit, COVER_INSET};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
-use super::text::{rasterize_text, Fonts};
+use super::text::Fonts;
 use super::theme::ThemePalette;
 use super::{Cache, TitleMask};
 use crate::config::Config;
@@ -122,7 +122,7 @@ impl Cache {
         if !self.title.as_ref().is_some_and(|t| {
             t.portrait && t.text == title && t.room == room && t.height == title_h
         }) {
-            let mask = rasterize_text(write, title, &fonts.title, room, title_h)?;
+            let mask = fonts.title.rasterize(write, title, room, title_h)?;
             let right = mask.alpha.chunks_exact((mask.w as usize).max(1))
                 .filter_map(|row| row.iter().rposition(|&alpha| alpha != 0))
                 .max()
@@ -152,12 +152,7 @@ impl Cache {
             }
         }
 
-        let heart = favorite(s);
-        surf.draw_card_mask(
-            &fonts.favorite_mask, heart.left, heart.top, heart, tokens.ac,
-            if media.is_some() { 0.62 } else { 0.22 },
-            c.bg_alpha == 0,
-        );
+        draw_favorite(surf, c, tokens, media, fonts, a, transform, favorite(s));
 
         let (artist_w, artist_h) = (168.0 * s, 18.0 * s);
         self.ensure_artist_for(write, media, &fonts.artist, artist_w, artist_h)?;

@@ -2,9 +2,10 @@ use crate::{
     config::{self, CardStyle, DockMode},
     frame::{modal, redraw, sync_dock_timer, sync_window_timer, PACE},
     interaction::{
-        clear_dock_hover, clear_pointer, dock_pinned, monitor_bounds, position, save_position, toggle_dock_pin,
+        clear_dock_hover, clear_pointer, dismiss_deep, dock_pinned, monitor_bounds, open_module,
+        position, save_position, toggle_dock_pin,
     },
-    log, reload, render::{self, Pace}, reposition_dock, set_click_through, settings, smtc,
+    log, reload, render::{self, ActiveModule, Pace}, reposition_dock, set_click_through, settings, smtc,
     sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
 };
 use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path};
@@ -22,11 +23,143 @@ use windows::{
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::GetDpiForWindow,
+            Input::KeyboardAndMouse::{
+                GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_F1,
+                VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
+            },
             Shell::{Shell_NotifyIconW, NOTIFYICONDATAW, NOTIFY_ICON_MESSAGE, NIM_ADD, NIM_DELETE, NIM_MODIFY, NIF_MESSAGE, NIF_ICON, NIF_TIP},
             WindowsAndMessaging::*,
         },
     },
 };
+
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct Hotkey {
+    modifiers: Vec<VIRTUAL_KEY>,
+    key: VIRTUAL_KEY,
+}
+
+pub(crate) fn parse_hotkey(spec: &str) -> Option<Hotkey> {
+    let mut parts = spec.split('+').map(str::trim);
+    let name = parts.next_back()?;
+    let key = match name.as_bytes() {
+        [ch] if ch.is_ascii_alphanumeric() => VIRTUAL_KEY(u16::from(ch.to_ascii_uppercase())),
+        [b'f' | b'F', n @ b'1'..=b'9'] => VIRTUAL_KEY(VK_F1.0 + u16::from(*n - b'1')),
+        [b'f' | b'F', b'1', n @ b'0'..=b'2'] => VIRTUAL_KEY(VK_F1.0 + 9 + u16::from(*n - b'0')),
+        _ if name.eq_ignore_ascii_case("space") => VK_SPACE,
+        _ => return None,
+    };
+    let mut modifiers = Vec::with_capacity(4);
+    for part in parts {
+        let vk = if part.eq_ignore_ascii_case("ctrl") {
+            VK_CONTROL
+        } else if part.eq_ignore_ascii_case("alt") {
+            VK_MENU
+        } else if part.eq_ignore_ascii_case("shift") {
+            VK_SHIFT
+        } else if part.eq_ignore_ascii_case("win") {
+            VK_LWIN
+        } else {
+            return None;
+        };
+        if modifiers.contains(&vk) { return None; }
+        modifiers.push(vk);
+    }
+    // Never type a bare character into whichever app happens to have focus.
+    if modifiers.is_empty() { return None; }
+    Some(Hotkey { modifiers, key })
+}
+
+fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {
+    let mut key = KEYBDINPUT { wVk: vk, ..Default::default() };
+    if up { key.dwFlags = KEYEVENTF_KEYUP; }
+    if vk == VK_LWIN { key.dwFlags |= KEYEVENTF_EXTENDEDKEY; }
+    INPUT { r#type: INPUT_KEYBOARD, Anonymous: INPUT_0 { ki: key } }
+}
+
+impl Hotkey {
+    fn dispatch(&self, mut send: impl FnMut(&[INPUT]) -> usize) -> bool {
+        let keys = self.modifiers.iter().copied().chain([self.key]);
+        let events: Vec<_> = keys.clone().map(|vk| key_event(vk, false))
+            .chain(keys.rev().map(|vk| key_event(vk, true)))
+            .collect();
+        let sent = send(&events);
+        if sent == events.len() { return true; }
+        if sent > 0 {
+            // A short write may end mid-chord. Only release keys still down;
+            // never retry a missed key-down and accidentally trigger the action.
+            let held = sent.min(events.len() - sent);
+            send(&events[events.len() - held..]);
+        }
+        false
+    }
+}
+
+pub(crate) unsafe fn send_hotkey(spec: &str) -> bool {
+    let Some(hotkey) = parse_hotkey(spec) else { return false; };
+    // Avoid releasing the user's keys or triggering a different combination.
+    for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, hotkey.key] {
+        if GetAsyncKeyState(i32::from(key.0)) < 0 { return false; }
+    }
+    hotkey.dispatch(|events| SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize)
+}
+
+#[cfg(test)]
+mod hotkey_tests {
+    use super::*;
+
+    #[test]
+    fn parses_case_whitespace_digits_and_function_keys() {
+        assert_eq!(parse_hotkey("  cTrL + Alt + l "), Some(Hotkey {
+            modifiers: vec![VK_CONTROL, VK_MENU], key: VIRTUAL_KEY(b'L' as u16),
+        }));
+        assert_eq!(parse_hotkey("win + SHIFT + 0"), Some(Hotkey {
+            modifiers: vec![VK_LWIN, VK_SHIFT], key: VIRTUAL_KEY(b'0' as u16),
+        }));
+        for n in 1..=12 {
+            let chord = parse_hotkey(&format!("Ctrl+f{n}"));
+            assert_eq!(chord.map(|v| v.key), Some(VIRTUAL_KEY(VK_F1.0 + n - 1)));
+        }
+        assert_eq!(parse_hotkey("ALT+Space").map(|v| v.key), Some(VK_SPACE));
+    }
+
+    #[test]
+    fn rejects_disabled_incomplete_or_ambiguous_chords() {
+        for spec in ["", " ", "Ctrl", "Ctrl+", "L", "+L", "Ctrl++L", "Ctrl+L+X",
+            "Ctrl+ctrl+L", "Ctrl+Alt", "Meta+A", "Alt+F0", "Win+F13", "Alt+F01", "Alt+中"] {
+            assert!(parse_hotkey(spec).is_none(), "{spec}");
+        }
+    }
+
+    #[test]
+    fn sends_one_balanced_chord_and_releases_only_unmatched_downs_on_short_write() {
+        let Some(chord) = parse_hotkey("Ctrl+Alt+L") else { panic!("invalid default hotkey") };
+        let key = VIRTUAL_KEY(b'L' as u16);
+        let expected = [(VK_CONTROL, false), (VK_MENU, false), (key, false),
+            (key, true), (VK_MENU, true), (VK_CONTROL, true)];
+        for (sent, held) in [0, 1, 2, 3, 2, 1, 0].into_iter().enumerate() {
+            let mut calls = 0;
+            let ok = chord.dispatch(|events| {
+                let actual: Vec<_> = events.iter().map(|e| {
+                    assert_eq!(e.r#type, INPUT_KEYBOARD);
+                    let k = unsafe { e.Anonymous.ki };
+                    (k.wVk, k.dwFlags == KEYEVENTF_KEYUP)
+                }).collect();
+                calls += 1;
+                if calls == 1 {
+                    assert_eq!(actual.as_slice(), &expected[..]);
+                    sent
+                } else {
+                    assert_eq!(actual.as_slice(), &expected[expected.len() - held..]);
+                    events.len()
+                }
+            });
+            assert_eq!(ok, sent == expected.len());
+            assert_eq!(calls, if held == 0 { 1 } else { 2 });
+        }
+    }
+}
 
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: PCWSTR = w!("Cattleya");
@@ -283,6 +416,9 @@ pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
     sync_audio();
     if hidden {
+        crate::frame::dismiss_notification();
+        dismiss_deep();
+        crate::interaction::discard_pointer(hwnd);
         PACE.set(Pace::Idle);
         sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
@@ -411,20 +547,23 @@ pub(crate) unsafe fn remove_tray(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
+    if dismiss_deep() { redraw(hwnd)?; }
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let (locked, topmost, hide) = CONFIG.with(|slot| {
+    let (locked, topmost, hide, todo, clipboard) = CONFIG.with(|slot| {
         let c = slot.borrow();
-        (c.click_through, c.always_on_top, c.hide_on_fullscreen)
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard)
     });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
-        (DockMode::IslandTop,w!("顶部灵动岛"))];
+        (DockMode::IslandTop,w!("顶部灵动岛")),(DockMode::Strip,w!("极简条"))];
     let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        if todo { AppendMenuW(popup, MF_STRING, 8, w!("待办清单"))?; }
+        if clipboard { AppendMenuW(popup, MF_STRING, 9, w!("剪贴板历史"))?; }
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         let (mode, style) = CONFIG.with(|slot| {
             let c = slot.borrow();
@@ -464,20 +603,27 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
-        id @ 10..=14=>{
+        id @ (8 | 9) => {
+            let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };
+            open_module(hwnd, module)?;
+        }
+        id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
+            let previous = c.dock_mode;
             c.dock_mode = modes[(id-10) as usize].0;
             let floating = c.dock_mode == DockMode::Floating;
-            if floating && c.edge_snap_enabled {
+            if floating && previous == DockMode::Strip {
+                crate::interaction::float_from_strip(hwnd, &mut c)?;
+            } else if floating && c.edge_snap_enabled {
                 let dpi = GetDpiForWindow(hwnd);
                 if dpi == 0 { return Err(Error::from_win32()); }
                 let scale = dpi as f32 / 96.0;
-                let size = render::physical_size(&c, render::effective_scale(&c, dpi));
+                let plate = render::card_rect(&c, 1.0, render::effective_scale(&c, dpi));
                 let work = monitor_bounds(hwnd)?.rcWork;
                 let threshold = (c.edge_snap_distance as f32 * scale).round() as i32;
                 let margin = threshold.saturating_add(8);
                 let min_x = work.left.saturating_add(margin);
-                let max_x = work.right.saturating_sub(size.cx).saturating_sub(margin).max(min_x);
+                let max_x = work.right.saturating_sub(plate.right - plate.left).saturating_sub(margin).max(min_x);
                 let x = ((c.x as f32 * scale).round() as i32).clamp(min_x, max_x);
                 let scale = f64::from(scale);
                 let first = (f64::from(min_x) / scale).ceil();
@@ -485,6 +631,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let logical = (f64::from(x) / scale).round();
                 c.x = if first <= last { logical.clamp(first, last) } else { logical } as i32;
             }
+            clear_pointer(hwnd);
             clear_dock_hover();
             position(hwnd, &c, c.dock_mode.is_free())?;
             CONFIG.with(|slot| *slot.borrow_mut() = c);

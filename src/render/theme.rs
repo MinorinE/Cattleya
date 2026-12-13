@@ -80,6 +80,34 @@ impl ThemePalette {
                 ln: ThemeLine { rgb: 0xFFBE6E, alpha: 0.12 },
                 ac: 0xFFB25A,
             },
+            Theme::Mist => Self {
+                card: 0x14222F,
+                fg: 0xF2F7FC,
+                mut_fg: 0xC1D0DC,
+                ln: ThemeLine { rgb: 0xDAEDFF, alpha: 0.17 },
+                ac: 0xA6D4F1,
+            },
+            Theme::Sage => Self {
+                card: 0x182824,
+                fg: 0xF0F7F2,
+                mut_fg: 0xBFD1C8,
+                ln: ThemeLine { rgb: 0xD9F5EA, alpha: 0.16 },
+                ac: 0xA8D9BD,
+            },
+            Theme::Dusk => Self {
+                card: 0x251F30,
+                fg: 0xF8F4FD,
+                mut_fg: 0xD4C9DE,
+                ln: ThemeLine { rgb: 0xF2E6FF, alpha: 0.17 },
+                ac: 0xD3B7ED,
+            },
+            Theme::Frost => Self {
+                card: 0xEAF0F4,
+                fg: 0x182433,
+                mut_fg: 0x405469,
+                ln: ThemeLine { rgb: 0xFFFFFF, alpha: 0.48 },
+                ac: 0x365D78,
+            },
         }
     }
 }
@@ -281,6 +309,25 @@ fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+
+    #[test]
+    fn glass_text_passes_on_the_least_favorable_desktop() {
+        use super::super::surface::lerp_rgb;
+
+        for theme in [Theme::Mist, Theme::Sage, Theme::Dusk, Theme::Frost] {
+            let p = ThemePalette::preset(theme);
+            // Layered-window sRGB composition, at preset opacity. On dark plates
+            // a white desktop and the full 4.5% top sheen wash text out most.
+            // For Frost, test black underneath and no brightening highlight.
+            let light = theme == Theme::Frost;
+            let desktop = if light { 0 } else { 0xffffff };
+            let plate = lerp_rgb(desktop, p.card, f32::from(theme.preset_alpha()) / 255.0);
+            let bg = if light { plate } else { lerp_rgb(plate, 0xffffff, 0.045) };
+            assert!(contrast_ratio(p.fg, bg) >= 7.0, "{theme:?} title");
+            assert!(contrast_ratio(p.mut_fg, bg) >= 4.5, "{theme:?} artist");
+            assert!(contrast_ratio(p.ac, bg) >= 3.0, "{theme:?} accent");
+        }
+    }
 
     #[test]
     fn rgb_contrast_respects_wcag_endpoints_and_text_warning_boundary() {

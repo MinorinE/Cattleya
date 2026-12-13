@@ -185,7 +185,7 @@ mod tests {
 
     fn snapshot(hash: u64, bytes: &[u8]) -> MediaSnapshot {
         MediaSnapshot {
-            order: Default::default(), timeline: None, app: String::new(), status: "",
+            track_id: 0, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "",
             title: String::new(), artist: String::new(), album: String::new(),
             cover_hash: hash, cover_bytes: bytes.into(),
         }

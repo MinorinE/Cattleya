@@ -1,11 +1,14 @@
 mod input;
 mod layout;
+mod quota_page;
+mod quota_view;
 mod scene;
 mod schema;
 mod state;
 mod widgets;
 
 use input::EditFont;
+use quota_page::Action as QuotaAction;
 pub(super) use input::{is_dialog_message, sync_external};
 use scene::{Canvas, Graphics, CENTER, LEFT};
 use state::{Fade, Hit, Motion, Ui};
@@ -21,7 +24,7 @@ use crate::{
         MIN_TITLE_SIZE,
     },
     render::{
-        card_rect, card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
+        card_size_within_budget, rasterize_text, Dib, GlyphMask, RectF, Renderer,
         Spring, Surface,
     },
     win32::mouse_xy,
@@ -51,23 +54,18 @@ const TIMER: usize = 1;
 const WIN: u32 = widgets::PALETTE.bg;
 const RAIL: u32 = widgets::PALETTE.panel;
 const WHITE: u32 = widgets::PALETTE.hi;
-const PAGES: [&str; 7] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源"];
+const PAGES: [&str; 8] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源", "额度配置"];
+pub(crate) const QUOTA_PAGE: usize = 7;
 const TITLE_HEIGHT: f32 = 44.;
 const SIDEBAR_WIDTH: f32 = 176.;
 const FOOTER_HEIGHT: f32 = 56.;
-const MODES: [DockMode; 5] = [
-    DockMode::Floating,
-    DockMode::Island,
-    DockMode::MiniLeft,
-    DockMode::MiniRight,
-    DockMode::IslandTop,
-];
-const DOCK_NAMES: &[&str] = &[
+const DOCK_NAMES: [&str; DockMode::ALL.len()] = [
     "自由悬浮",
     "任务栏灵动岛",
     "左吸边 Mini",
     "右吸边 Mini",
     "顶部灵动岛",
+    "极简条",
 ];
 const STYLE_NAMES: &[&str] = &["横向卡片", "大封面主卡"];
 const FPS_NAMES: &[&str] = &["自适应高刷", "显示器原生", "锁定 60", "锁定 30"];
@@ -123,11 +121,27 @@ impl Box2 {
 }
 use schema::{Key, Key::*, Kind, Kind::*, Row, ROWS};
 impl Key {
+    fn field_note(self, c: &Config) -> Option<&'static str> {
+        match self {
+            CjkFamily => Some("填写已安装的字体名称，留空跟随系统。"),
+            FavoriteHotkey => Some("与网易云音乐的全局快捷键保持一致，留空禁用。"),
+            NeteaseCdpPort => Some("0 关闭，仅限本机端口 1024–65535。"),
+            EnableQuota => Some("应用启用后可配置渠道。密钥由 Windows 加密，仅在刷新时使用。"),
+            EnableNotifications => Some("接收任务栏闪烁和本机 --notify 提醒，关闭即清空最近 30 条。"),
+            NotificationsWpnDb => Some("只读当前用户新入库的系统通知。仅存内存，部分 Windows 版本不可用。"),
+            NotificationsShowBody => Some("仅在展开页显示详情；关闭时不读取系统通知正文。"),
+            EnableLyrics => Some("应用后向 LRCLIB 发送歌名、歌手和时长以查询同步歌词。"),
+            ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
+            Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),
+            _ => None,
+        }
+    }
+
     fn segment_names(self) -> &'static [&'static str] {
         match self {
             ThemeKey => &Theme::LABELS,
             FontKey => &FontPreset::LABELS,
-            Dock => DOCK_NAMES,
+            Dock => &DOCK_NAMES,
             Mini => &MiniStyle::LABELS,
             Transition => &CoverTransition::LABELS,
             Style => STYLE_NAMES,
@@ -156,6 +170,7 @@ struct Page {
     scale: Cell<f32>,
     font: RefCell<Option<EditFont>>,
     edits: Vec<(Key, HWND)>,
+    quota_edits: [HWND; 2],
     timer: Cell<u32>,
     resize_modal: Cell<bool>,
     refresh_hz: Cell<u32>,
@@ -165,26 +180,6 @@ struct Page {
     programmatic: Cell<bool>,
     painting: Cell<bool>,
     shutting_down: Cell<bool>,
-}
-unsafe fn card_screen_rect(main: HWND) -> Result<RECT> {
-    let mut bounds = RECT::default();
-    GetWindowRect(main, &mut bounds)?;
-    let m = crate::interaction::MORPH.get();
-    let dpi = GetDpiForWindow(main);
-    if dpi == 0 {
-        return Err(Error::from_win32());
-    }
-    let local = crate::CONFIG.with(|c| {
-        let c = c.borrow();
-        card_rect(&c, m, crate::render::effective_scale(&c, dpi))
-    });
-    let screen = RECT {
-        left: bounds.left.saturating_add(local.left),
-        right: bounds.left.saturating_add(local.right),
-        top: bounds.top.saturating_add(local.top),
-        bottom: bounds.top.saturating_add(local.bottom),
-    };
-    Ok(screen)
 }
 fn settings_placement(config: &Config, card: RECT, work: RECT, dpi: u32) -> (POINT, SIZE) {
     let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.).round() as i32;
@@ -368,6 +363,7 @@ impl Page {
         }
     }
     unsafe fn close(&self) {
+        self.discard_quota();
         let edit = {
             let mut u = self.ui.borrow_mut();
             if u.fade.is_some_and(|f| f.to == 0) {
@@ -394,6 +390,14 @@ pub(super) unsafe fn on_media_update() {
     }
 }
 pub(super) unsafe fn open(main: HWND) -> Result<()> {
+    open_at(main, None)
+}
+
+pub(super) unsafe fn open_page(main: HWND, index: usize) -> Result<()> {
+    open_at(main, Some(index))
+}
+
+unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
     if let Some(p) = page() {
         {
             let mut u = p.ui.borrow_mut();
@@ -405,6 +409,9 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         let _ = SetForegroundWindow(p.hwnd);
         let _ = SetFocus(p.hwnd);
         sync_external();
+        if let Some(i) = target {
+            p.navigate(i);
+        }
         p.request();
         return Ok(());
     }
@@ -423,7 +430,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         }
         CLASS_INSTANCE.set(Some(instance));
     }
-    let screen = card_screen_rect(main)?;
+    let screen = crate::interaction::card_screen_rect(main)?;
     let mut monitor = MONITORINFO {
         cbSize: std::mem::size_of::<MONITORINFO>() as u32,
         ..Default::default()
@@ -473,6 +480,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
             hwnd,
             main,
             edits,
+            quota_edits: input::create_quota_edits(hwnd, instance)?,
             scale: Cell::new(s),
             font: RefCell::default(),
             ui: RefCell::new(Ui::new(config)),
@@ -489,6 +497,9 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
         });
         PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
         p.new_font()?;
+        if let Some(i) = target {
+            p.navigate(i);
+        }
         p.frame(true)?;
         crate::redraw(main)?;
         let _ = ShowWindow(hwnd, SW_SHOW);
@@ -532,6 +543,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
+        quota_page::READY => {
+            p.ui.borrow_mut().quota.receive(w.0);
+            p.request();
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as *mut _);
             SetBkMode(dc, TRANSPARENT);
@@ -720,6 +735,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_DISPLAYCHANGE => p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd)),
         WM_CLOSE => p.close(),
         WM_DESTROY => {
+            p.discard_quota();
             crate::warn("stop settings timer", p.clock(0));
             if !p.shutting_down.get() {
                 p.rollback();

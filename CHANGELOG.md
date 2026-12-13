@@ -7,6 +7,31 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [v0.3.0] - 2026-12-13
+
+### Added
+
+- One window now moves between a folded island, Mini or strip (L1), a quick card (L2) and a detail view (L3). Click empty space to toggle detail. Click a tab or use the wheel to switch enabled modules; over a detail list, the wheel scrolls rows instead.
+- Opt-in to-dos with native IME input, in-memory text clipboard history with pinning, and separate Chinese/Japanese font selection with a visible fallback warning.
+- Optional synced lyrics in the island and music detail view. LRCLIB receives the title, artist and duration on a cache miss. The detail view distinguishes missing timing, no match and lookup failure.
+- On-demand quota views and a settings editor for Codex, Claude, DeepSeek, Magpie, Antigravity and custom endpoints. Local import is explicit and limited to supported settings and developer keys. Keys are protected with Windows DPAPI. A compatible, authorized quota endpoint is required.
+- Taskbar flash alerts and same-user, same-session `--notify` messages. A separate experiment reads new Toasts from the current user’s Windows notification database. Both switches and message details default to off. The last 30 alerts stay in memory only.
+
+### Changed
+
+- Seek on supported players. SMTC still selects the player. For NetEase Cloud Music, a read-only local log fallback is on by default for missing playback timing. The heart can send a configurable shortcut. An optional, process-checked loopback CDP connection can provide seek and like-state control on compatible clients; port `0` disables it.
+- Closing a module releases its in-memory state and old drawing buffers. Disabling clipboard history also clears pinned entries; saved to-dos and cached lyric files remain on disk.
+
+### Fixed
+
+- Dragging a folded card no longer forces Mini. Taskbar and top islands stay on their horizontal track when expanded. Mini previews are positioned clear of settings.
+- The experimental Toast reader handles mixed-case types and sorts by arrival time. When enabled, it also checks database, WAL and SHM headers about every 1.5 seconds to catch writes missed by directory events. It does not replay existing history or query an unchanged, settled database on every tick.
+
+## [v0.2.1] - 2026-12-12
+
+- Added optional startup at sign-in and moved settings to `%APPDATA%\Cattleya\config.ini`. When no user config exists, the previous file next to the executable is copied, not deleted.
+- Improved live settings previews and docked rendering.
+
 ## [v0.2.0] - 2026-12-11
 
 ### Added
@@ -49,6 +74,8 @@ First public release of the Floatune music widget for Windows 10 and 11 (x64).
 - Prevents a click-expanded card from staying open when the pointer is already outside it.
 - Removes a visible center seam in round shapes caused by blending the center column twice.
 
-[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.3.0...HEAD
+[v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
+[v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1
 [v0.2.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.0
 [v0.1.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.1.0

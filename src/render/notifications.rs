@@ -1,0 +1,369 @@
+//! Read-only view of the in-memory notification snapshot. The existing ListKey
+//! caches steady pixels; don't keep another copy of notification text or masks.
+use super::animation::Animation;
+use super::layout::{card_rect_at, content_rect};
+use super::modules::{detail_alpha, inside, mask, stroke, ModuleHit, ModuleView};
+use super::surface::{rect, RectF, Surface};
+use super::text::Fonts;
+use super::{Cache, ThemePalette};
+use crate::config::Config;
+use crate::notifications::Entry;
+use windows::core::Result;
+use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum NotificationHit {
+    Activate(u64), // Stable local ID; only flashing windows have a target.
+    ClearOne(u64),
+    ClearAll,
+}
+
+fn single_line(text: &str, limit: usize) -> String {
+    text.trim().chars().take(limit).map(|ch| {
+        if ch.is_control() || matches!(ch, '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}') {
+            ' '
+        } else { ch }
+    }).collect()
+}
+
+// Keep the count visible even if a long app name is clipped in a narrow island.
+// Never include window captions or local message bodies in the folded view.
+pub(crate) fn island_badge(entry: &Entry) -> String {
+    let app = single_line(&entry.app, 64);
+    let name = if app.trim().is_empty() { "应用" } else { app.as_str() };
+    format!("{} 条 · {name}", entry.count.max(1))
+}
+
+fn preview(entry: &Entry, show_body: bool) -> String {
+    if !show_body { return "详情已隐藏".into(); }
+    match entry.body.as_deref() {
+        Some(text) if !text.trim().is_empty() => single_line(text, 200),
+        _ => "无更多详情".into(),
+    }
+}
+
+struct Row<'a> {
+    entry: &'a Entry,
+    tile: RectF,
+    name: RectF,
+    time: RectF,
+    body: RectF,
+    clear: Option<RectF>,
+}
+
+pub(crate) struct NotificationLayout<'a> {
+    entries: &'a [Entry],
+    body: RectF,
+    heading: RectF,
+    clear_all: Option<RectF>,
+    list: RectF,
+    deep: bool,
+    interactive: bool,
+    actions_visible: bool,
+    s: f32,
+    first: usize,
+    capacity: usize,
+    pitch: f32,
+}
+
+impl<'a> NotificationLayout<'a> {
+    pub(crate) fn new(c: &Config, s: f32, morph: f32, deep_t: f32, view: ModuleView<'a>) -> Self {
+        let body = content_rect(c, card_rect_at(c, morph, deep_t, s), s);
+        let entries = view.notifications.filter(|_| c.enable_notifications)
+            .map_or(&[][..], |snapshot| snapshot.rows.as_slice());
+        let deep = deep_t >= 0.5;
+        let pad = (if deep { 14.0 } else { 10.0 }) * s;
+        let left = (body.left + pad).round();
+        let right = (body.right - pad).round();
+        let top = body.top + if deep { 8.0 * s } else { 2.0 * s };
+        let bottom = top + if deep { 26.0 * s } else { 18.0 * s };
+        let clear_all = (deep && !entries.is_empty()).then(|| rect(right - 54.0 * s, top, right, bottom));
+        let heading = rect(left, top, clear_all.map_or(right, |r| r.left - 5.0 * s), bottom);
+        let y = bottom + if deep { 8.0 * s } else { 2.0 * s };
+        let end = body.bottom - if deep { 10.0 * s } else { 5.0 * s };
+        let list = rect(left, y, right, end.max(y));
+        let height = list.bottom - list.top;
+        let capacity = if deep { (height / (54.0 * s)).floor() as usize } else { 2 };
+        let pitch = (height / capacity.max(1) as f32).min(if deep { 64.0 * s } else { 48.0 * s });
+        let first = if deep && capacity > 0 { view.scroll.min(entries.len().saturating_sub(capacity)) } else { 0 };
+        Self {
+            entries, body, heading, clear_all, list, deep, s, first, capacity, pitch,
+            actions_visible: detail_alpha(deep_t) >= 0.5,
+            interactive: c.enable_notifications && morph >= 0.90,
+        }
+    }
+
+    pub(crate) fn max_scroll(&self) -> usize {
+        if self.deep && self.capacity > 0 { self.entries.len().saturating_sub(self.capacity) } else { 0 }
+    }
+
+    pub(crate) fn in_list(&self, x: i32, y: i32) -> bool {
+        self.interactive && self.deep && inside(self.list, x, y)
+    }
+
+    fn rows(&self) -> impl Iterator<Item = Row<'a>> + '_ {
+        let s = self.s;
+        let list = self.list;
+        let n = self.capacity.min(self.entries.len() - self.first);
+        let slack = list.bottom - list.top - self.pitch * n as f32;
+        let start = list.top + if self.deep { 0.0 } else { slack.max(0.0) * 0.5 };
+        let inset = if self.deep { 10.0 * s } else { 3.0 * s };
+        let entries = self.entries;
+        entries[self.first..self.first + n].iter().enumerate().map(move |(i, entry)| {
+            let top = start + i as f32 * self.pitch;
+            let bottom = top + self.pitch - if self.deep { 5.0 * s } else { 0.0 };
+            let tile = rect(list.left, top, list.right, bottom);
+            let y = (top + bottom) * 0.5;
+            let clear = self.deep.then(|| rect(list.right - 32.0 * s, y - 14.0 * s,
+                list.right - 4.0 * s, y + 14.0 * s));
+            let left = list.left + inset;
+            let right = clear.map_or(list.right - inset, |r| r.left - 2.0 * s);
+            let line = ((bottom - top) * 0.5).min(20.0 * s);
+            let time = rect(right - 38.0 * s, y - line, right, y);
+            let name = rect(left, y - line, time.left - 2.0 * s, y);
+            let body = rect(left, y, right, y + line);
+            Row { entry, tile, name, time, body, clear }
+        })
+    }
+
+    pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<NotificationHit> {
+        if !self.interactive || !self.actions_visible || !inside(self.body, x, y) { return None; }
+        if self.clear_all.is_some_and(|r| inside(r, x, y)) {
+            return Some(NotificationHit::ClearAll);
+        }
+        if !inside(self.list, x, y) { return None; }
+        let row = self.rows().find(|r| inside(r.tile, x, y))?;
+        if row.clear.is_some_and(|r| inside(r, x, y)) {
+            return Some(NotificationHit::ClearOne(row.entry.id));
+        }
+        row.entry.target.map(|_| NotificationHit::Activate(row.entry.id))
+    }
+}
+
+impl Cache {
+    #[allow(clippy::too_many_arguments)]
+    pub(super) unsafe fn draw_notifications(
+        &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
+        fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
+        morph: f32, view: ModuleView<'_>, opacity: f32,
+    ) -> Result<()> {
+        use NotificationHit::*;
+        if !c.enable_notifications { return Ok(()); }
+        let g = NotificationLayout::new(c, s, morph, a.deep_t, view);
+        let hot = |hit| view.hovered == Some(ModuleHit::Notifications(hit));
+        let text = |surf: &mut Surface<'_>, value: &str, r: RectF, em: f32,
+                    centered: bool, ink: u32| -> Result<()> {
+            let glyph = mask(write, &fonts.artist, value, r, em * s, centered)?;
+            surf.draw_card_mask(&glyph, r.left, r.top, r, ink, 1.0, c.bg_alpha == 0);
+            Ok(())
+        };
+        surf.set_clip(g.body);
+        surf.set_opacity(opacity * detail_alpha(a.deep_t));
+        let status = view.notifications.map_or("正在启动", |n| n.status);
+        let db = view.notifications.map_or("", |n| n.db_status);
+        let heading = if !db.is_empty() { format!("通知 · {db} · {status}") }
+            else if status.is_empty() { "通知".to_owned() } else { format!("通知 · {status}") };
+        text(surf, &heading, g.heading, if g.deep { 13.0 } else { 11.0 }, false, t.mut_fg)?;
+        if let Some(r) = g.clear_all {
+            surf.fill_rounded_rect(r, 13.0 * s, t.ac, if hot(ClearAll) { 0.20 } else { 0.095 });
+            text(surf, "清空", r, 12.0, true, t.ac)?;
+        }
+
+        surf.set_clip(g.list);
+        if g.entries.is_empty() {
+            text(surf, "暂无新通知", g.list, 12.0, true, t.mut_fg)?;
+        }
+        for row in g.rows() {
+            if row.entry.target.is_some() && hot(Activate(row.entry.id)) {
+                surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12);
+            } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052); }
+            let name = island_badge(row.entry);
+            text(surf, &name, row.name, if g.deep { 13.0 } else { 12.0 }, false, t.fg)?;
+            text(surf, &row.entry.time, row.time, 11.0, true, t.mut_fg)?;
+            let body = preview(row.entry, c.notifications_show_body);
+            text(surf, &body, row.body, if g.deep { 12.0 } else { 11.0 }, false, t.mut_fg)?;
+            if let Some(r) = row.clear {
+                let hover = hot(ClearOne(row.entry.id));
+                let x = (r.left + r.right) * 0.5;
+                let y = (r.top + r.bottom) * 0.5;
+                if hover { surf.fill_circle(x, y, 11.0 * s, t.fg, 0.10); }
+                let d = 3.9 * s;
+                for dy in [-d, d] {
+                    stroke(surf, (x - d, y - dy), (x + d, y + dy), 1.4 * s,
+                        t.fg, if hover { 0.95 } else { 0.48 });
+                }
+            }
+        }
+        surf.set_clip(g.body);
+        if g.max_scroll() > 0 {
+            let h = g.list.bottom - g.list.top;
+            let thumb = (h * g.capacity as f32 / g.entries.len() as f32).max(12.0 * s).min(h);
+            let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
+            surf.fill_rounded_rect(rect(g.list.right + 4.0 * s, y, g.list.right + 6.5 * s, y + thumb),
+                1.25 * s, t.mut_fg, 0.48);
+        }
+        surf.set_opacity(opacity);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::config::{CardStyle, DockMode, MIN_HEIGHT, MIN_WIDTH};
+    use crate::notifications::Snapshot;
+
+    fn config() -> Config {
+        Config {
+            enable_notifications: true, dock_mode: DockMode::Island, width: MIN_WIDTH, height: MIN_HEIGHT,
+            ..Config::default()
+        }
+    }
+
+    fn sample(n: u64) -> Snapshot {
+        let mut snapshot = Snapshot::default();
+        snapshot.rows = (1..=n).rev().map(|id| Entry {
+            id: id + 100, app: "Calendar".into(), time: "09:42".into(),
+            body: Some("Lunch\nat noon".into()), count: 2, target: None,
+        }).collect();
+        snapshot
+    }
+
+    fn center(r: RectF) -> (i32, i32) {
+        (((r.left + r.right) * 0.5) as i32, ((r.top + r.bottom) * 0.5) as i32)
+    }
+
+    #[test]
+    fn folded_badge_never_discloses_text_and_previews_require_opt_in() {
+        let mut snapshot = sample(1);
+        let row = &mut snapshot.rows[0];
+        assert_eq!(island_badge(row), "2 条 · Calendar");
+        assert_eq!(preview(row, false), "详情已隐藏");
+        assert_eq!(preview(row, true), "Lunch at noon");
+        row.body = None;
+        assert_eq!(preview(row, true), "无更多详情");
+        row.app = "\n".into();
+        assert_eq!(island_badge(row), "2 条 · 应用");
+    }
+
+    #[test]
+    fn compact_view_shows_two_newest_without_scroll_or_destructive_targets() {
+        let n = sample(30);
+        let view = ModuleView { notifications: Some(&n), scroll: usize::MAX, ..Default::default() };
+        let g = NotificationLayout::new(&config(), 1.25, 1.0, 0.0, view);
+        assert_eq!(g.rows().map(|row| row.entry.id).collect::<Vec<_>>(), [130, 129]);
+        assert_eq!(g.max_scroll(), 0);
+        assert!(g.clear_all.is_none());
+        for row in g.rows() {
+            assert!(row.clear.is_none() && row.name.right > row.name.left);
+            let (x, y) = center(row.tile);
+            assert!(!g.in_list(x, y));
+            assert_eq!(g.hit_test(x, y), None);
+        }
+    }
+
+    #[test]
+    fn only_flash_rows_activate_and_delete_takes_precedence() {
+        let mut n = sample(2);
+        n.rows[0].target = Some(Default::default());
+        for depth in [0.0, 1.0] {
+            let view = ModuleView { notifications: Some(&n), ..Default::default() };
+            let g = NotificationLayout::new(&config(), 1.0, 1.0, depth, view);
+            for row in g.rows() {
+                let (x, y) = center(row.tile);
+                let expected = row.entry.target.map(|_| NotificationHit::Activate(row.entry.id));
+                assert_eq!(g.hit_test(x, y), expected);
+                if let Some(button) = row.clear {
+                    let (x, y) = center(button);
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.entry.id)));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn clamped_last_page_hits_only_visible_ids_and_keeps_toolbar_outside_scroll() {
+        let n = sample(30);
+        let view = ModuleView { notifications: Some(&n), scroll: usize::MAX, ..Default::default() };
+        for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
+            let c = Config { card_style, ..config() };
+            for s in [0.75, 1.0, 1.25, 2.0] {
+                let g = NotificationLayout::new(&c, s, 1.0, 1.0, view);
+                assert!(g.max_scroll() > 0);
+                assert_eq!(g.first, g.max_scroll());
+                assert_eq!(g.rows().last().map(|r| r.entry.id), Some(101));
+                let Some(all) = g.clear_all else { panic!("missing clear-all button") };
+                let (x, y) = center(all);
+                assert!(!g.in_list(x, y));
+                assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearAll));
+                for row in g.rows() {
+                    let Some(button) = row.clear else { panic!("missing row button") };
+                    assert!(row.name.right > row.name.left && row.time.right < button.left);
+                    assert!(row.tile.top >= g.list.top && row.tile.bottom <= g.list.bottom);
+                    let (x, y) = center(button);
+                    assert!(g.in_list(x, y));
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::ClearOne(row.entry.id)));
+                    let (x, y) = center(row.body);
+                    assert_eq!(g.hit_test(x, y), None);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn no_hidden_hits_while_folding_during_crossfade_or_after_clear() {
+        let n = sample(1);
+        let view = ModuleView { notifications: Some(&n), ..Default::default() };
+        let c = config();
+        for (morph, depth) in [(0.8, 1.0), (1.0, 0.5)] {
+            let g = NotificationLayout::new(&c, 1.0, morph, depth, view);
+            let Some(all) = g.clear_all else { panic!("missing toolbar") };
+            let (x, y) = center(all);
+            assert_eq!(g.hit_test(x, y), None);
+            for button in g.rows().filter_map(|r| r.clear) {
+                let (x, y) = center(button);
+                assert_eq!(g.hit_test(x, y), None);
+            }
+        }
+        let g = NotificationLayout::new(&c, 1.0, 1.0, 1.0, ModuleView::default());
+        let (x, y) = center(g.list);
+        assert!(g.in_list(x, y));
+        assert!(g.clear_all.is_none() && g.rows().next().is_none());
+        assert_eq!(g.max_scroll(), 0);
+        assert_eq!(g.hit_test(x, y), None);
+    }
+
+    #[test]
+    fn static_pixels_hide_body_changes_until_opted_in_and_disappear_on_disable() -> Result<()> {
+        use crate::render::{ensure_fonts_for, physical_size, Renderer};
+        use windows::Win32::Foundation::E_FAIL;
+
+        let mut c = config();
+        let mut r = unsafe { Renderer::new(1.0)? };
+        unsafe {
+            r.ensure_canvas(physical_size(&c, 1.0))?;
+            ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, 1.0)?;
+        }
+        r.animation.deep_t = 1.0;
+        let draw = |r: &mut Renderer, c: &Config, n: &Snapshot| -> Result<Vec<u32>> {
+            let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
+            surf.clear();
+            let view = ModuleView { notifications: Some(n), ..Default::default() };
+            unsafe {
+                r.cache.draw_notifications(&mut surf, c, &ThemePalette::preset(c.theme),
+                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, 1.0)?;
+            }
+            Ok(surf.pixels().to_vec())
+        };
+        let mut n = sample(1);
+        let hidden = draw(&mut r, &c, &n)?;
+        assert!(hidden.iter().any(|&p| p != 0));
+        n.rows[0].body = Some("Alternate preview".into());
+        assert!(hidden == draw(&mut r, &c, &n)?);
+        c.notifications_show_body = true;
+        assert!(hidden != draw(&mut r, &c, &n)?);
+        c.enable_notifications = false;
+        assert!(draw(&mut r, &c, &n)?.iter().all(|&p| p == 0));
+        Ok(())
+    }
+}

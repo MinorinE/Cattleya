@@ -39,6 +39,7 @@ pub(super) fn row_layout(width: f32, minimum_control_width: f32) -> RowLayout {
 
 use super::{
     area, Box2, Hit, Key, Kind::*, Row, Ui, FOOTER_HEIGHT, ROWS, SIDEBAR_WIDTH, TITLE_HEIGHT,
+    PAGES, QUOTA_PAGE,
 };
 
 const SEGMENT_GAP: f32 = 14.;
@@ -120,6 +121,13 @@ pub(super) fn switch_rect(r: Box2) -> Box2 {
     area(r.x + r.w - 28., r.y + (r.h - 14.) / 2., 28., 14.)
 }
 
+pub(super) fn quota_actions(r: Box2) -> [(Hit, Box2); 2] {
+    [
+        (Hit::QuotaOpen, area(r.x, r.y, 110., r.h)),
+        (Hit::QuotaRefresh, area(r.x + 118., r.y, 82., r.h)),
+    ]
+}
+
 pub(super) fn preset_rect(r: Box2, i: usize) -> Box2 {
     area(r.x + 22. * i as f32, r.y + r.h + 5., 14., 14.)
 }
@@ -128,7 +136,7 @@ pub(super) fn edit_text(r: Box2) -> Box2 {
     area(r.x + 10., r.y + (r.h - 20.) / 2., r.w - 20., 20.)
 }
 
-pub(super) fn alpha_note(label: Box2, r: Box2) -> Box2 {
+pub(super) fn field_note(label: Box2, r: Box2) -> Box2 {
     area(label.x, r.y + r.h + 6., r.x + r.w - label.x, 18.)
 }
 
@@ -148,8 +156,8 @@ impl Ui {
         if self.popup_open && self.popup == Some(k) {
             let p = preset_rect(r, 0);
             p.y + p.h
-        } else if k == Key::Alpha && self.draft.bg_alpha == 0 {
-            let note = alpha_note(r, r);
+        } else if k.field_note(&self.draft).is_some() {
+            let note = field_note(r, r);
             note.y + note.h
         } else {
             r.y + r.h
@@ -167,7 +175,9 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = !matches!(row.kind, Switch | Number);
+            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::EnableQuota
+                | Key::EnableNotifications | Key::NotificationsWpnDb | Key::NotificationsShowBody)
+                || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
                 y += tallest + 4.;
                 column = 0;
@@ -181,9 +191,16 @@ impl Ui {
                 Number => 88.,
                 Segments => row.key.segment_names().iter()
                     .map(|name| segment_width(name) + SEGMENT_GAP).sum::<f32>() - SEGMENT_GAP,
+                Switch if row.key == Key::EnableQuota => 244.,
                 Switch => 32.,
             };
-            let metrics = row_layout(width, min);
+            let mut metrics = row_layout(width, min);
+            if matches!(row.key, Key::NeteaseCdpPort | Key::NotificationsWpnDb) {
+                metrics.label_width = 208.;
+                metrics.stacked = width < metrics.label_width + min;
+                metrics.control_width = if metrics.stacked { width } else { width - metrics.label_width };
+                metrics.height = if metrics.stacked { 58. } else { 40. };
+            }
             let x = heading.x + column as f32 * (cell + g.gap);
             let label = area(
                 x,
@@ -245,6 +262,9 @@ impl Ui {
 
     pub(super) fn scroll_limit(&self) -> f32 {
         let v = self.viewport();
+        if self.page == QUOTA_PAGE {
+            return (self.quota_layout().bottom + self.scroll + 14. - v.y - v.h).max(0.);
+        }
         self.rows(self.page)
             .into_iter()
             .map(|(row, _, field)| self.row_bottom(row.key, field) + self.scroll + 12. - v.y - v.h)
@@ -269,6 +289,7 @@ impl Ui {
         match hit {
             Hit::Close => area(w - 40., 8., 28., 28.),
             Hit::Advanced => area(w - 168., 8., 120., 28.),
+            Hit::Nav(QUOTA_PAGE) if !self.draft.settings_advanced => area(12., 206., 152., 32.),
             Hit::Nav(i) => area(
                 12.,
                 56. + 36. * i as f32 + if i >= 3 { 16. } else { 0. },
@@ -289,8 +310,14 @@ impl Ui {
     pub(super) fn targets(&self) -> Vec<(Hit, Box2)> {
         let mut out = Vec::new();
         let mut popup_field = None;
-        for id in (0..self.page_count()).map(Hit::Nav).chain([Hit::Advanced, Hit::Close]) {
+        for id in (0..PAGES.len()).filter(|&i| self.page_visible(i)).map(Hit::Nav)
+            .chain([Hit::Advanced, Hit::Close])
+        {
             out.push((id, self.chrome(id)));
+        }
+        if self.page == QUOTA_PAGE {
+            out.extend(self.quota_layout().targets);
+            return out;
         }
         for (row, _, r) in self.rows(self.page) {
             let k = row.key;
@@ -317,7 +344,12 @@ impl Ui {
                     let s = slider_rects(r);
                     out.extend([(Hit::Field(k), s.band), (Hit::Readout(k), s.readout)]);
                 }
-                Switch => out.push((Hit::Field(k), switch_rect(r))),
+                Switch => {
+                    out.push((Hit::Field(k), switch_rect(r)));
+                    if k == Key::EnableQuota && self.quota_actions_enabled() {
+                        out.extend(quota_actions(r));
+                    }
+                }
                 Text | Number => out.push((Hit::Field(k), r)),
             }
         }
@@ -341,9 +373,10 @@ impl Ui {
             .find(|(id, r)| {
                 let content = matches!(
                     id, Hit::Segment(..) | Hit::Readout(_) | Hit::Field(_) |
-                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_)
+                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_) | Hit::QuotaOpen | Hit::QuotaRefresh
                 );
-                (!content || in_view) && inside(*r)
+                let in_body = matches!(id, Hit::Quota(a) if !a.footer());
+                (!(content || in_body) || in_view) && inside(*r)
             })
             .map(|(id, _)| id)
     }
@@ -360,6 +393,69 @@ impl Ui {
 mod tests {
     use super::*;
     use crate::config::Config;
+
+    #[test]
+    fn cjk_and_hotkey_edits_share_pointer_keyboard_and_note_geometry() {
+        let mut u = Ui::new(Config { settings_advanced: true, ..Default::default() });
+        for key in [Key::CjkFamily, Key::FavoriteHotkey, Key::NeteaseCdpPort] {
+            u.change_page(key.row().page);
+            u.reveal(key);
+            let id = Hit::Field(key);
+            assert!(u.keyboard_targets().contains(&id));
+            let edit = u.edit_rect(key);
+            let note = field_note(u.boxes(key).0, edit);
+            assert!(u.row_bottom(key, edit) >= note.y + note.h);
+            for scale in [1., 1.25, 1.5] {
+                let p = edit_text(edit).physical(scale);
+                assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(id));
+            }
+        }
+    }
+
+    #[test]
+    fn quota_actions_require_applied_opt_in_and_share_pointer_and_keyboard_bounds() {
+        for width in [640., 860., 1200.] {
+            let mut u = Ui::new(Config::default());
+            let k = Key::EnableQuota;
+            u.bounds.w = width;
+            u.change_page(k.row().page);
+            u.set(k, "true".into());
+            u.reveal(k);
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaOpen));
+            u.mark_saved(u.draft.clone());
+            let r = u.boxes(k).1;
+            for (hit, button) in quota_actions(r) {
+                assert!(button.x + button.w < switch_rect(r).x);
+                assert!(u.keyboard_targets().contains(&hit));
+                let p = button.physical(1.5);
+                assert_eq!(u.hit((p.left + 2.) as i32, (p.top + 2.) as i32, 1.5), Some(hit));
+            }
+            u.set(k, "false".into());
+            assert!(!u.keyboard_targets().contains(&Hit::QuotaRefresh));
+        }
+    }
+
+    #[test]
+    fn clipboard_readout_and_track_only_accept_input_when_enabled() {
+        let mut u = Ui::new(crate::config::Config::default());
+        let k = Key::ClipboardLimit;
+        u.page = k.row().page;
+        u.reveal(k);
+        let r = u.edit_rect(k).physical(1.5);
+        let point = ((r.left + r.right) as i32 / 2, (r.top + r.bottom) as i32 / 2);
+        assert!(!u.keyboard_targets().contains(&Hit::Field(k)));
+        assert!(!u.keyboard_targets().contains(&Hit::Readout(k)));
+        assert_ne!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
+        u.set(Key::EnableClipboard, "true".into());
+        assert!(u.keyboard_targets().contains(&Hit::Field(k)));
+        assert_eq!(u.hit(point.0, point.1, 1.5), Some(Hit::Readout(k)));
+        let track = slider_rects(u.boxes(k).1).track.physical(1.5);
+        u.drag(Hit::Field(k), track.right as i32, 1.5);
+        assert_eq!(u.draft.clipboard_limit, 100);
+        u.drag(Hit::Field(k), track.left as i32, 1.5);
+        assert_eq!(u.draft.clipboard_limit, 10);
+    }
 
     #[test]
     fn grid_breakpoints_match_specification() {
@@ -455,6 +551,27 @@ mod tests {
         for (name, r) in Key::FontKey.segment_names().iter().zip(seg) {
             assert_eq!(r.w, segment_width(name));
             assert!(r.x >= field.x && r.x + r.w <= field.x + field.w);
+        }
+    }
+
+    #[test]
+    fn all_themes_and_docks_have_matching_wrapped_pointer_and_keyboard_targets() {
+        use crate::config::{DockMode, Theme};
+        let mut u = Ui::new(Config::default());
+        u.bounds = area(0., 0., 640., 420.);
+        for (key, count) in [(Key::ThemeKey, Theme::ALL.len()), (Key::Dock, DockMode::ALL.len())] {
+            u.change_page(key.row().page);
+            let parts = segments(key, u.boxes(key).1);
+            assert_eq!(parts.len(), count);
+            let keys = u.keyboard_targets();
+            for (i, r) in parts.into_iter().enumerate() {
+                let hit = Hit::Segment(key, i);
+                assert!(keys.contains(&hit));
+                for scale in [1., 1.25, 1.5] {
+                    let p = r.physical(scale);
+                    assert_eq!(u.hit(p.left as i32, p.top as i32, scale), Some(hit));
+                }
+            }
         }
     }
 

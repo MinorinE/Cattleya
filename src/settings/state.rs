@@ -10,7 +10,7 @@ pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Opt
     }
     static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
     Some(SAMPLE.get_or_init(|| MediaSnapshot {
-        order: Default::default(), timeline: None, app: String::new(), status: "Paused",
+        track_id: 0, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
         title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
         cover_bytes: [].as_slice().into(), cover_hash: 0,
     }))
@@ -27,6 +27,9 @@ pub(super) enum Hit {
     Status,
     Advanced,
     Button(usize),
+    QuotaOpen,
+    QuotaRefresh,
+    Quota(QuotaAction),
     Close,
     Preset(usize),
 }
@@ -89,6 +92,7 @@ pub(super) struct Ui {
     pub(super) popup: Option<Key>,
     pub(super) popup_open: bool,
     pub(super) editing: Option<Key>,
+    pub(super) quota: quota_page::Form,
     pub(super) springs: HashMap<Motion, Spring>,
     pub(super) fade: Option<Fade>,
     pub(super) pulses: HashMap<Key, Instant>,
@@ -119,6 +123,7 @@ impl Ui {
             popup: None,
             popup_open: false,
             editing: None,
+            quota: Default::default(),
             springs: HashMap::new(),
             fade: None,
             pulses: HashMap::new(),
@@ -154,10 +159,14 @@ impl Ui {
         sp.value
     }
     pub(super) fn change_page(&mut self, page: usize) {
-        if page >= self.page_count() {
+        if !self.page_visible(page) {
             return;
         }
         if self.page != page {
+            if self.page == QUOTA_PAGE {
+                self.quota = Default::default();
+            }
+            self.focus = Some(Hit::Nav(page));
             self.reset_armed = None;
             self.springs.remove(&Motion::Scroll);
             self.scroll = 0.;
@@ -181,11 +190,14 @@ impl Ui {
         if k.assign(&mut self.draft, &v).is_ok() {
             self.raw.remove(&k);
             if k == ThemeKey {
-                for ck in [Bg, TitleColor, ArtistColor, Accent] {
+                for ck in [Bg, TitleColor, ArtistColor, Accent, Alpha] {
                     self.raw.remove(&ck);
                 }
             } else if k == FontKey {
                 self.raw.remove(&Family);
+            } else if k == EnableClipboard && !self.draft.enable_clipboard {
+                // An invalid, now disabled readout must not block opting out.
+                self.raw.remove(&ClipboardLimit);
             }
         } else {
             self.raw.insert(k, v);
@@ -224,8 +236,13 @@ impl Ui {
     pub(super) fn preview_candidate(&self, displayed: &Config, dpi: u32) -> Option<Config> {
         let mut candidate = self.draft.clone();
         candidate.autostart = displayed.autostart; // System settings take effect only on Apply/Save.
+        candidate.copy_modules_from(displayed);
         (candidate != *displayed && Self::fits(&candidate, dpi)).then_some(candidate)
     }
+    pub(super) fn quota_actions_enabled(&self) -> bool {
+        self.base.enable_quota && self.draft.enable_quota
+    }
+
     pub(super) fn mark_saved(&mut self, draft: Config) {
         self.base = draft;
         self.raw.clear();
@@ -241,7 +258,7 @@ impl Ui {
         self.popup_open = false;
         self.popup = None;
         self.pressed = None;
-        if self.page >= self.page_count() {
+        if self.page == QUOTA_PAGE || !self.page_visible(self.page) {
             self.change_page(0);
             self.focus = None;
         }
@@ -254,6 +271,9 @@ impl Ui {
             && [Bg, TitleColor, ArtistColor, Accent]
                 .into_iter()
                 .all(|k| !self.raw.contains_key(&k));
+        let preset_alpha = theme_changed && !self.raw.contains_key(&Alpha)
+            && self.base.bg_alpha == self.base.theme.preset_alpha()
+            && self.draft.bg_alpha == self.draft.theme.preset_alpha();
         let font_changed = self.value(FontKey) != FontKey.value(&self.base);
         let font_preset_only = font_changed
             && !self.raw.contains_key(&Family)
@@ -263,7 +283,7 @@ impl Ui {
                 if theme_preset_only && matches!(r.key, Bg | TitleColor | ArtistColor | Accent) {
                     return false;
                 }
-                if font_preset_only && r.key == Family {
+                if (font_preset_only && r.key == Family) || (preset_alpha && r.key == Alpha) {
                     return false;
                 }
                 self.value(r.key) != r.key.value(&self.base)
@@ -285,12 +305,9 @@ impl Ui {
         self.scroll_goal = (self.scroll_goal + delta).clamp(0., self.scroll_limit());
         self.scroll_until = Some(Instant::now() + Duration::from_millis(800));
     }
-    pub(super) fn page_count(&self) -> usize {
-        if self.draft.settings_advanced {
-            PAGES.len()
-        } else {
-            3
-        }
+    pub(super) fn page_visible(&self, i: usize) -> bool {
+        i < 3 || i < PAGES.len() && (self.draft.settings_advanced
+            || i == QUOTA_PAGE && self.base.enable_quota)
     }
     pub(super) fn drag(&mut self, id: Hit, x: i32, scale: f32) {
         if let Hit::Field(k) = id {
@@ -347,7 +364,7 @@ mod tests {
         let Some(sample) = media_for_card(None, true) else { panic!("missing sample") };
         assert!(media_for_card(None, false).is_none());
         let mut real = MediaSnapshot {
-            order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
+            track_id: 0, liked: None, order: Default::default(), timeline: None, app: "player".into(), status: "Playing",
             title: "Live title".into(), artist: "Live artist".into(), album: String::new(),
             cover_bytes: [1u8, 2, 3].as_slice().into(), cover_hash: 7,
         };
@@ -363,12 +380,93 @@ mod tests {
     }
 
     #[test]
+    fn netease_settings_preview_independently_and_restore_on_cancel() {
+        let saved = Config::default();
+        let mut ui = Ui::new(saved.clone());
+        ui.set(NeteaseLogProgress, "false".into());
+        ui.set(NeteaseCdpPort, "1023".into());
+        assert_eq!(ui.invalid(96).map(|(key, _)| key), Some(NeteaseCdpPort));
+        let Some(log_off) = ui.preview_candidate(&saved, 96) else { panic!("missing log preview") };
+        assert!(!log_off.netease_log_progress && log_off.netease_cdp_port == 0);
+        ui.set(NeteaseCdpPort, "9223".into());
+        assert!(ui.preview_candidate(&log_off, 96).is_some_and(|c| c.netease_cdp_port == 9223));
+        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
+    }
+
+    #[test]
+    fn cjk_and_hotkey_preview_validate_and_cancel_independently() {
+        let saved = Config::default();
+        let mut ui = Ui::new(saved.clone());
+        ui.set(CjkFamily, "Yu Gothic UI".into());
+        ui.set(FavoriteHotkey, "Ctrl+".into());
+        assert_eq!(ui.invalid(96).map(|(k, _)| k), Some(FavoriteHotkey));
+        let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
+        assert_eq!(preview.cjk_font_family, "Yu Gothic UI");
+        assert_eq!(preview.favorite_hotkey, saved.favorite_hotkey);
+        ui.set(FavoriteHotkey, "Alt+Shift+F11".into());
+        assert!(ui.invalid(96).is_none());
+        assert!(ui.preview_candidate(&preview, 96).is_some_and(|c| c.favorite_hotkey == "Alt+Shift+F11"));
+        ui.set(FontKey, "1".into());
+        assert_eq!(ui.draft.cjk_font_family, "Yu Gothic UI");
+        ui.set(FavoriteHotkey, String::new());
+        assert!(ui.preview_candidate(&saved, 96).is_some_and(|c| c.favorite_hotkey.is_empty()));
+        assert!(ui.reset_to_saved() == saved && ui.draft == saved);
+    }
+
+    #[test]
     fn autostart_is_not_applied_by_live_preview() {
         let saved = Config::default();
         let mut u = Ui::new(saved.clone());
         u.set(Autostart, "true".into());
         assert!(u.preview_candidate(&saved, 96).is_none());
         assert!(u.draft.autostart && !u.base.autostart);
+    }
+
+    #[test]
+    fn preview_cannot_start_or_stop_lyrics_even_with_other_visual_edits() {
+        for enabled in [false, true] {
+            let saved = Config { enable_lyrics: enabled, ..Default::default() };
+            let mut ui = Ui::new(saved.clone());
+            ui.set(EnableLyrics, (!enabled).to_string());
+            assert!(ui.preview_candidate(&saved, 96).is_none());
+            ui.set(Alpha, "0".into());
+            let Some(preview) = ui.preview_candidate(&saved, 96) else { panic!("missing preview") };
+            assert_eq!(preview.enable_lyrics, enabled);
+            assert_eq!(preview.bg_alpha, 0);
+        }
+    }
+
+    #[test]
+    fn toolbox_drafts_neither_opt_in_nor_trim_the_live_history() {
+        let saved = Config::default();
+        let mut u = Ui::new(saved.clone());
+        u.set(EnableTodo, "true".into());
+        u.set(EnableClipboard, "true".into());
+        u.set(ClipboardLimit, "63".into());
+        u.set(EnableQuota, "true".into());
+        assert_eq!(u.dirty(), 4);
+        u.set(EnableNotifications, "true".into());
+        u.set(NotificationsWpnDb, "true".into());
+        u.set(NotificationsShowBody, "true".into());
+        assert_eq!(u.dirty(), 7);
+        assert!(u.preview_candidate(&saved, 96).is_none());
+        u.set(Alpha, "0".into());
+        let Some(shown) = u.preview_candidate(&saved, 96) else { panic!("missing visual preview") };
+        assert_eq!(shown.bg_alpha, 0);
+        assert!(!shown.toolbox_enabled());
+        assert!(!shown.notifications_show_body && !shown.notifications_wpn_db);
+        assert_eq!(shown.clipboard_limit, 30);
+
+        let active = u.draft.clone();
+        u.mark_saved(active.clone());
+        u.set(ClipboardLimit, "10".into());
+        assert!(u.preview_candidate(&active, 96).is_none());
+        u.set(ClipboardLimit, "101".into());
+        assert_eq!(u.invalid(96).map(|(k, _)| k), Some(ClipboardLimit));
+        u.set(EnableClipboard, "false".into());
+        assert!(u.invalid(96).is_none());
+        assert!(u.preview_candidate(&active, 96).is_none());
+        assert!(u.reset_to_saved() == active);
     }
 
     #[test]
@@ -423,6 +521,23 @@ mod tests {
         }
         u.set(Alpha, alpha);
         assert_eq!(u.dirty(), 0);
+    }
+
+    #[test]
+    fn glass_theme_previews_as_one_change_and_respects_manual_opacity() {
+        let mut u = Ui::new(Config::default());
+        u.set(Alpha, "256".into());
+        u.set(ThemeKey, (Theme::Mist as usize).to_string());
+        assert_eq!(u.value(Alpha), "210");
+        assert_eq!(u.dirty(), 1);
+        assert!(u.invalid(120).is_none());
+        u.set(Alpha, "137".into());
+        u.set(ThemeKey, (Theme::Frost as usize).to_string());
+        assert_eq!(u.dirty(), 2);
+        assert_eq!(u.value(Alpha), "137");
+        u.reset_to_saved();
+        assert_eq!(u.dirty(), 0);
+        assert_eq!(u.value(Alpha), "240");
     }
 
     #[test]

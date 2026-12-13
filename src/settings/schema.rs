@@ -1,5 +1,6 @@
 //! The inventory order is also the tab order within each page.
 use super::*;
+use crate::config::{MAX_CLIPBOARD_LIMIT, MIN_CLIPBOARD_LIMIT};
 
 macro_rules! settings {
     ($(($key:ident, $label:literal, $page:literal, $kind:expr)),+ $(,)?) => {
@@ -52,6 +53,16 @@ settings![
     (HideOnFullscreen, "全屏时隐藏", 2, Switch),
     (Through, "鼠标穿透", 2, Switch),
     (Fps, "帧率档位", 2, Segments),
+    (EnableTodo, "待办清单", 2, Switch),
+    (EnableClipboard, "剪贴板历史", 2, Switch),
+    (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.)),
+    (EnableQuota, "Agent 额度", 2, Switch),
+    (EnableNotifications, "闪烁与本机提醒", 2, Switch),
+    (NotificationsWpnDb, "读取 Windows 通知库（实验）", 2, Switch),
+    (NotificationsShowBody, "显示提醒详情", 2, Switch),
+    (EnableLyrics, "同步歌词", 2, Switch),
+    (LyricsInIsland, "灵动岛歌词", 2, Switch),
+    (LyricsTranslation, "歌词译文", 2, Switch),
     (Width, "画布宽度", 3, Number),
     (Height, "画布高度", 3, Number),
     (Bg, "背景色", 3, Color),
@@ -59,6 +70,7 @@ settings![
     (ArtistColor, "歌手色", 3, Color),
     (Accent, "强调色", 3, Color),
     (Family, "自定义字体名", 4, Text),
+    (CjkFamily, "中日文字体", 4, Text),
     (TitleSize, "歌名字号", 4, Number),
     (ArtistSize, "歌手字号", 4, Number),
     (X, "位置 X", 5, Number),
@@ -68,6 +80,9 @@ settings![
     (Distance, "边缘吸附距离", 5, Number),
     (App, "首选播放器", 6, Text),
     (Fallback, "回退到其他播放器", 6, Switch),
+    (FavoriteHotkey, "喜欢快捷键", 6, Text),
+    (NeteaseLogProgress, "网易云日志进度", 6, Switch),
+    (NeteaseCdpPort, "网易云 CDP 端口（高级/可选）", 6, Number),
 ];
 impl Key {
     pub(super) fn row(self) -> Row {
@@ -91,6 +106,7 @@ impl Key {
             IslandScale => format!("{:.2}", c.island_scale),
             MiniScale => format!("{:.2}", c.mini_scale),
             Family => c.font_family.to_string(),
+            CjkFamily => c.cjk_font_family.clone(),
             TitleSize => c.title_size.to_string(),
             ArtistSize => c.artist_size.to_string(),
             Dock => (c.dock_mode as usize).to_string(),
@@ -106,6 +122,9 @@ impl Key {
             IslandWidth => c.island_width.to_string(),
             Fps => (c.fps_mode as usize).to_string(),
             App => c.preferred_app.clone().unwrap_or_default(),
+            FavoriteHotkey => c.favorite_hotkey.clone(),
+            NeteaseLogProgress => c.netease_log_progress.to_string(),
+            NeteaseCdpPort => c.netease_cdp_port.to_string(),
             Fallback => c.fallback_any_player.to_string(),
             Spectrum => c.spectrum_enabled.to_string(),
             Progress => c.progress_enabled.to_string(),
@@ -113,6 +132,16 @@ impl Key {
             AlwaysOnTop => c.always_on_top.to_string(),
             Autostart => c.autostart.to_string(),
             HideOnFullscreen => c.hide_on_fullscreen.to_string(),
+            EnableTodo => c.enable_todo.to_string(),
+            EnableClipboard => c.enable_clipboard.to_string(),
+            EnableQuota => c.enable_quota.to_string(),
+            EnableNotifications => c.enable_notifications.to_string(),
+            NotificationsWpnDb => c.notifications_wpn_db.to_string(),
+            NotificationsShowBody => c.notifications_show_body.to_string(),
+            EnableLyrics => c.enable_lyrics.to_string(),
+            LyricsInIsland => c.lyrics_in_island.to_string(),
+            LyricsTranslation => c.lyrics_translation.to_string(),
+            ClipboardLimit => c.clipboard_limit.to_string(),
         }
     }
     pub(super) fn assign(self, c: &mut Config, v: &str) -> std::result::Result<(), String> {
@@ -221,6 +250,12 @@ impl Key {
                 }
                 c.set_font_family(v.to_owned());
             }
+            CjkFamily => {
+                if v.contains(['\0', '\n', '\r']) {
+                    return Err(bad());
+                }
+                c.cjk_font_family = v.to_owned();
+            }
             TitleSize => {
                 c.title_size = v
                     .parse::<f32>()
@@ -240,7 +275,7 @@ impl Key {
                     })?;
             }
             Dock => {
-                c.dock_mode = *MODES
+                c.dock_mode = *DockMode::ALL
                     .get(v.parse::<usize>().map_err(|_| bad())?)
                     .ok_or_else(bad)?
             }
@@ -280,6 +315,17 @@ impl Key {
                     .ok_or_else(bad)?
             }
             App => c.preferred_app = (!v.is_empty()).then(|| v.to_owned()),
+            FavoriteHotkey => {
+                if !v.is_empty() && (v.contains(['\r', '\n']) || crate::desktop::parse_hotkey(v).is_none()) {
+                    return Err("请输入有效的快捷键（如 Ctrl+Alt+L），留空禁用。".into());
+                }
+                c.favorite_hotkey = v.to_owned();
+            }
+            NeteaseLogProgress => c.netease_log_progress = v.parse().map_err(|_| bad())?,
+            NeteaseCdpPort => {
+                c.netease_cdp_port = crate::config::parse_netease_cdp_port(v)
+                    .ok_or_else(|| "网易云 CDP 端口须为 0（关闭）或 1024 至 65535。".to_owned())?;
+            }
             Fallback => c.fallback_any_player = v.parse().map_err(|_| bad())?,
             Spectrum => c.spectrum_enabled = v.parse().map_err(|_| bad())?,
             Progress => c.progress_enabled = v.parse().map_err(|_| bad())?,
@@ -287,6 +333,20 @@ impl Key {
             AlwaysOnTop => c.always_on_top = v.parse().map_err(|_| bad())?,
             Autostart => c.autostart = v.parse().map_err(|_| bad())?,
             HideOnFullscreen => c.hide_on_fullscreen = v.parse().map_err(|_| bad())?,
+            EnableTodo => c.enable_todo = v.parse().map_err(|_| bad())?,
+            EnableClipboard => c.enable_clipboard = v.parse().map_err(|_| bad())?,
+            EnableQuota => c.enable_quota = v.parse().map_err(|_| bad())?,
+            EnableNotifications => c.enable_notifications = v.parse().map_err(|_| bad())?,
+            NotificationsWpnDb => c.notifications_wpn_db = v.parse().map_err(|_| bad())?,
+            NotificationsShowBody => c.notifications_show_body = v.parse().map_err(|_| bad())?,
+            EnableLyrics => c.enable_lyrics = v.parse().map_err(|_| bad())?,
+            LyricsInIsland => c.lyrics_in_island = v.parse().map_err(|_| bad())?,
+            LyricsTranslation => c.lyrics_translation = v.parse().map_err(|_| bad())?,
+            ClipboardLimit => {
+                c.clipboard_limit = v.parse::<u32>().ok()
+                    .filter(|n| (MIN_CLIPBOARD_LIMIT..=MAX_CLIPBOARD_LIMIT).contains(n))
+                    .ok_or_else(|| format!("剪贴板保留条数必须在 {MIN_CLIPBOARD_LIMIT} 到 {MAX_CLIPBOARD_LIMIT} 之间。"))?;
+            }
         }
         Ok(())
     }
@@ -298,6 +358,9 @@ impl Key {
             OffsetX | OffsetY => c.dock_mode != DockMode::Island,
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
+            LyricsInIsland | LyricsTranslation => !c.enable_lyrics,
+            ClipboardLimit => !c.enable_clipboard,
+            NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
             _ => false,
@@ -315,12 +378,139 @@ mod tests {
     use super::*;
     #[test]
     fn inventory_and_lookup_agree() {
-        assert_eq!(ROWS.len(), 38);
-        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 22);
+        assert_eq!(ROWS.len(), 52);
+        assert_eq!(ROWS.iter().filter(|r| r.page < 3).count(), 32);
         for r in ROWS {
             assert_eq!(r.key.row().key, r.key);
         }
     }
+    #[test]
+    fn notification_details_require_the_master_switch() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        assert!(NotificationsShowBody.dim(&draft));
+        assert!(NotificationsWpnDb.dim(&draft));
+        for key in [EnableNotifications, NotificationsWpnDb, NotificationsShowBody] {
+            assert!(!key.dim(&draft));
+            assert!(key.assign(&mut draft, "yes").is_err());
+            assert_eq!(key.value(&draft), "false");
+            assert!(key.assign(&mut draft, "true").is_ok());
+            copy_field(&mut saved, &draft, key);
+            assert_eq!(key.value(&saved), "true");
+        }
+        assert!(EnableNotifications.assign(&mut saved, "false").is_ok());
+        assert!(NotificationsShowBody.dim(&saved));
+        assert!(NotificationsWpnDb.dim(&saved));
+        assert!(!saved.toolbox_enabled());
+    }
+
+    #[test]
+    fn lyric_switches_preserve_preferences_when_disabled() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        assert!(LyricsInIsland.dim(&draft) && LyricsTranslation.dim(&draft));
+        assert!(EnableLyrics.assign(&mut draft, "true").is_ok());
+        for key in [LyricsInIsland, LyricsTranslation] {
+            assert!(!key.dim(&draft));
+            assert!(key.assign(&mut draft, "false").is_ok());
+            assert!(key.assign(&mut draft, "invalid").is_err());
+            copy_field(&mut saved, &draft, key);
+            assert_eq!(key.value(&saved), "false");
+        }
+        copy_field(&mut saved, &draft, EnableLyrics);
+        assert_eq!(EnableLyrics.value(&saved), "true");
+        assert!(!saved.toolbox_enabled());
+        assert!(EnableLyrics.assign(&mut saved, "false").is_ok());
+        assert!(LyricsInIsland.dim(&saved) && LyricsTranslation.dim(&saved));
+        assert!(!saved.lyrics_in_island && !saved.lyrics_translation);
+    }
+
+    #[test]
+    fn netease_controls_validate_and_copy_independently() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        assert!(NeteaseLogProgress.assign(&mut draft, "false").is_ok());
+        assert!(NeteaseLogProgress.assign(&mut draft, "no").is_err());
+        copy_field(&mut saved, &draft, NeteaseLogProgress);
+        assert_eq!(NeteaseLogProgress.value(&saved), "false");
+        for valid in ["1024", "9223", "65535", "0"] {
+            assert!(NeteaseCdpPort.assign(&mut draft, valid).is_ok());
+            for invalid in ["", "1", "1023", "65536", "-1", "1234.5"] {
+                assert!(NeteaseCdpPort.assign(&mut draft, invalid).is_err());
+                assert_eq!(NeteaseCdpPort.value(&draft), valid);
+            }
+            copy_field(&mut saved, &draft, NeteaseCdpPort);
+            assert_eq!(NeteaseCdpPort.value(&saved), valid);
+            assert!(!saved.netease_log_progress);
+        }
+    }
+
+    #[test]
+    fn optional_font_and_hotkey_validate_copy_and_clear() {
+        let mut c = Config::default();
+        let mut saved = c.clone();
+        for (key, value, invalid) in [
+            (CjkFamily, "Noto Serif SC", "Noto\0Serif"),
+            (FavoriteHotkey, "Ctrl+Shift+F9", "Ctrl++L"),
+        ] {
+            assert!(key.assign(&mut c, value).is_ok());
+            assert!(key.assign(&mut c, invalid).is_err());
+            copy_field(&mut saved, &c, key);
+            assert_eq!(key.value(&saved), value);
+            assert!(key.assign(&mut c, "   ").is_ok());
+            assert!(key.value(&c).is_empty());
+        }
+        assert_eq!(c.effective_font_family(), Config::default().effective_font_family());
+    }
+
+    #[test]
+    fn toolbox_controls_validate_and_copy_independently() {
+        let mut c = Config::default();
+        let mut saved = c.clone();
+        assert!(ClipboardLimit.dim(&c));
+        assert!(EnableTodo.assign(&mut c, "true").is_ok());
+        assert!(ClipboardLimit.dim(&c));
+        assert!(EnableClipboard.assign(&mut c, "true").is_ok());
+        assert!(!ClipboardLimit.dim(&c));
+        for limit in ["10", "73", "100"] {
+            assert!(ClipboardLimit.assign(&mut c, limit).is_ok());
+            assert_eq!(ClipboardLimit.value(&c), limit);
+        }
+        for invalid in ["9", "101", "-1", "10.1", ""] {
+            assert!(ClipboardLimit.assign(&mut c, invalid).is_err());
+            assert_eq!(c.clipboard_limit, 100);
+        }
+        assert!(EnableQuota.assign(&mut c, "yes").is_err());
+        assert!(!c.enable_quota);
+        assert!(EnableQuota.assign(&mut c, "true").is_ok());
+        for key in [EnableTodo, EnableClipboard, ClipboardLimit, EnableQuota] {
+            copy_field(&mut saved, &c, key);
+            assert_eq!(key.value(&saved), key.value(&c));
+        }
+        assert!(saved.enable_todo && saved.enable_clipboard && saved.enable_quota);
+        assert_eq!(saved.clipboard_limit, 100);
+    }
+
+    #[test]
+    fn strip_and_theme_segments_round_trip_without_resetting_custom_opacity() {
+        let mut c = Config::default();
+        for mode in DockMode::ALL {
+            let value = (mode as usize).to_string();
+            assert!(Dock.assign(&mut c, &value).is_ok());
+            assert_eq!(Dock.value(&c), value);
+        }
+        assert_eq!(c.dock_mode, DockMode::Strip);
+        for theme in Theme::ALL {
+            let value = (theme as usize).to_string();
+            assert!(ThemeKey.assign(&mut c, &value).is_ok());
+            assert_eq!(ThemeKey.value(&c), value);
+            assert_eq!(c.bg_alpha, theme.preset_alpha());
+        }
+        assert!(Alpha.assign(&mut c, "0").is_ok());
+        assert!(ThemeKey.assign(&mut c, "0").is_ok());
+        assert_eq!(c.bg_alpha, 0);
+    }
+
     #[test]
     fn advanced_count_and_validation() {
         let defaults = Config::default();
@@ -353,6 +543,7 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         CardScale => dst.card_scale = src.card_scale,
         IslandScale => dst.island_scale = src.island_scale,
         Family => dst.font_family = src.font_family.clone(),
+        CjkFamily => dst.cjk_font_family.clone_from(&src.cjk_font_family),
         TitleSize => dst.title_size = src.title_size,
         ArtistSize => dst.artist_size = src.artist_size,
         Dock => dst.dock_mode = src.dock_mode,
@@ -369,6 +560,9 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         IslandWidth => dst.island_width = src.island_width,
         Fps => dst.fps_mode = src.fps_mode,
         App => dst.preferred_app = src.preferred_app.clone(),
+        FavoriteHotkey => dst.favorite_hotkey.clone_from(&src.favorite_hotkey),
+        NeteaseLogProgress => dst.netease_log_progress = src.netease_log_progress,
+        NeteaseCdpPort => dst.netease_cdp_port = src.netease_cdp_port,
         Fallback => dst.fallback_any_player = src.fallback_any_player,
         Spectrum => dst.spectrum_enabled = src.spectrum_enabled,
         Progress => dst.progress_enabled = src.progress_enabled,
@@ -376,5 +570,15 @@ pub(super) fn copy_field(dst: &mut Config, src: &Config, key: Key) {
         AlwaysOnTop => dst.always_on_top = src.always_on_top,
         Autostart => dst.autostart = src.autostart,
         HideOnFullscreen => dst.hide_on_fullscreen = src.hide_on_fullscreen,
+        EnableTodo => dst.enable_todo = src.enable_todo,
+        EnableClipboard => dst.enable_clipboard = src.enable_clipboard,
+        EnableQuota => dst.enable_quota = src.enable_quota,
+        EnableNotifications => dst.enable_notifications = src.enable_notifications,
+        NotificationsWpnDb => dst.notifications_wpn_db = src.notifications_wpn_db,
+        NotificationsShowBody => dst.notifications_show_body = src.notifications_show_body,
+        EnableLyrics => dst.enable_lyrics = src.enable_lyrics,
+        LyricsInIsland => dst.lyrics_in_island = src.lyrics_in_island,
+        LyricsTranslation => dst.lyrics_translation = src.lyrics_translation,
+        ClipboardLimit => dst.clipboard_limit = src.clipboard_limit,
     }
 }

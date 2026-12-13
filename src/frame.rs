@@ -1,5 +1,6 @@
 //! Demand-driven frame scheduling: one waitable timer for the card and settings.
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
@@ -14,7 +15,8 @@ use windows::Win32::UI::HiDpi::GetDpiForWindow;
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::FULLSCREEN_HIDDEN;
-use crate::interaction::{advance_dock, arm_mini_peek, resize_frame_due, HOVER, MORPH, PRESS};
+use crate::interaction::{self, advance_dock, arm_mini_peek, resize_frame_due, DEEP, DEEP_T,
+    HOVER, MODULE, MORPH, PRESS};
 use crate::render::{self, Pace};
 use crate::{config, log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WM_APP_DPI_REDRAW};
 
@@ -30,11 +32,41 @@ thread_local! {
     pub(crate) static FALLBACK_TIMER: Cell<bool> = const { Cell::new(false) };
     static WINDOW_TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static DOCK_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
+    static BADGE: RefCell<Option<(Rc<str>, Instant)>> = const { RefCell::new(None) };
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) fn notification_eligible(c: &config::Config) -> bool {
+    c.enable_notifications && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)
+        && !FULLSCREEN_HIDDEN.get() && MORPH.get() == 0.0 && !DEEP.get() && DEEP_T.get() == 0.0
+        && !interaction::pointer_busy() && !crate::inline_edit::is_open() && settings::preview_page().is_none()
+}
+
+pub(crate) fn show_notification(text: String, now: Instant) {
+    BADGE.replace(Some((text.into(), now + Duration::from_secs(3))));
+}
+
+pub(crate) fn dismiss_notification() -> bool { BADGE.take().is_some() }
+
+fn notification_at(c: &config::Config, expanded: bool, now: Instant) -> Option<(Rc<str>, Instant)> {
+    BADGE.with(|slot| {
+        let mut current = slot.borrow_mut();
+        let (_, until) = current.as_ref()?;
+        if now >= *until || expanded || !notification_eligible(c) { *current = None; }
+        current.clone()
+    })
+}
+
+fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> Option<bool> {
+    if !c.enable_lyrics { return None; }
+    if depth >= 0.5 && module == render::ActiveModule::Music { return Some(true); }
+    (c.lyrics_in_island && morph < 0.30
+        && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
 }
 
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() {
+        dismiss_notification();
         PACE.set(Pace::Idle);
         sync_dock_timer(hwnd, None)?;
         RENDERER.with(|slot| {
@@ -46,11 +78,26 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
-    let config = CONFIG.with(|slot| slot.borrow().clone());
+    let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
+    // Arrival already requested this paint. While the badge replaces the
+    // lyrics, arm only its expiry; then sample the current line, not an old one.
+    let badge = notification_at(&config, expanded, Instant::now());
+    let (caption, change) = if let Some((_, until)) = &badge {
+        (None, Some(*until))
+    } else {
+        lyric_target(&config, MORPH.get(), DEEP_T.get(), MODULE.get())
+            .zip(media.as_deref()).and_then(|(deep, m)| {
+                let preview = interaction::seek_preview(Some(m));
+                crate::LYRICS.with(|slot| slot.borrow().as_ref()
+                    .map(|engine| engine.sample(m, Instant::now(), deep, preview)))
+            }).unwrap_or_default()
+    };
+    // All discrete UI events share the earliest deadline.
+    let deadline = deadline.into_iter().chain(interaction::list_deadline(&config, dpi)).chain(change).min();
     sync_dock_timer(hwnd, deadline)?;
-    RENDERER.with(|slot| {
+    RENDERER.with(|slot| -> Result<()> {
         // WIC/COM and Win32 can dispatch another window message during a frame.
         let Ok(mut state) = slot.try_borrow_mut() else {
             PAINT_AGAIN.set(true);
@@ -58,16 +105,23 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
         };
         if let Some(renderer) = state.as_mut() {
             let preview = settings::preview_page();
-            // On the docking page leave the island/Mini folded for its own live preview.
-            let show_main = expanded || (!crate::interaction::is_dragging() && preview.is_some_and(|page| page != 1));
+            // On the docking page leave the chosen dock folded for its own live preview.
+            let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
-            let frame = renderer.paint(hwnd, &config, dpi, shown, show_main, HOVER.get(), PRESS.get());
-            if config.dock_mode.is_mini() && frame.is_ok() {
+            let frame = interaction::with_module_view(|view| {
+                let notification_badge = badge.as_ref().map(|(label, _)| label.as_ref());
+                let view = render::ModuleView { notification_badge, ..view };
+                renderer.paint(hwnd, &config, dpi, shown, caption, show_main, DEEP.get(),
+                    MODULE.get(), view, HOVER.get(), PRESS.get())
+            });
+            if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
-                if end.is_some() { sync_dock_timer(hwnd, end)?; }
+                if end.is_some() { sync_dock_timer(hwnd, deadline.into_iter().chain(end).min())?; }
             }
             let previous_morph = MORPH.replace(renderer.morph());
-            if config.dock_mode.is_mini() && (previous_morph == 0.0) != (renderer.morph() == 0.0) {
+            DEEP_T.set(renderer.deep_t());
+            if (previous_morph == 0.0) != (renderer.morph() == 0.0)
+                || (previous_morph == 1.0) != (renderer.morph() == 1.0) {
                 sync_audio();
             }
             let pace = match &frame {
@@ -76,6 +130,7 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
                     renderer.suspend();
                     Pace::Idle
                 }
+                Ok(_) if interaction::settling() => Pace::High,
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
             };
@@ -92,7 +147,8 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             PostMessageW(hwnd, WM_APP_DPI_REDRAW, WPARAM(0), LPARAM(0))?;
         }
         Ok(())
-    })
+    })?;
+    interaction::sync_inline(hwnd)
 }
 
 pub(crate) unsafe fn refresh_hz(hwnd: HWND) -> u32 {
@@ -222,7 +278,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
         main_period = interval;
         if let Some(clock) = timer.as_ref() {
             let deadline = interval.map(|_| main_deadline).into_iter()
-                .chain(settings::frame_deadline()).min();
+                .chain(DOCK_DEADLINE.get()).chain(settings::frame_deadline()).min();
             if let Some(deadline) = deadline {
                 if armed_for != Some(deadline) {
                     let due = -(deadline.saturating_duration_since(Instant::now())
@@ -239,8 +295,15 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
                 let wake = MsgWaitForMultipleObjects(Some(&[clock.handle]), false, INFINITE, QS_ALLINPUT);
                 if wake == WAIT_OBJECT_0 {
                     armed_for = None;
-                    if let Some(step) = interval.filter(|_| main_deadline <= Instant::now()) {
-                        warn("animation frame", redraw_frame(hwnd));
+                    // SetTimer also covers native modal loops and the low-res fallback.
+                    // Consume the same deadline just once, bypassing the progress gate.
+                    let now = Instant::now();
+                    let timed = DOCK_DEADLINE.get().is_some_and(|due| due <= now);
+                    if timed {
+                        warn("card deadline", sync_dock_timer(hwnd, None).and_then(|_| redraw(hwnd)));
+                    }
+                    if let Some(step) = interval.filter(|_| main_deadline <= now) {
+                        if !timed { warn("animation frame", redraw_timer(hwnd)); }
                         main_deadline += step;
                         let now = Instant::now();
                         if matches!(PACE.get(), Pace::Mini | Pace::Progress) || main_deadline <= now {
@@ -270,7 +333,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
 pub(crate) unsafe fn handle_timer(hwnd: HWND, id: usize) -> bool {
     match id {
         1 => {
-            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_frame(hwnd)); }
+            if WINDOW_TIMER_MS.get() != 0 { warn("animation frame", redraw_timer(hwnd)); }
         }
         2 => {
             if DOCK_DEADLINE.get().is_some() {
@@ -287,6 +350,22 @@ pub(crate) unsafe fn stop_timers(hwnd: HWND) {
     warn("stop dock deadline", sync_dock_timer(hwnd, None));
 }
 
+unsafe fn redraw_timer(hwnd: HWND) -> Result<()> {
+    if PACE.get() == Pace::Progress && !interaction::is_dragging() {
+        if let Some(media) = smtc::shared_snapshot().1 {
+            let dpi = GetDpiForWindow(hwnd);
+            let due = RENDERER.with(|slot| {
+                let Ok(renderer) = slot.try_borrow() else { return true };
+                renderer.as_ref().is_none_or(|r| CONFIG.with(|c| {
+                    r.progress_due(&c.borrow(), dpi, &media, Instant::now())
+                }))
+            });
+            if !due { return Ok(()); }
+        }
+    }
+    redraw_frame(hwnd)
+}
+
 pub(crate) unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
     if resize_frame_due() { redraw(hwnd) } else { Ok(()) }
 }
@@ -294,6 +373,122 @@ pub(crate) unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn disabled_lyrics_never_fetch_or_arm_a_frame_and_only_visible_views_request_lines() {
+        use config::DockMode::*;
+        use render::ActiveModule::*;
+        let mut c = config::Config { dock_mode: Island, ..Default::default() };
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::sync_lyrics(HWND::default());
+        assert!(crate::LYRICS.with(|slot| slot.borrow().is_none()));
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Music), None);
+        c.enable_lyrics = true;
+        for mode in [Island, IslandTop] {
+            c.dock_mode = mode;
+            assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
+            assert_eq!(lyric_target(&c, 1.0, 0.0, Music), None);
+            assert_eq!(lyric_target(&c, 1.0, 1.0, Clipboard), None);
+        }
+        c.lyrics_in_island = false;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Music), Some(true));
+        c.dock_mode = MiniRight;
+        c.lyrics_in_island = true;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+    }
+
+    #[test]
+    fn notification_deadline_is_one_shot_and_never_replays_after_hiding() {
+        use config::DockMode::*;
+        let now = Instant::now();
+        let mut c = config::Config { dock_mode: Island, enable_notifications: true, ..Default::default() };
+        MORPH.set(0.0);
+        for dock in [Island, IslandTop] {
+            c.dock_mode = dock;
+            assert!(notification_eligible(&c));
+            show_notification("1 条 · A".into(), now);
+            let until = now + Duration::from_secs(3);
+            assert_eq!(notification_at(&c, false, now).map(|b| b.1), Some(until));
+            assert_eq!(notification_at(&c, false, until - Duration::from_millis(1)).map(|b| b.1), Some(until));
+            assert!(notification_at(&c, false, until).is_none());
+            assert!(!dismiss_notification());
+            show_notification("1 条 · B".into(), now);
+            FULLSCREEN_HIDDEN.set(true);
+            assert!(notification_at(&c, false, now).is_none());
+            FULLSCREEN_HIDDEN.set(false);
+            assert!(notification_at(&c, false, now).is_none());
+            show_notification("1 条 · C".into(), now);
+            assert!(notification_at(&c, true, now).is_none());
+            assert!(notification_at(&c, false, now).is_none());
+        }
+        for dock in [MiniLeft, MiniRight, Strip, Floating] {
+            c.dock_mode = dock;
+            assert!(!notification_eligible(&c));
+        }
+        c.dock_mode = Island;
+        c.enable_notifications = false;
+        assert!(!notification_eligible(&c));
+        assert!(PACE.get() == Pace::Idle);
+    }
+
+    #[test]
+    fn closing_notifications_drops_the_snapshot_badge_and_expanded_canvas_requirement() {
+        use render::ActiveModule::{Music, Notifications};
+        let mut c = config::Config { enable_notifications: true, ..Default::default() };
+        for _ in 0..3 {
+            c.enable_notifications = true;
+            CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+            crate::NOTIFICATIONS.replace(Some(crate::notifications::Notifications::default()));
+            crate::select_module(Notifications);
+            assert_eq!(MODULE.get(), Notifications);
+            assert!(interaction::with_module_view(|v| v.notifications.is_some()));
+            let large = render::physical_size(&c, 1.0);
+            show_notification("test".into(), Instant::now());
+            crate::stop_notifications();
+            assert!(!dismiss_notification());
+            c.enable_notifications = false;
+            CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+            crate::select_module(MODULE.get());
+            assert_eq!(MODULE.get(), Music);
+            assert!(crate::NOTIFICATIONS.with(|slot| slot.borrow().is_none()));
+            assert!(interaction::with_module_view(|v| v.notifications.is_none()));
+            assert!(render::physical_size(&c, 1.0).cy < large.cy);
+            assert_eq!(interaction::list_deadline(&c, 96), None);
+        }
+    }
+
+    #[test]
+    fn quota_snapshots_are_event_only_and_detach_when_disabled() {
+        use render::ActiveModule::{Music, Quota};
+        let mut c = config::Config::default();
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::select_module(Quota);
+        assert_eq!(MODULE.get(), Music);
+        assert!(!crate::refresh_quota(true));
+        assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
+
+        // Simulate an enabled engine without a window or provider I/O.
+        c.enable_quota = true;
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::QUOTA.with(|slot| *slot.borrow_mut() = Some(crate::quota::Quota::default()));
+        crate::select_module(Quota);
+        assert_eq!(MODULE.get(), Quota);
+        assert!(interaction::with_module_view(|v| v.quota.is_some()));
+        assert_eq!(interaction::list_deadline(&c, 96), None);
+        assert_eq!(lyric_target(&c, 1.0, 1.0, Quota), None);
+        let expanded = render::physical_size(&c, 1.0);
+
+        c.enable_quota = false;
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        crate::stop_quota();
+        crate::select_module(MODULE.get());
+        assert_eq!(MODULE.get(), Music);
+        assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
+        assert!(interaction::with_module_view(|v| v.quota.is_none()));
+        assert!(render::physical_size(&c, 1.0).cy < expanded.cy);
+    }
 
     #[test]
     fn idle_never_arms_a_window_timer_and_native_frames_need_one_only_as_fallback() {

@@ -32,6 +32,8 @@ pub(crate) const MIN_EDGE_SNAP_DISTANCE: i32 = 0;
 pub(crate) const MAX_EDGE_SNAP_DISTANCE: i32 = 96;
 pub(crate) const MIN_PEEK_DURATION_SEC: f32 = 0.0;
 pub(crate) const MAX_PEEK_DURATION_SEC: f32 = 15.0;
+pub(crate) const MIN_CLIPBOARD_LIMIT: u32 = 10;
+pub(crate) const MAX_CLIPBOARD_LIMIT: u32 = 100;
 
 const TEMPLATE: &str = "\
 # 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）
@@ -44,7 +46,7 @@ island_scale=1.0
 island_width=176
 corner_radius=18
 
-# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient）
+# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient | mist | sage | dusk | frost）
 theme=graphite
 bg_color=#18191B
 bg_alpha=240
@@ -55,6 +57,7 @@ accent_color=#D8D8D4
 # 字体与字号（font: segoe | inter | plex | noto_serif | consolas；Segoe 按系统版本选择）
 font=segoe
 font_family=Segoe UI Variable
+cjk_font_family=
 title_size=16
 artist_size=12
 
@@ -70,7 +73,7 @@ mini_style=capsule
 mini_scale=1.00
 cover_transition=lens
 
-# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top）
+# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top | strip）
 dock_mode=floating
 edge_snap_enabled=true
 edge_snap_distance=24
@@ -81,11 +84,34 @@ peek_duration_sec=1.7
 
 # 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）
 preferred_app=
+favorite_hotkey=Ctrl+Alt+L
 fallback_any_player=true
+# 网易云播放进度缺失时只读本地日志；CDP 端口 0 为关闭，启用时填 1024 至 65535
+netease_log_progress=true
+netease_cdp_port=0
 click_through=false
 always_on_top=true
 autostart=false
 hide_on_fullscreen=true
+
+# 工具抽屉（剪贴板历史只保存在内存中，保留条数 10 至 100）
+enable_todo=false
+enable_clipboard=false
+clipboard_limit=30
+
+# Agent 额度：在 quota.ini 配置平台，仅切入额度页或手动刷新时查询
+enable_quota=false
+
+# 任务栏闪烁和本机 --notify 提醒。仅保留 30 条内存历史；详情含窗口标题或推送正文。
+enable_notifications=false
+# 读取当前账户新入库的 Windows 通知（实验，需同时打开提醒）；关闭详情不读取正文。
+notifications_wpn_db=false
+notifications_show_body=false
+
+# 同步歌词（开启后向 LRCLIB 查询歌名、歌手和时长）
+enable_lyrics=false
+lyrics_in_island=true
+lyrics_translation=true
 
 # 设置窗界面状态（坐标留空表示居中）
 settings_w=760
@@ -96,9 +122,13 @@ settings_advanced=false
 ";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop }
+pub(crate) enum DockMode { Floating, Island, MiniLeft, MiniRight, IslandTop, Strip }
 
 impl DockMode {
+    pub(crate) const ALL: [Self; 6] = [
+        Self::Floating, Self::Island, Self::MiniLeft, Self::MiniRight, Self::IslandTop, Self::Strip,
+    ];
+
     pub(crate) fn is_free(self) -> bool {
         self == Self::Floating
     }
@@ -107,8 +137,19 @@ impl DockMode {
         matches!(self, Self::MiniLeft | Self::MiniRight)
     }
 
-    pub(crate) fn as_str(self)->&'static str {
-        match self {Self::Floating=>"floating",Self::Island=>"island",Self::MiniLeft=>"mini_left",Self::MiniRight=>"mini_right",Self::IslandTop=>"island_top"}
+    pub(crate) fn can_drag_folded(self) -> bool {
+        self.is_mini() || self == Self::Strip
+    }
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Floating => "floating",
+            Self::Island => "island",
+            Self::MiniLeft => "mini_left",
+            Self::MiniRight => "mini_right",
+            Self::IslandTop => "island_top",
+            Self::Strip => "strip",
+        }
     }
 }
 
@@ -174,16 +215,24 @@ pub(crate) enum Theme {
     Paper,
     Amber,
     Ambient,
+    Mist,
+    Sage,
+    Dusk,
+    Frost,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 6] = [
+    pub(crate) const ALL: [Self; 10] = [
         Self::Graphite,
         Self::Vinyl,
         Self::Studio,
         Self::Paper,
         Self::Amber,
         Self::Ambient,
+        Self::Mist,
+        Self::Sage,
+        Self::Dusk,
+        Self::Frost,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -194,17 +243,35 @@ impl Theme {
             Self::Paper => "paper",
             Self::Amber => "amber",
             Self::Ambient => "ambient",
+            Self::Mist => "mist",
+            Self::Sage => "sage",
+            Self::Dusk => "dusk",
+            Self::Frost => "frost",
         }
     }
 
-    pub(crate) const LABELS: [&'static str; 6] = [
+    pub(crate) const LABELS: [&'static str; 10] = [
         "深邃石墨",
         "黑胶炭",
         "监听室",
         "宣纸白",
         "琥珀 Hi-Fi",
         "封面氛围",
+        "水雾蓝",
+        "鼠尾草",
+        "暮色紫",
+        "霜白",
     ];
+
+    pub(crate) const fn preset_alpha(self) -> u8 {
+        match self {
+            Self::Mist => 210,
+            Self::Sage => 218,
+            Self::Dusk => 212,
+            Self::Frost => 226,
+            _ => 240,
+        }
+    }
 
     pub(crate) const fn preset_colors(self) -> (u32, u32, u32, u32) {
         let palette = crate::render::ThemePalette::preset(self);
@@ -286,6 +353,7 @@ pub(crate) struct Config {
     pub accent_color: u32,
     pub font: FontPreset,
     pub font_family: String,
+    pub cjk_font_family: String,
     pub title_size: f32,
     pub artist_size: f32,
     pub spectrum_enabled: bool,
@@ -302,11 +370,24 @@ pub(crate) struct Config {
     pub peek_on_track_change: bool,
     pub peek_duration_sec: f32,
     pub preferred_app: Option<String>,
+    pub favorite_hotkey: String,
+    pub netease_log_progress: bool,
+    pub netease_cdp_port: u16,
     pub fallback_any_player: bool,
     pub click_through: bool,
     pub always_on_top: bool,
     pub autostart: bool,
     pub hide_on_fullscreen: bool,
+    pub enable_todo: bool,
+    pub enable_clipboard: bool,
+    pub clipboard_limit: u32,
+    pub enable_quota: bool,
+    pub enable_notifications: bool,
+    pub notifications_wpn_db: bool,
+    pub notifications_show_body: bool,
+    pub enable_lyrics: bool,
+    pub lyrics_in_island: bool,
+    pub lyrics_translation: bool,
     pub settings_w: i32,
     pub settings_h: i32,
     pub settings_x: Option<i32>,
@@ -328,12 +409,13 @@ impl Default for Config {
             corner_radius: 18.0,
             theme: Theme::Graphite,
             bg_color: 0x18191B,
-            bg_alpha: 240,
+            bg_alpha: Theme::Graphite.preset_alpha(),
             title_color: 0xE6E6E3,
             artist_color: 0x7D7F83,
             accent_color: 0xD8D8D4,
             font: FontPreset::Segoe,
             font_family: SEGOE_PRESET_FAMILY.into(),
+            cjk_font_family: String::new(),
             title_size: 16.0,
             artist_size: 12.0,
             spectrum_enabled: true,
@@ -350,11 +432,24 @@ impl Default for Config {
             peek_on_track_change: true,
             peek_duration_sec: 1.7,
             preferred_app: None,
+            favorite_hotkey: "Ctrl+Alt+L".into(),
+            netease_log_progress: true,
+            netease_cdp_port: 0,
             fallback_any_player: true,
             click_through: false,
             always_on_top: true,
             autostart: false,
             hide_on_fullscreen: true,
+            enable_todo: false,
+            enable_clipboard: false,
+            clipboard_limit: 30,
+            enable_quota: false,
+            enable_notifications: false,
+            notifications_wpn_db: false,
+            notifications_show_body: false,
+            enable_lyrics: false,
+            lyrics_in_island: true,
+            lyrics_translation: true,
             settings_w: 760,
             settings_h: 500,
             settings_x: None,
@@ -364,15 +459,15 @@ impl Default for Config {
     }
 }
 
-fn config_path(appdata: &Path) -> PathBuf {
-    appdata.join("Cattleya").join("config.ini")
+pub(crate) fn app_data_dir() -> io::Result<PathBuf> {
+    std::env::var_os("APPDATA").map(PathBuf::from)
+        .filter(|dir| dir.is_absolute())
+        .map(|dir| dir.join("Cattleya"))
+        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))
 }
 
 fn config_text() -> io::Result<(PathBuf, String)> {
-    let appdata = std::env::var_os("APPDATA").map(PathBuf::from)
-        .filter(|dir| dir.is_absolute())
-        .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))?;
-    let path = config_path(&appdata);
+    let path = app_data_dir()?.join("config.ini");
     let text = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
     Ok((path, text))
 }
@@ -388,10 +483,7 @@ fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => TEMPLATE.to_owned(),
         Err(err) => return Err(err),
     };
-    if let Some(dir) = path.parent() {
-        fs::create_dir_all(dir)?;
-    }
-    match write_config(path, &text, false) {
+    match write_atomic(path, &text, false) {
         Ok(()) => Ok(text),
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(path),
         Err(err) => Err(err),
@@ -399,8 +491,11 @@ fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
 }
 
 // Publish only complete files. Unlike an ordinary save, the first migration must never replace a winner.
-fn write_config(path: &Path, text: &str, replace: bool) -> io::Result<()> {
+pub(crate) fn write_atomic(path: &Path, text: &str, replace: bool) -> io::Result<()> {
     static SERIAL: AtomicU64 = AtomicU64::new(0);
+    if let Some(dir) = path.parent() {
+        fs::create_dir_all(dir)?;
+    }
     let (temp, mut file) = loop {
         let n = SERIAL.fetch_add(1, Ordering::Relaxed);
         let temp = path.with_extension(format!("{}.{}.tmp", std::process::id(), n));
@@ -428,6 +523,10 @@ fn write_config(path: &Path, text: &str, replace: bool) -> io::Result<()> {
     result
 }
 
+pub(crate) fn parse_netease_cdp_port(value: &str) -> Option<u16> {
+    value.parse::<u16>().ok().filter(|&port| port == 0 || port >= 1024)
+}
+
 pub(crate) fn color(value: &str) -> Option<u32> {
     let hex = value.strip_prefix('#')?;
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
@@ -435,7 +534,28 @@ pub(crate) fn color(value: &str) -> Option<u32> {
 }
 
 impl Config {
+    pub(crate) fn toolbox_enabled(&self) -> bool {
+        self.enable_todo || self.enable_clipboard || self.enable_quota || self.enable_notifications
+    }
+
+    pub(crate) fn copy_modules_from(&mut self, other: &Self) {
+        self.enable_todo = other.enable_todo;
+        self.enable_clipboard = other.enable_clipboard;
+        self.clipboard_limit = other.clipboard_limit;
+        self.enable_quota = other.enable_quota;
+        self.enable_notifications = other.enable_notifications;
+        self.notifications_wpn_db = other.notifications_wpn_db;
+        self.notifications_show_body = other.notifications_show_body;
+        self.enable_lyrics = other.enable_lyrics;
+        self.lyrics_in_island = other.lyrics_in_island;
+        self.lyrics_translation = other.lyrics_translation;
+    }
+
     pub(crate) fn apply_theme_preset(&mut self, theme: Theme) {
+        // Follow preset opacity unless the user moved the independent slider.
+        if self.bg_alpha == self.theme.preset_alpha() {
+            self.bg_alpha = theme.preset_alpha();
+        }
         self.theme = theme;
         let (bg, title, artist, accent) = theme.preset_colors();
         self.bg_color = bg;
@@ -475,6 +595,11 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<()> {
+        let (path, original) = config_text()?;
+        write_atomic(&path, &self.serialize(&original), true)
+    }
+
+    fn serialize(&self, original: &str) -> String {
         let values = [
             ("x", self.x.to_string()),
             ("y", self.y.to_string()),
@@ -492,6 +617,7 @@ impl Config {
             ("accent_color", format!("#{:06X}", self.accent_color)),
             ("font", self.font.as_str().to_owned()),
             ("font_family", self.font_family.to_string()),
+            ("cjk_font_family", self.cjk_font_family.clone()),
             ("title_size", self.title_size.to_string()),
             ("artist_size", self.artist_size.to_string()),
             ("spectrum_enabled", self.spectrum_enabled.to_string()),
@@ -508,11 +634,24 @@ impl Config {
             ("peek_on_track_change", self.peek_on_track_change.to_string()),
             ("peek_duration_sec", self.peek_duration_sec.to_string()),
             ("preferred_app", self.preferred_app.clone().unwrap_or_default()),
+            ("favorite_hotkey", self.favorite_hotkey.clone()),
+            ("netease_log_progress", self.netease_log_progress.to_string()),
+            ("netease_cdp_port", self.netease_cdp_port.to_string()),
             ("fallback_any_player", self.fallback_any_player.to_string()),
             ("click_through", self.click_through.to_string()),
             ("always_on_top", self.always_on_top.to_string()),
             ("autostart", self.autostart.to_string()),
             ("hide_on_fullscreen", self.hide_on_fullscreen.to_string()),
+            ("enable_todo", self.enable_todo.to_string()),
+            ("enable_clipboard", self.enable_clipboard.to_string()),
+            ("clipboard_limit", self.clipboard_limit.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT).to_string()),
+            ("enable_quota", self.enable_quota.to_string()),
+            ("enable_notifications", self.enable_notifications.to_string()),
+            ("notifications_wpn_db", self.notifications_wpn_db.to_string()),
+            ("notifications_show_body", self.notifications_show_body.to_string()),
+            ("enable_lyrics", self.enable_lyrics.to_string()),
+            ("lyrics_in_island", self.lyrics_in_island.to_string()),
+            ("lyrics_translation", self.lyrics_translation.to_string()),
             ("fps_mode", self.fps_mode.as_str().to_owned()),
             ("settings_w", self.settings_w.clamp(MIN_SETTINGS_WIDTH, 3840).to_string()),
             ("settings_h", self.settings_h.clamp(MIN_SETTINGS_HEIGHT, 2160).to_string()),
@@ -520,7 +659,7 @@ impl Config {
             ("settings_y", self.settings_y.map_or_else(String::new, |y| y.to_string())),
             ("settings_advanced", self.settings_advanced.to_string()),
         ];
-        write_keys(&values.each_ref().map(|(key, value)| (*key, value.as_str())))
+        replace_keys(original, &values.each_ref().map(|(key, value)| (*key, value.as_str())))
     }
 
     pub(crate) fn read_saved() -> io::Result<Self> {
@@ -550,6 +689,7 @@ impl Config {
         let mut has_card_style = false;
         let mut has_card_scale = false;
         let mut loaded_bg = None;
+        let mut loaded_alpha = None;
         let mut loaded_title = None;
         let mut loaded_artist = None;
         let mut loaded_accent = None;
@@ -595,7 +735,10 @@ impl Config {
                 "corner_radius" => field!(corner_radius, value.parse::<f32>().ok().filter(|n| n.is_finite()).map(|n| n.clamp(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS))),
                 "theme" => field!(theme, Theme::ALL.into_iter().find(|t| t.as_str() == value)),
                 "bg_color" => loaded_bg = read_color(),
-                "bg_alpha" => field!(bg_alpha, value.parse::<u8>().ok()),
+                "bg_alpha" => {
+                    loaded_alpha = value.parse::<u8>().ok();
+                    if loaded_alpha.is_none() { invalid(); }
+                }
                 "title_color" => loaded_title = read_color(),
                 "artist_color" => loaded_artist = read_color(),
                 "accent_color" => loaded_accent = read_color(),
@@ -619,13 +762,15 @@ impl Config {
                         has_font_family = false;
                     }
                 }
+                "cjk_font_family" => field!(cjk_font_family, (!value.contains('\0')).then(|| value.to_owned())),
                 "title_size" => field!(title_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_TITLE_SIZE..=MAX_TITLE_SIZE).contains(n))),
                 "artist_size" => field!(artist_size, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_ARTIST_SIZE..=MAX_ARTIST_SIZE).contains(n))),
                 "spectrum_enabled" => field!(spectrum_enabled, value.parse::<bool>().ok()),
                 "progress_enabled" => field!(progress_enabled, value.parse::<bool>().ok()),
                 "dock_mode" => {
                     legacy_portrait = value == "portrait";
-                    field!(dock_mode, match value { "floating" | "portrait" => Some(DockMode::Floating), "island" => Some(DockMode::Island), "mini_left" => Some(DockMode::MiniLeft), "mini_right" => Some(DockMode::MiniRight), "island_top" => Some(DockMode::IslandTop), _ => None });
+                    let mode = if legacy_portrait { "floating" } else { value };
+                    field!(dock_mode, DockMode::ALL.into_iter().find(|m| m.as_str() == mode));
                 }
                 "mini_scale" => field!(mini_scale, value.parse::<f32>().ok().filter(|v| v.is_finite()).map(|v| v.clamp(MIN_MINI_SCALE, MAX_MINI_SCALE))),
                 "mini_style" => field!(mini_style, MiniStyle::ALL.into_iter().find(|style| style.as_str() == value)),
@@ -641,11 +786,26 @@ impl Config {
                 "peek_on_track_change" => field!(peek_on_track_change, value.parse::<bool>().ok()),
                 "peek_duration_sec" => field!(peek_duration_sec, value.parse::<f32>().ok().filter(|n| n.is_finite() && (MIN_PEEK_DURATION_SEC..=MAX_PEEK_DURATION_SEC).contains(n))),
                 "preferred_app" => config.preferred_app = (!value.is_empty()).then(|| value.to_owned()),
+                "favorite_hotkey" => config.favorite_hotkey = value.to_owned(),
+                "netease_log_progress" => field!(netease_log_progress, value.parse::<bool>().ok()),
+                "netease_cdp_port" => field!(netease_cdp_port, parse_netease_cdp_port(value)),
                 "fallback_any_player" => field!(fallback_any_player, value.parse::<bool>().ok()),
                 "click_through" => field!(click_through, value.parse::<bool>().ok()),
                 "always_on_top" => field!(always_on_top, value.parse::<bool>().ok()),
                 "autostart" => field!(autostart, value.parse::<bool>().ok()),
                 "hide_on_fullscreen" => field!(hide_on_fullscreen, value.parse::<bool>().ok()),
+                "enable_todo" => field!(enable_todo, value.parse::<bool>().ok()),
+                "enable_clipboard" => field!(enable_clipboard, value.parse::<bool>().ok()),
+                "clipboard_limit" => field!(clipboard_limit, value.parse::<u32>().ok()
+                    .map(|n| n.clamp(MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT))),
+                "enable_quota" => field!(enable_quota, value.parse::<bool>().ok()),
+                "enable_notifications" => field!(enable_notifications, value.parse::<bool>().ok()),
+                "notifications_db_fallback" => {} // Obsolete option, removed on the next save.
+                "notifications_wpn_db" => field!(notifications_wpn_db, value.parse::<bool>().ok()),
+                "notifications_show_body" => field!(notifications_show_body, value.parse::<bool>().ok()),
+                "enable_lyrics" => field!(enable_lyrics, value.parse::<bool>().ok()),
+                "lyrics_in_island" => field!(lyrics_in_island, value.parse::<bool>().ok()),
+                "lyrics_translation" => field!(lyrics_translation, value.parse::<bool>().ok()),
                 "settings_w" => field!(settings_w, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_WIDTH, 3840))),
                 "settings_h" => field!(settings_h, value.parse::<i32>().ok().map(|v| v.clamp(MIN_SETTINGS_HEIGHT, 2160))),
                 "settings_x" => field!(settings_x, if value.is_empty() { Some(None) } else { value.parse::<i32>().ok().map(Some) }),
@@ -672,6 +832,7 @@ impl Config {
             config.artist_color = loaded_artist.unwrap_or(preset.2);
             config.accent_color = loaded_accent.unwrap_or(preset.3);
         }
+        config.bg_alpha = loaded_alpha.unwrap_or_else(|| config.theme.preset_alpha());
         let custom_family = has_font_family
             && font_valid
             && !config.font_family.eq_ignore_ascii_case(LEGACY_DEFAULT_FONT_FAMILY)
@@ -697,30 +858,39 @@ impl FpsMode {
 }
 
 pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
-        let (path, original) = config_text()?;
-        let mut updated = String::new();
-        let mut seen = vec![false; pairs.len()];
-        for line in original.split_inclusive('\n') {
-            let body = line.trim_end_matches(['\r', '\n']);
-            if let Some((key, _)) = body.split_once('=') {
-                if let Some(i) = pairs.iter().position(|(k, _)| *k == key.trim_start_matches('\u{feff}').trim()) {
-                    updated.push_str(key);
-                    updated.push('=');
-                    updated.push_str(pairs[i].1);
-                    updated.push_str(&line[body.len()..]);
-                    seen[i] = true;
-                    continue;
-                }
+    let (path, original) = config_text()?;
+    write_atomic(&path, &replace_keys(&original, pairs), true)
+}
+
+fn replace_keys(original: &str, pairs: &[(&str, &str)]) -> String {
+    let mut updated = String::new();
+    let mut seen = vec![false; pairs.len()];
+    for line in original.split_inclusive('\n') {
+        let body = line.trim_end_matches(['\r', '\n']);
+        if let Some((key, _)) = body.split_once('=') {
+            let name = key.trim_start_matches('\u{feff}').trim();
+            if name == "notifications_db_fallback" {
+                if key.starts_with('\u{feff}') { updated.push('\u{feff}'); }
+                continue;
             }
-            updated.push_str(line);
+            if let Some(i) = pairs.iter().position(|(k, _)| *k == name) {
+                updated.push_str(key);
+                updated.push('=');
+                updated.push_str(pairs[i].1);
+                updated.push_str(&line[body.len()..]);
+                seen[i] = true;
+                continue;
+            }
         }
-        let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
-        for ((key, value), found) in pairs.iter().zip(seen) {
-            if found { continue; }
-            if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
-            updated.push_str(&format!("{key}={value}{newline}"));
-        }
-        write_config(&path, &updated, true)
+        updated.push_str(line);
+    }
+    let newline = if original.contains("\r\n") { "\r\n" } else { "\n" };
+    for ((key, value), found) in pairs.iter().zip(seen) {
+        if found { continue; }
+        if !updated.is_empty() && !updated.ends_with('\n') { updated.push_str(newline); }
+        updated.push_str(&format!("{key}={value}{newline}"));
+    }
+    updated
 }
 
 pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
@@ -730,6 +900,163 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lyrics_are_opt_in_and_display_preferences_round_trip_independently() {
+        for original in ["", TEMPLATE, "# legacy\r\nprogress_enabled=true"] {
+            let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
+            for (enabled, island, translation) in [(true, false, true), (true, true, false), (false, false, false)] {
+                c.enable_lyrics = enabled;
+                c.lyrics_in_island = island;
+                c.lyrics_translation = translation;
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!((saved.enable_lyrics, saved.lyrics_in_island, saved.lyrics_translation),
+                    (enabled, island, translation));
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_lyrics_flags_warn_and_never_opt_in() {
+        let mut warnings = Vec::new();
+        let ini = "enable_lyrics=true\nenable_lyrics=1\nlyrics_in_island=no\nlyrics_translation=";
+        let (c, _) = Config::parse(ini, |w| warnings.push(w.to_string()));
+        assert!(!c.enable_lyrics && c.lyrics_in_island && c.lyrics_translation);
+        assert_eq!(warnings, [
+            "WARN config.ini line 2: invalid enable_lyrics; using default",
+            "WARN config.ini line 3: invalid lyrics_in_island; using default",
+            "WARN config.ini line 4: invalid lyrics_translation; using default",
+        ]);
+    }
+
+    #[test]
+    fn netease_settings_default_and_round_trip_with_legacy_ini() {
+        for original in ["", TEMPLATE, "# legacy\r\npreferred_app=cloudmusic.exe"] {
+            let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(c.netease_log_progress);
+            assert_eq!(c.netease_cdp_port, 0);
+            for (log_progress, port) in [(false, 1024), (true, 9223), (true, 65535), (false, 0)] {
+                c.netease_log_progress = log_progress;
+                c.netease_cdp_port = port;
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!(saved.netease_log_progress, log_progress);
+                assert_eq!(saved.netease_cdp_port, port);
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_netease_port_disables_cdp_even_after_a_valid_assignment() {
+        for invalid in ["", "1", "1023", "65536", "-1", "9.5", "localhost:9223"] {
+            let mut warnings = Vec::new();
+            let ini = format!("netease_cdp_port=9223\nnetease_cdp_port={invalid}\nnetease_log_progress=no");
+            let (c, _) = Config::parse(&ini, |w| warnings.push(w.to_string()));
+            assert_eq!(c.netease_cdp_port, 0);
+            assert!(c.netease_log_progress);
+            assert_eq!(warnings, [
+                "WARN config.ini line 2: invalid netease_cdp_port; using default",
+                "WARN config.ini line 3: invalid netease_log_progress; using default",
+            ]);
+        }
+    }
+
+    #[test]
+    fn cjk_font_and_hotkey_defaults_preserve_legacy_ini_behavior() {
+        for original in ["", TEMPLATE, "font=inter\nfont_family=Inter"] {
+            let (c, _) = Config::parse(original, |w| panic!("{w}"));
+            assert!(c.cjk_font_family.is_empty());
+            assert_eq!(c.favorite_hotkey, "Ctrl+Alt+L");
+        }
+        let mut warnings = Vec::new();
+        let (c, _) = Config::parse("cjk_font_family=Noto\0Sans", |w| warnings.push(w.to_string()));
+        assert!(c.cjk_font_family.is_empty());
+        assert_eq!(warnings, ["WARN config.ini line 1: invalid cjk_font_family; using default"]);
+    }
+
+    #[test]
+    fn cjk_font_and_hotkey_round_trip_independently_including_empty_overrides() {
+        for (family, hotkey) in [("Microsoft YaHei UI", "Ctrl + Shift + F9"), ("Yu Gothic UI", ""), ("", "")] {
+            let ini = format!("font=plex\ncjk_font_family= {family} \nfavorite_hotkey= {hotkey} ");
+            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
+            assert_eq!(c.cjk_font_family, family);
+            assert_eq!(c.favorite_hotkey, hotkey);
+            for original in ["# legacy\r\nfont=segoe", TEMPLATE] {
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!(saved.effective_font_family(), "IBM Plex Sans");
+                assert_eq!(saved.cjk_font_family, family);
+                assert_eq!(saved.favorite_hotkey, hotkey);
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
+
+    #[test]
+    fn toolbox_defaults_and_limits() {
+        for text in ["", TEMPLATE, "enable_todo=on\nenable_clipboard=1\nclipboard_limit=no"] {
+            let (c, _) = Config::parse(text, |_| {});
+            assert!(!c.enable_todo && !c.enable_clipboard);
+            assert_eq!(c.clipboard_limit, 30);
+        }
+        for (limit, expected) in [(0, 10), (10, 10), (39, 39), (100, 100), (101, 100)] {
+            let (c, _) = Config::parse(&format!("clipboard_limit={limit}"), |w| panic!("{w}"));
+            assert_eq!(c.clipboard_limit, expected);
+        }
+    }
+
+    #[test]
+    fn quota_requires_explicit_opt_in_and_round_trips_without_credentials() {
+        for input in ["", TEMPLATE, "enable_quota=1", "enable_todo=false"] {
+            let (mut c, _) = Config::parse(input, |_| {});
+            assert!(!c.enable_quota && !c.toolbox_enabled());
+            c.enable_quota = true;
+            let text = c.serialize(input);
+            assert!(!text.contains("api_key"));
+            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+            assert!(saved.enable_quota && saved.toolbox_enabled());
+            assert_eq!(saved.serialize(&text), text);
+        }
+    }
+
+    #[test]
+    fn notifications_are_opt_in_and_keep_their_privacy_settings_across_restarts() {
+        let legacy = "notifications_db_fallback=true\nother=1\n";
+        assert!(!Config::parse(legacy, |_| {}).0.notifications_wpn_db);
+        let rewritten = replace_keys(legacy, &[]);
+        assert_eq!(rewritten, "other=1\n");
+        for input in ["", TEMPLATE, "enable_notifications=1\nnotifications_show_body=yes"] {
+            let (mut c, _) = Config::parse(input, |_| {});
+            assert!(!c.enable_notifications && !c.notifications_show_body && !c.notifications_wpn_db);
+            c.notifications_wpn_db = true;
+            c.notifications_show_body = true;
+            assert!(!c.toolbox_enabled());
+            c.enable_notifications = true;
+            let text = c.serialize(input);
+            let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+            assert!(saved.toolbox_enabled() && saved.enable_notifications && saved.notifications_show_body);
+            assert!(saved.notifications_wpn_db);
+            assert_eq!(saved.serialize(&text), text);
+        }
+    }
+
+    #[test]
+    fn toolbox_keys_round_trip_in_old_and_new_ini_files() {
+        for (enable_todo, enable_clipboard) in [(true, false), (false, true), (true, true)] {
+            let c = Config { enable_todo, enable_clipboard, clipboard_limit: 53, ..Config::default() };
+            for original in ["# old\r\nx=10", TEMPLATE] {
+                let text = c.serialize(original);
+                let (saved, _) = Config::parse(&text, |w| panic!("{w}"));
+                assert_eq!((saved.enable_todo, saved.enable_clipboard, saved.clipboard_limit),
+                    (enable_todo, enable_clipboard, 53));
+                assert_eq!(saved.serialize(&text), text);
+            }
+        }
+    }
 
     #[test]
     fn card_aliases_never_override_explicit_scales() {
@@ -755,8 +1082,7 @@ mod tests {
             std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
         fs::create_dir(&root)?;
-        let target = config_path(&root.join("Roaming"));
-        assert_eq!(target, root.join("Roaming").join("Cattleya").join("config.ini"));
+        let target = root.join("Roaming").join("Cattleya").join("config.ini");
         let legacy = root.join("config.ini");
         let source = "\u{feff}; 旧设置\r\nui_scale=1.23\r\nunknown=x";
         fs::write(&legacy, source)?;
@@ -765,7 +1091,7 @@ mod tests {
 
         fs::write(&target, "card_scale=0.95")?;
         // Simulate another instance publishing the new INI after the initial read.
-        assert_eq!(write_config(&target, source, false).err().map(|e| e.kind()),
+        assert_eq!(write_atomic(&target, source, false).err().map(|e| e.kind()),
             Some(io::ErrorKind::AlreadyExists));
         assert_eq!(load_or_migrate(&target, &legacy)?, "card_scale=0.95");
         assert_eq!(fs::read_to_string(&legacy)?, source);
@@ -787,6 +1113,39 @@ mod tests {
             "WARN config.ini line 5: unknown key unknown",
             "WARN config.ini line 7: invalid width; using default",
         ]);
+    }
+
+    #[test]
+    fn strip_and_existing_modes_keep_independent_style_choices() {
+        for mode in DockMode::ALL {
+            let ini = format!("dock_mode={}\ncard_style=portrait\nmini_style=vinyl", mode.as_str());
+            let (c, migrate) = Config::parse(&ini, |w| panic!("{w}"));
+            assert!(!migrate);
+            assert_eq!(c.dock_mode, mode);
+            assert_eq!(c.card_style, CardStyle::Portrait);
+            assert_eq!(c.mini_style, MiniStyle::Vinyl);
+        }
+        assert_eq!(DockMode::Strip.as_str(), "strip");
+        assert!(!DockMode::Strip.is_free() && !DockMode::Strip.is_mini());
+    }
+
+    #[test]
+    fn old_and_glass_themes_parse_with_or_without_explicit_opacity() {
+        for (key, theme, alpha) in [
+            ("graphite", Theme::Graphite, 240), ("vinyl", Theme::Vinyl, 240),
+            ("studio", Theme::Studio, 240), ("paper", Theme::Paper, 240),
+            ("amber", Theme::Amber, 240), ("ambient", Theme::Ambient, 240),
+            ("mist", Theme::Mist, 210), ("sage", Theme::Sage, 218),
+            ("dusk", Theme::Dusk, 212), ("frost", Theme::Frost, 226),
+        ] {
+            let (c, _) = Config::parse(&format!("theme={key}"), |w| panic!("{w}"));
+            assert_eq!((c.theme, c.bg_alpha), (theme, alpha));
+            assert_eq!(theme.as_str(), key);
+            assert!(!c.has_custom_colors());
+            let ini = format!("bg_alpha=0\ntheme={key}\nbg_color=#010203");
+            let (c, _) = Config::parse(&ini, |w| panic!("{w}"));
+            assert_eq!((c.bg_alpha, c.bg_color), (0, 0x010203));
+        }
     }
 
     #[test]

@@ -2,7 +2,7 @@ name: Build Cattleya
 
 on:
   push:
-    branches: [main, feat/v0.2]
+    branches: [main, feat/v0.2, "feat/*"]
     paths-ignore:
       - "**.md"
       - ".github/ISSUE_TEMPLATE/**"

@@ -1,8 +1,68 @@
 use super::card::CONTROL_ORDER;
-use super::layout::ControlButton;
+use super::layout::{lerp, smooth, ControlButton};
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::{MediaSnapshot, Order};
-use std::time::Instant;
+use std::time::{Duration, Instant};
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) enum ActiveModule {
+    #[default]
+    Music,
+    Todo,
+    Clipboard,
+    Quota,
+    Notifications,
+}
+
+impl ActiveModule {
+    pub(crate) const ORDER: [Self; 5] = [
+        Self::Music, Self::Todo, Self::Clipboard, Self::Quota, Self::Notifications,
+    ];
+
+    pub(crate) fn enabled(self, c: &Config) -> bool {
+        match self {
+            Self::Music => true,
+            Self::Todo => c.enable_todo,
+            Self::Clipboard => c.enable_clipboard,
+            Self::Quota => c.enable_quota,
+            Self::Notifications => c.enable_notifications,
+        }
+    }
+
+    pub(crate) fn resolve(self, c: &Config) -> Self {
+        if self.enabled(c) { self } else { Self::Music }
+    }
+}
+
+// L2 <-> L3 has its own clock. Reversing retraces the very same easing curve;
+// the remaining time is proportional to the part of the curve left to travel.
+pub(super) struct Depth {
+    pub(super) deep_t: f32,
+    phase: Duration,
+    last: Instant,
+    opening: bool,
+}
+
+impl Depth {
+    const DURATION: Duration = Duration::from_millis(260);
+
+    pub(super) fn new(now: Instant) -> Self {
+        Self { deep_t: 0.0, phase: Duration::ZERO, last: now, opening: false }
+    }
+
+    pub(super) fn update(&mut self, target: bool, now: Instant) -> bool {
+        let elapsed = now.duration_since(self.last);
+        self.last = now;
+        self.phase = if self.opening {
+            (self.phase + elapsed).min(Self::DURATION)
+        } else {
+            self.phase.saturating_sub(elapsed)
+        };
+        self.deep_t = super::layout::smooth(self.phase.as_secs_f32() / Self::DURATION.as_secs_f32());
+        self.opening = target;
+        self.phase != if target { Self::DURATION } else { Duration::ZERO }
+    }
+}
 
 #[derive(Clone, Copy)]
 pub(crate) struct Spring {
@@ -38,6 +98,59 @@ impl Spring {
             self.omega = omega;
         }
         self.from != self.to && now.duration_since(self.start).as_secs_f32() * self.omega < 8.0
+    }
+}
+
+// A local click impulse, never a favorite or playback-mode state. A quick
+// mouse-up still reaches full compression; a missed mouse-up cannot keep
+// the frame clock running (the favorite button does not capture the mouse).
+#[derive(Default)]
+pub(super) struct IconTap {
+    start: Option<Instant>,
+    hold: Duration,
+    from: f32,
+    value: f32,
+}
+
+impl IconTap {
+    const DOWN: Duration = Duration::from_millis(52);
+
+    pub(super) fn press(&mut self, now: Instant) {
+        self.update(now);
+        self.from = self.value;
+        self.start = Some(now);
+        self.hold = Duration::from_millis(140);
+    }
+
+    pub(super) fn release(&mut self, now: Instant) {
+        if let Some(start) = self.start {
+            self.hold = self.hold.min(now.duration_since(start).max(Self::DOWN));
+        }
+    }
+
+    pub(super) fn scale(&self, enabled: bool) -> f32 {
+        1.0 - self.value * if enabled { 0.18 } else { 0.10 }
+    }
+
+    pub(super) fn pressure(&self) -> f32 { self.value.max(0.0) }
+
+    fn update(&mut self, now: Instant) -> bool {
+        let Some(start) = self.start else { return false; };
+        let elapsed = now.duration_since(start);
+        let rebound = elapsed.saturating_sub(self.hold);
+        if rebound >= Duration::from_millis(168) {
+            *self = Self::default();
+            return false;
+        }
+        let ms = rebound.as_secs_f32() * 1000.0;
+        self.value = if elapsed < Self::DOWN {
+            lerp(self.from, 1.0, smooth(elapsed.as_secs_f32() / Self::DOWN.as_secs_f32()))
+        } else if ms < 72.0 {
+            lerp(1.0, -0.36, smooth(ms / 72.0))
+        } else {
+            -0.36 * (1.0 - smooth((ms - 72.0) / 96.0))
+        };
+        true
     }
 }
 
@@ -145,7 +258,87 @@ impl Handoff {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::time::Duration;
+
+    #[test]
+    fn icon_tap_compresses_and_rebounds_even_for_fast_clicks() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut tap = IconTap::default();
+        assert!(!tap.update(start));
+        tap.press(start);
+        assert_eq!(tap.scale(true), 1.0);
+        tap.release(at(5));
+        assert!(tap.update(at(52)));
+        assert_eq!(tap.pressure(), 1.0);
+        assert!(tap.scale(true) < tap.scale(false) && tap.scale(false) < 1.0);
+        assert!(tap.update(at(124)));
+        assert!(tap.scale(true) > tap.scale(false) && tap.scale(false) > 1.0);
+        assert_eq!(tap.pressure(), 0.0);
+        assert!(!tap.update(at(220)));
+        assert_eq!(tap.scale(true), 1.0);
+        assert_eq!(tap.scale(false), 1.0);
+        assert!(!tap.update(at(1000)));
+    }
+
+    #[test]
+    fn repeated_icon_taps_are_continuous_and_missing_mouse_up_expires() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut tap = IconTap::default();
+        tap.press(start);
+        tap.release(at(86));
+        for ms in [120, 140, 308] {
+            assert!(tap.update(at(ms)));
+            let before = tap.scale(true);
+            tap.press(at(ms));
+            assert!(tap.update(at(ms)));
+            assert_eq!(tap.scale(true), before);
+        }
+        assert!(tap.update(at(448)));
+        assert_eq!(tap.pressure(), 1.0);
+        assert!(tap.update(at(615)));
+        assert!(!tap.update(at(616)));
+        assert_eq!(tap.scale(true), 1.0);
+    }
+
+    #[test]
+    fn depth_has_exact_deadlines_and_no_idle_wakeups() {
+        let start = Instant::now();
+        let mut d = Depth::new(start);
+        assert!(!d.update(false, start));
+        for target in [true, false] {
+            let now = start + Duration::from_secs(if target { 10 } else { 20 });
+            assert!(d.update(target, now));
+            for ms in 1..=260 {
+                let before = d.deep_t;
+                assert_eq!(d.update(target, now + Duration::from_millis(ms)), ms < 260);
+                assert!((0.0..=1.0).contains(&d.deep_t));
+                assert!(if target { d.deep_t > before } else { d.deep_t < before });
+            }
+            assert_eq!(d.deep_t, if target { 1.0 } else { 0.0 });
+            assert!(!d.update(target, now + Duration::from_secs(1)));
+        }
+    }
+
+    #[test]
+    fn depth_retraces_the_current_frame_on_repeated_interrupts() {
+        let start = Instant::now();
+        let mut d = Depth::new(start);
+        let at = |ms| start + Duration::from_millis(ms);
+        assert!(d.update(true, start));
+        assert!(d.update(true, at(74)));
+        let earlier = d.deep_t;
+        assert!(d.update(true, at(130)));
+        let middle = d.deep_t;
+        assert!(d.update(false, at(130)));
+        assert_eq!(d.deep_t, middle);
+        assert!(d.update(true, at(186)));
+        assert_eq!(d.deep_t, earlier);
+        assert!(d.update(false, at(242)));
+        assert_eq!(d.deep_t, middle);
+        assert!(!d.update(false, at(372)));
+        assert_eq!(d.deep_t, 0.0);
+    }
 
     #[test]
     fn opening_layers_use_independent_deadlines() {
@@ -213,6 +406,8 @@ mod tests {
 
 pub(super) struct Animation {
     pub(super) layers: Option<Layers>,
+    pub(super) deep_t: f32,
+    pub(super) module: ActiveModule,
     last_sample: Instant,
     text: Option<(String, String)>,
     text_start: Option<Instant>,
@@ -227,12 +422,19 @@ pub(super) struct Animation {
     pub(super) order: Option<Order>,
     pub(super) previous_order: Option<Order>,
     pub(super) order_mix: Spring,
+    pub(super) favorite_tap: IconTap,
+    pub(super) order_tap: IconTap,
     pub(super) hover: [Spring; 4],
     pub(super) press: [Spring; 4],
     pub(super) bands: [Spring; 12],
 }
 
 impl Animation {
+    pub(super) fn advance_taps(&mut self, now: Instant) -> bool {
+        // Sample both, even when a second icon is clicked during the rebound.
+        self.favorite_tap.update(now) | self.order_tap.update(now)
+    }
+
     pub(super) fn reset_text(&mut self) {
         self.text = None;
         self.text_start = None;
@@ -244,6 +446,8 @@ impl Animation {
         let fixed = |v| Spring::fixed(v, now);
         Self {
             layers: None,
+            deep_t: 0.0,
+            module: ActiveModule::Music,
             last_sample: now,
             text: None,
             text_start: None,
@@ -258,6 +462,8 @@ impl Animation {
             order: None,
             previous_order: None,
             order_mix: fixed(1.0),
+            favorite_tap: IconTap::default(),
+            order_tap: IconTap::default(),
             hover: [fixed(0.0); 4],
             press: [fixed(0.0); 4],
             bands: [fixed(2.0); 12],
@@ -303,7 +509,7 @@ impl Animation {
         }
         self.playing = playing;
         let flag = |v: bool| if v { 1.0 } else { 0.0 };
-        let steady = playing && (c.spectrum_enabled || (c.progress_enabled && progress.is_some()));
+        let steady = playing && c.spectrum_enabled && crate::audio::has_signal();
         let mut tween = self.text_start.is_some();
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
@@ -319,6 +525,7 @@ impl Animation {
             self.order_mix = Spring::fixed(if animate { 0.0 } else { 1.0 }, now);
         }
         tween |= self.order_mix.update(1.0, 36.0, now);
+        tween |= self.advance_taps(now);
         for (i, button) in CONTROL_ORDER.into_iter().enumerate() {
             let enabled = media.is_some_and(|m| button != ControlButton::Order || m.order.next().is_some());
             let hot = enabled && hover == Some(button);
@@ -332,7 +539,7 @@ impl Animation {
         if sample {
             self.last_sample = now;
         }
-        if playing && c.spectrum_enabled {
+        if steady {
             if sample {
                 let rise = 1.0 - (1.0_f32 - 0.30).powf(frames);
                 let fall = 1.0 - (1.0_f32 - 0.10).powf(frames);

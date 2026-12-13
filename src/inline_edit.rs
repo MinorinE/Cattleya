@@ -1,0 +1,300 @@
+//! Transient native text input above the layered card. Only the UI thread owns these handles.
+use std::cell::Cell;
+use windows::{
+    core::{w, Error, Result, HSTRING, PCWSTR},
+    Win32::{
+        Foundation::{COLORREF, E_FAIL, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM},
+        Graphics::Gdi::*,
+        System::LibraryLoader::GetModuleHandleW,
+        UI::{
+            Controls::EM_SETMARGINS,
+            Input::KeyboardAndMouse::{GetFocus, SetFocus, VK_ESCAPE, VK_RETURN},
+            Shell::{DefSubclassProc, RemoveWindowSubclass, SetWindowSubclass},
+            WindowsAndMessaging::*,
+        },
+    },
+};
+
+pub(crate) const WM_TODO_SUBMIT: u32 = WM_APP + 7;
+const CLASS: PCWSTR = w!("CattleyaInlineTodo");
+
+#[derive(Clone, Copy)]
+struct Editor {
+    host: HWND,
+    edit: HWND,
+    owner: HWND,
+    bg: COLORREF,
+    fg: COLORREF,
+    bounds: (i32, i32, i32, i32),
+    composing: bool,
+}
+
+thread_local! {
+    static INSTANCE: Cell<Option<HINSTANCE>> = const { Cell::new(None) };
+    static CURRENT: Cell<Option<Editor>> = const { Cell::new(None) };
+    static FONT: Cell<Option<EditFont>> = const { Cell::new(None) };
+    static SUBMISSION: Cell<Option<String>> = const { Cell::new(None) };
+}
+
+struct EditFont(HFONT, HANDLE);
+
+impl Drop for EditFont {
+    fn drop(&mut self) {
+        unsafe {
+            if !self.0.is_invalid() { let _ = DeleteObject(self.0); }
+            if !self.1.is_invalid() { let _ = RemoveFontMemResourceEx(self.1); }
+        }
+    }
+}
+
+unsafe fn edit_font(dpi: u32) -> Result<EditFont> {
+    let family = crate::CONFIG.with(|c| c.borrow().effective_font_family().to_owned());
+    // The main card's in-memory DirectWrite collection isn't visible to GDI.
+    let bytes: &[u8] = match family.as_str() {
+        "Inter" => include_bytes!("../assets/fonts/Inter-Regular.ttf"),
+        "IBM Plex Sans" => include_bytes!("../assets/fonts/IBMPlexSans-Regular.ttf"),
+        _ => &[],
+    };
+    let mut count = 0u32;
+    let resource = if bytes.is_empty() {
+        HANDLE::default()
+    } else {
+        AddFontMemResourceEx(bytes.as_ptr().cast(), bytes.len() as u32, None, &mut count)
+    };
+    let height = (13.0 * dpi as f32 / 96.0).round().max(1.0) as i32;
+    let font = CreateFontW(-height, 0, 0, 0, FW_NORMAL.0 as i32, 0, 0, 0,
+        DEFAULT_CHARSET.0 as u32, 0, 0, CLEARTYPE_QUALITY.0 as u32, 0,
+        &HSTRING::from(family));
+    let owned = EditFont(font, resource);
+    if font.is_invalid() { return Err(Error::from_win32()); }
+    Ok(owned)
+}
+
+fn bounds(r: RECT) -> (i32, i32, i32, i32) {
+    let span = |a: i32, b: i32| a.abs_diff(b).clamp(1, i32::MAX as u32) as i32;
+    (r.left.min(r.right), r.top.min(r.bottom), span(r.left, r.right), span(r.top, r.bottom))
+}
+
+fn color(rgb: u32) -> COLORREF {
+    COLORREF((rgb & 0xff) << 16 | (rgb & 0xff00) | (rgb >> 16 & 0xff))
+}
+
+pub(crate) unsafe fn open(
+    owner: HWND, screen_rect: RECT, bg_rgb: u32, fg_rgb: u32, dpi: u32,
+) -> Result<()> {
+    hide();
+    let instance = if let Some(instance) = INSTANCE.get() {
+        instance
+    } else {
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let class = WNDCLASSW {
+            hInstance: instance, lpszClassName: CLASS, lpfnWndProc: Some(host_proc),
+            hCursor: LoadCursorW(None, IDC_IBEAM)?, ..Default::default()
+        };
+        if RegisterClassW(&class) == 0 { return Err(Error::from_win32()); }
+        INSTANCE.set(Some(instance));
+        instance
+    };
+
+    let font = edit_font(dpi)?;
+    let (x, y, width, height) = bounds(screen_rect);
+    let host = CreateWindowExW(WS_EX_TOOLWINDOW, CLASS, None, WS_POPUP | WS_CLIPCHILDREN,
+        x, y, width, height, owner, None, instance, None)?;
+    let result = CreateWindowExW(WINDOW_EX_STYLE::default(), w!("EDIT"), None,
+        WS_CHILD | WS_VISIBLE | WINDOW_STYLE(ES_AUTOHSCROLL as u32),
+        0, 0, width, height, host, None, instance, None).and_then(|edit| {
+        if !SetWindowSubclass(edit, Some(edit_proc), 1, 0).as_bool() {
+            return Err(Error::from_hresult(E_FAIL));
+        }
+        // ShowWindow can synchronously send WM_KILLFOCUS to the card.
+        CURRENT.set(Some(Editor {
+            host, edit, owner, bg: color(bg_rgb), fg: color(fg_rgb),
+            bounds: (x, y, width, height), composing: false,
+        }));
+        let handle = font.0;
+        FONT.set(Some(font));
+        SendMessageW(edit, WM_SETFONT, WPARAM(handle.0 as usize), LPARAM(0));
+        SendMessageW(edit, EM_SETMARGINS, WPARAM((EC_LEFTMARGIN | EC_RIGHTMARGIN) as usize), LPARAM(0));
+        let _ = ShowWindow(host, SW_SHOW);
+        let _ = SetFocus(edit);
+        if GetFocus() != edit { return Err(Error::from_hresult(E_FAIL)); }
+        Ok(())
+    });
+    if result.is_err() { let _ = DestroyWindow(host); }
+    result
+}
+
+pub(crate) unsafe fn reposition(screen_rect: RECT) -> Result<()> {
+    let Some(state) = CURRENT.get() else { return Ok(()) };
+    let next = bounds(screen_rect);
+    if state.bounds == next { return Ok(()); }
+    let (x, y, width, height) = next;
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER;
+    SetWindowPos(state.host, None, x, y, width, height, flags)?;
+    SetWindowPos(state.edit, None, 0, 0, width, height, flags)?;
+    if let Some(now) = CURRENT.get().filter(|now| now.host == state.host) {
+        CURRENT.set(Some(Editor { bounds: next, ..now }));
+    }
+    Ok(())
+}
+
+pub(crate) fn is_open() -> bool { CURRENT.get().is_some() }
+
+pub(crate) unsafe fn hide() {
+    if let Some(state) = CURRENT.take() {
+        let _ = DestroyWindow(state.host);
+    }
+}
+
+pub(crate) unsafe fn shutdown() {
+    hide();
+    if let Some(instance) = INSTANCE.take() { let _ = UnregisterClassW(CLASS, instance); }
+}
+
+pub(crate) fn take_submission() -> Option<String> { SUBMISSION.take() }
+
+fn submission(text: &str) -> Option<String> {
+    let trimmed = text.trim();
+    (!trimmed.is_empty() && !trimmed.contains('\0')).then(|| trimmed.to_owned())
+}
+
+unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
+    match msg {
+        WM_CTLCOLOREDIT => {
+            if let Some(state) = CURRENT.get() {
+                let dc = HDC(w.0 as *mut _);
+                SetTextColor(dc, state.fg);
+                SetBkColor(dc, state.bg);
+                SetDCBrushColor(dc, state.bg);
+                return LRESULT(GetStockObject(DC_BRUSH).0 as isize);
+            }
+        }
+        WM_NCDESTROY => {
+            // The child no longer selects the HFONT, even on implicit owner destruction.
+            CURRENT.set(None);
+            FONT.set(None);
+        }
+        _ => {}
+    }
+    DefWindowProcW(hwnd, msg, w, l)
+}
+
+unsafe extern "system" fn edit_proc(
+    hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, id: usize, _: usize,
+) -> LRESULT {
+    if msg == WM_NCDESTROY {
+        let _ = RemoveWindowSubclass(hwnd, Some(edit_proc), id);
+    }
+    if let Some(mut state) = CURRENT.get().filter(|s| s.edit == hwnd) {
+        match msg {
+            WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
+                state.composing = msg == WM_IME_STARTCOMPOSITION;
+                CURRENT.set(Some(state));
+            }
+            WM_KEYDOWN if !state.composing
+                && (w.0 == VK_RETURN.0 as usize || w.0 == VK_ESCAPE.0 as usize) =>
+            {
+                // Do not turn a held candidate-confirmation key into a second Enter.
+                if l.0 & (1 << 30) != 0 { return LRESULT(0); }
+                let text = if w.0 == VK_RETURN.0 as usize {
+                    let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
+                    let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
+                    submission(&String::from_utf16_lossy(&buf[..len]))
+                } else { None };
+                hide();
+                if let Some(text) = text {
+                    SUBMISSION.set(Some(text));
+                    SendMessageW(state.owner, WM_TODO_SUBMIT, WPARAM(0), LPARAM(0));
+                    SUBMISSION.set(None);
+                }
+                return LRESULT(0);
+            }
+            WM_KILLFOCUS => {
+                // Do not destroy or activate a window in the middle of a focus change.
+                let _ = PostMessageW(state.host, WM_CLOSE, WPARAM(0), LPARAM(0));
+            }
+            WM_MOUSEWHEEL => return SendMessageW(state.owner, msg, w, l),
+            _ => {}
+        }
+    }
+    DefSubclassProc(hwnd, msg, w, l)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn native_edit_follows_field_and_only_accepts_a_committed_line() -> Result<()> {
+        thread_local! {
+            static RECEIVED: Cell<Option<String>> = const { Cell::new(None) };
+        }
+        unsafe extern "system" fn receive(
+            hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM, _: usize, _: usize,
+        ) -> LRESULT {
+            if msg == WM_TODO_SUBMIT {
+                RECEIVED.set(take_submission());
+                return LRESULT(0);
+            }
+            DefSubclassProc(hwnd, msg, w, l)
+        }
+        unsafe {
+            // A throwaway owner outside the workspace. No user data, IME
+            // installation, system clipboard or application event loop required.
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let owner = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP,
+                -30000, -30000, 400, 400, None, None, instance, None)?;
+            SetWindowSubclass(owner, Some(receive), 1, 0).ok()?;
+            let r = RECT { left: -30000, top: -30000, right: -29750, bottom: -29980 };
+            open(owner, r, 0xeeeeee, 0x111111, 96)?;
+            let field = CURRENT.get().ok_or(E_FAIL)?.edit;
+            assert_eq!(GetFocus(), field);
+            let moved = RECT { left: r.left + 15, top: r.top + 3, ..r };
+            reposition(moved)?;
+            let mut actual = RECT::default();
+            GetWindowRect(field, &mut actual)?;
+            assert_eq!(actual, moved);
+            SetWindowTextW(field, w!("  任务 かな task  "))?;
+            let enter = WPARAM(VK_RETURN.0 as usize);
+            SendMessageW(field, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+            SendMessageW(field, WM_KEYDOWN, enter, LPARAM(0));
+            assert!(is_open() && RECEIVED.take().is_none());
+            SendMessageW(field, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
+            SendMessageW(field, WM_KEYDOWN, enter, LPARAM(1 << 30));
+            assert!(is_open());
+            SendMessageW(field, WM_KEYDOWN, enter, LPARAM(0));
+            assert_eq!(RECEIVED.take().as_deref(), Some("任务 かな task"));
+            assert!(!is_open() && !IsWindow(field).as_bool());
+            open(owner, r, 0xffffff, 0, 96)?;
+            let field = CURRENT.get().ok_or(E_FAIL)?.edit;
+            SetWindowTextW(field, w!("cancel"))?;
+            SendMessageW(field, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
+            assert!(!is_open() && RECEIVED.take().is_none());
+            shutdown();
+            DestroyWindow(owner)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn submit_only_nonblank_unicode() {
+        for s in ["", "   ", "\t\r\n", "\u{3000}", "a\0b"] {
+            assert_eq!(submission(s), None);
+        }
+        assert_eq!(submission("  待办 かな task  ").as_deref(), Some("待办 かな task"));
+    }
+
+    #[test]
+    fn physical_bounds_keep_negative_monitor_coordinates_and_normalize_edges() {
+        let r = RECT { left: -230, top: 44, right: -500, bottom: 20 };
+        assert_eq!(bounds(r), (-500, 20, 270, 24));
+        assert_eq!(bounds(RECT::default()), (0, 0, 1, 1));
+        let extreme = RECT { left: i32::MIN, top: 5, right: i32::MAX, bottom: 5 };
+        assert_eq!(bounds(extreme), (i32::MIN, 5, i32::MAX, 1));
+    }
+
+    #[test]
+    fn palette_rgb_becomes_gdi_bgr() {
+        assert_eq!(color(0x92abcd).0, 0xcdab92);
+    }
+}
