@@ -1,0 +1,362 @@
+//! Dock hover, temporary expansion, card capture and landing.
+use std::time::{Duration, Instant};
+use windows::core::{Error, Result};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT, SIZE};
+use windows::Win32::Graphics::Gdi::{MonitorFromPoint, ScreenToClient, MONITOR_DEFAULTTONEAREST};
+use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture, SetCapture};
+use windows::Win32::UI::WindowsAndMessaging::*;
+
+use crate::config::{self, DockMode};
+use crate::frame::{redraw, refresh_hz, REFRESH_HZ};
+use crate::render::{self, ActiveModule, ControlHit};
+use crate::win32::{mouse_xy, track_mouse_leave};
+use crate::{inline_edit, settings, smtc, CONFIG, RENDERER};
+use super::hit::{contains, control_at, dock_resize_edge, on_progress, resize_grip, ResizeEdge};
+use super::list::module_hit;
+use super::placement::{drag_dock_origin, island_drag, monitor_info};
+use super::{
+    clear_pointer, discard_pointer, dock_frame_origin, is_dragging, list_changed, monitor_bounds,
+    on_card, save_position, seek_preview, CardPress, DragTarget, Release, CARD_PRESS, DEEP,
+    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MODULE, MORPH, RESIZING, SEEK,
+};
+
+#[derive(Default)]
+pub(super) struct DockInteraction {
+    inside:bool, hover_expanded:bool,
+    pub(super) transition:Option<Instant>,
+    pub(super) wait_for_leave: bool,
+    pinned: bool,
+    pub(super) peek_end: Option<Instant>,
+    pub(super) peek:f32,
+    last_tick:Option<Instant>, counting:bool,
+    track:Option<(String,String,String)>, initialized:bool,
+}
+
+impl DockInteraction {
+    fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,Option<Instant>) {
+        let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
+        if c.dock_mode.is_free() {
+            self.inside = false;
+            self.hover_expanded = false;
+            self.transition = None;
+            self.counting = false;
+            self.peek = 0.0;
+            return (true, None);
+        }
+        // A drop under a stationary mouse is not a new hover.
+        self.wait_for_leave &= inside;
+        let inside = inside && !self.wait_for_leave;
+        if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
+        if c.dock_mode.is_mini() {
+            self.inside = inside;
+            self.hover_expanded = inside;
+            self.transition = None;
+            if inside || self.pinned || self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
+            if self.peek == 0.0 { self.peek_end = None; }
+            return (inside || self.pinned || self.peek > 0.0, self.peek_end);
+        }
+        self.peek_end = None;
+        if self.counting && m >= 0.95 {self.peek=(self.peek-elapsed).max(0.0);}
+        if inside!=self.inside {
+            self.inside=inside;
+            self.transition=None;
+            if !inside && self.peek>0.0 {self.peek=self.peek.max(0.30);}
+        }
+        if inside == self.hover_expanded {
+            self.transition = None;
+        } else if self.transition.is_none() {
+            self.transition = Some(now + Duration::from_millis(if inside { 150 } else { 300 }));
+        }
+        if self.transition.is_some_and(|deadline|now>=deadline) {
+            self.hover_expanded=inside;
+            self.transition=None;
+        }
+        self.counting=self.peek>0.0 && m>=0.95 && !inside;
+        let peek_end = self.counting.then(|| now + Duration::from_secs_f32(self.peek));
+        let deadline = self.transition.into_iter().chain(peek_end).min();
+        (self.hover_expanded || self.peek > 0.0, deadline)
+    }
+}
+
+// Positions are visible top-lefts, never transparent canvas origins. During a
+// Mini tear-off the outgoing shape stays in use until the handoff is complete.
+#[derive(Clone, Copy)]
+pub(super) struct Landing {
+    pub(super) from: POINT,
+    pub(super) to: POINT,
+    pub(super) start: Instant,
+    pub(super) source: DockMode,
+    pub(super) target: DockMode,
+    pub(super) was_open: bool,
+}
+
+impl Landing {
+    pub(super) fn opening(self) -> bool { !self.was_open && self.source.is_mini() && self.target.is_free() }
+
+    pub(super) fn point(self, now: Instant, morph: f32) -> (POINT, bool) {
+        let elapsed = now.duration_since(self.start);
+        let (t, done) = if self.opening() {
+            (morph, elapsed >= Duration::from_millis(380) && morph == 1.0)
+        } else if self.target.is_mini() && self.was_open {
+            (1.0 - morph, morph == 0.0)
+        } else {
+            let phase = (elapsed.as_secs_f32() / 0.18).min(1.0);
+            (render::shape_ease(phase), phase == 1.0)
+        };
+        let lerp = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
+        (POINT { x: lerp(self.from.x, self.to.x), y: lerp(self.from.y, self.to.y) }, done)
+    }
+}
+
+pub(crate) fn dock_pinned() -> bool { DOCK.with(|slot| slot.borrow().pinned) }
+pub(crate) fn toggle_dock_pin() {
+    DOCK.with(|slot| { let mut dock = slot.borrow_mut(); dock.pinned = !dock.pinned; });
+}
+pub(crate) fn clear_dock_hover() {
+    DOCK.with(|slot| {
+        let mut dock = slot.borrow_mut();
+        dock.pinned = false;
+        dock.wait_for_leave = false;
+        dock.peek_end = None;
+        dock.peek = 0.0;
+        dock.hover_expanded = false;
+        dock.transition = None;
+        dock.inside = false;
+    });
+}
+pub(crate) fn reset_dock() {
+    DEEP.set(false);
+    list_changed(true);
+    unsafe { inline_edit::hide(); }
+    LANDING.set(None);
+    DOCK.with(|slot| *slot.borrow_mut() = DockInteraction::default());
+}
+
+pub(crate) fn holding_card() -> bool { CARD_PRESS.get().is_some() || settling() }
+pub(crate) fn settling() -> bool { LANDING.get().is_some() }
+
+pub(crate) fn frame_config() -> config::Config {
+    let mut c = CONFIG.with(|slot| slot.borrow().clone());
+    if let Some(drop) = LANDING.get() {
+        if drop.opening() && !drop.point(Instant::now(), MORPH.get()).1 {
+            c.dock_mode = drop.source;
+        }
+    }
+    c
+}
+
+pub(crate) fn landing_origin(
+    c: &config::Config, s: f32, morph: f32, depth: f32, now: Instant,
+) -> Option<POINT> {
+    let drop = LANDING.get()?;
+    let (p, done) = drop.point(now, morph);
+    if done && c.dock_mode == drop.target { LANDING.set(None); }
+    let r = render::card_rect_at(c, morph, depth, s);
+    Some(POINT { x: p.x - r.left, y: p.y - r.top })
+}
+
+fn toggle_depth() {
+    if !dismiss_deep() { DEEP.set(true); }
+}
+
+pub(crate) fn dismiss_deep() -> bool {
+    if !DEEP.replace(false) { return false; }
+    list_changed(true);
+    unsafe { inline_edit::hide(); }
+    expand_on_click();
+    true
+}
+
+pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()> {
+    if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
+    discard_pointer(hwnd);
+    crate::select_module(module);
+    let _ = SetForegroundWindow(hwnd);
+    DEEP.set(true);
+    redraw(hwnd)
+}
+
+fn held_level() -> Option<bool> {
+    if let Some(press) = CARD_PRESS.get() { return Some(press.expanded); }
+    if let Some(drop) = LANDING.get() { return Some(drop.target.is_free()); }
+    (DEEP.get() || DEEP_T.get() > 0.0).then_some(true)
+}
+
+pub(crate) unsafe fn advance_dock(
+    hwnd: HWND, config: &config::Config, dpi: u32, generation: u64, media: Option<&smtc::MediaSnapshot>,
+) -> (bool, Option<Instant>) {
+    // Keep the level at button-down through every move, even if a hover or
+    // track-change timer fires while capture is held.
+    if let Some(expanded) = held_level() { return (expanded, None); }
+    if SEEK.get().is_some() {
+        if seek_preview(media).is_some() { return (true, None); }
+        clear_pointer(hwnd);
+    }
+    let mut screen = POINT::default();
+    let have_cursor = !config.dock_mode.is_free() && !config.click_through && GetCursorPos(&mut screen).is_ok();
+    let mut cursor = screen;
+    let resizing = RESIZING.get().is_some_and(|drag| drag.edge != ResizeEdge::Corner);
+    let inside=!resizing && !config.dock_mode.is_free() && !config.click_through &&
+        have_cursor && ScreenToClient(hwnd,&mut cursor).as_bool() &&
+        {
+            let scale = render::effective_scale(config, dpi);
+            (contains(config, scale, cursor.x, cursor.y)
+                && dock_resize_edge(config, dpi, MORPH.get(), cursor.x, cursor.y).is_none())
+                || (MORPH.get() > 0.0 && DOCK.with(|slot| slot.borrow().inside)
+                    && dock_frame_origin(hwnd, config, dpi, 0.0, 0.0).is_ok_and(|base|
+                        render::contains(config, 0.0, 0.0, scale, screen.x - base.x, screen.y - base.y)))
+        };
+    if inside && !DOCK.with(|slot| slot.borrow().inside) {
+        track_mouse_leave(hwnd);
+    }
+    if !config.dock_mode.is_free() {
+        HOVER.set(if inside && media.is_some() {
+            match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
+                Some(ControlHit::Playback(button)) => Some(button),
+                _ => None,
+            }
+        } else { None });
+    }
+    DOCK.with(|slot| {
+        let mut state=slot.borrow_mut();
+        if generation!=0 {
+            if let Some(snapshot)=media {
+                let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
+                if changed {
+                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change {
+                        state.peek=config.peek_duration_sec;
+                        state.counting=false;
+                        state.peek_end=None;
+                    }
+                    state.track=Some((snapshot.app.clone(),snapshot.title.clone(),snapshot.artist.clone()));
+                }
+                state.initialized=true;
+            } else {state.track=None;state.peek=0.0;}
+        }
+        state.advance(config, inside, MORPH.get(), Instant::now())
+    })
+}
+
+pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
+    DOCK.with(|slot| {
+        let mut dock = slot.borrow_mut();
+        if dock.peek <= 0.0 || dock.peek_end.is_some() { return None; }
+        let end = renderer.open_at().max(Instant::now()) + Duration::from_secs_f32(dock.peek);
+        dock.peek_end = Some(end);
+        Some(end)
+    })
+}
+
+fn expand_on_click() {
+    DOCK.with(|slot| {
+        let mut dock = slot.borrow_mut();
+        dock.wait_for_leave = false;
+        dock.hover_expanded = true;
+        dock.transition = None;
+    });
+}
+
+pub(super) unsafe fn press_card(hwnd: HWND, x: i32, y: i32) -> Result<()> {
+    let mut window = RECT::default();
+    GetWindowRect(hwnd, &mut window)?;
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let press = CONFIG.with(|slot| CardPress::new(&slot.borrow(), dpi, window, POINT { x, y },
+        MORPH.get(), DEEP_T.get()));
+    SetCapture(hwnd);
+    if GetCapture() != hwnd { return Err(Error::from_win32()); }
+    CARD_PRESS.set(Some(press));
+    if !press.expanded {
+        // Cancel a just-armed hover before its first visible frame. During an
+        // in-flight reversal let the existing animation converge normally.
+        clear_dock_hover();
+        if MORPH.get() == 0.0 {
+            RENDERER.with(|slot| {
+                if let Ok(mut renderer) = slot.try_borrow_mut() {
+                    if let Some(renderer) = renderer.as_mut() { renderer.reset_morph(false); }
+                }
+            });
+        }
+    }
+    redraw(hwnd)
+}
+
+pub(super) unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
+    let mut cursor = POINT::default();
+    GetCursorPos(&mut cursor)?;
+    let dragging = is_dragging();
+    let limit = if dragging { SIZE::default() } else {
+        SIZE { cx: GetSystemMetrics(SM_CXDRAG), cy: GetSystemMetrics(SM_CYDRAG) }
+    };
+    if !press.dragged(cursor, limit, dragging) { return Ok(()); }
+    if !dragging {
+        DRAGGING.set(true);
+        inline_edit::hide();
+    }
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    // The hot path only moves the existing layered window. In particular, no
+    // snap, dock-mode mutation, file I/O or forced transition to a Mini here.
+    let p = match press.target {
+        DragTarget::Island { top, offset } => {
+            let monitor = monitor_bounds(hwnd)?;
+            CONFIG.with(|slot| {
+                let mut c = slot.borrow_mut();
+                let dx = cursor.x.saturating_sub(press.origin.x);
+                let (x, saved) = island_drag(&c, &monitor, dpi, offset, dx, MORPH.get(), DEEP_T.get());
+                c.island_offset_x = saved;
+                POINT { x, y: top }
+            })
+        }
+        DragTarget::Card { grip } => {
+            let work = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?.rcWork;
+            let r = CONFIG.with(|slot| {
+                let c = slot.borrow();
+                render::card_rect_at(&c, MORPH.get(), DEEP_T.get(), render::effective_scale(&c, dpi))
+            });
+            drag_dock_origin(r, work, cursor, grip)
+        }
+    };
+    SetWindowPos(hwnd, None, p.x, p.y, 0, 0, SWP_NOZORDER | SWP_NOSIZE | SWP_NOACTIVATE)
+}
+
+pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) -> Result<()> {
+    if GetCapture() != hwnd {
+        clear_pointer(hwnd);
+        return Ok(());
+    }
+    // Coalescing can leave the entire drag visible only on the final mouse-up.
+    move_press(hwnd, press)?;
+    if CARD_PRESS.take().is_none() { return Ok(()); }
+    let action = press.release(DRAGGING.replace(false));
+    ReleaseCapture()?;
+    match action {
+        Release::Drop => match press.target {
+            DragTarget::Island { offset, .. } => {
+                let saved = CONFIG.with(|slot| slot.borrow().island_offset_x);
+                if saved != offset {
+                    config::update_keys(&[("island_offset_x", &saved.to_string())]);
+                    settings::sync_external();
+                }
+                DOCK.with(|slot| slot.borrow_mut().wait_for_leave = !press.expanded);
+            }
+            DragTarget::Card { .. } => {
+                REFRESH_HZ.set(refresh_hz(hwnd));
+                save_position(hwnd, true)?;
+            }
+        },
+        Release::ToggleDepth => {
+            let (x, y) = mouse_xy(lparam);
+            if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
+                && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
+                toggle_depth();
+            }
+        }
+        Release::Expand => expand_on_click(),
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;
