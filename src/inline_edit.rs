@@ -17,6 +17,7 @@ use windows::{
 
 pub(crate) const WM_TODO_SUBMIT: u32 = WM_APP + 7;
 pub(crate) const WM_TODO_REDRAW: u32 = WM_APP + 13;
+const WM_TODO_BLUR: u32 = WM_APP + 14;
 const CLASS: PCWSTR = w!("CattleyaInlineTodo");
 
 #[derive(Clone, Copy)]
@@ -179,8 +180,49 @@ fn submission(text: &str) -> Option<String> {
     (!trimmed.is_empty() && !trimmed.contains('\0')).then(|| trimmed.to_owned())
 }
 
+// A single acknowledgement path for Enter, a card click and focus loss.
+// Do not destroy the popup from WM_KILLFOCUS itself: Win32 is still changing focus.
+pub(crate) unsafe fn finish(cancel: bool) -> bool {
+    let Some(state) = CURRENT.get() else { return true };
+    if state.composing || state.saving { return false; }
+    if !cancel {
+        let mut buf = vec![0; GetWindowTextLengthW(state.edit).max(0) as usize + 1];
+        let len = GetWindowTextW(state.edit, &mut buf).max(0) as usize;
+        if let Some(text) = submission(&String::from_utf16_lossy(&buf[..len])) {
+            CURRENT.set(Some(Editor { saving: true, ..state }));
+            SUBMISSION.set(Some(text));
+            let saved = SendMessageW(state.owner, WM_TODO_SUBMIT, WPARAM(0), LPARAM(0)).0 == 1;
+            SUBMISSION.set(None);
+            let Some(now) = CURRENT.get().filter(|s| s.edit == state.edit && s.saving) else {
+                return false;
+            };
+            if !saved {
+                CURRENT.set(Some(Editor { saving: false, failed: true, ..now }));
+                return false;
+            }
+        }
+    }
+    hide();
+    true
+}
+
+unsafe fn finish_from_editor(state: Editor, cancel: bool) {
+    finish(cancel);
+    if PostMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0)).is_err() {
+        SendMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0));
+    }
+}
+
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        WM_TODO_BLUR => {
+            if let Some(state) = CURRENT.get().filter(|s| s.host == hwnd && s.edit.0 as usize == w.0) {
+                if GetFocus() != state.edit && IsWindowVisible(hwnd).as_bool() {
+                    finish_from_editor(state, false);
+                }
+            }
+            return LRESULT(0);
+        }
         WM_CTLCOLOREDIT => {
             if let Some(state) = CURRENT.get() {
                 let dc = HDC(w.0 as *mut _);
@@ -219,35 +261,11 @@ unsafe extern "system" fn edit_proc(
             {
                 // Do not turn a held candidate-confirmation key into a second Enter.
                 if state.saving || l.0 & (1 << 30) != 0 { return LRESULT(0); }
-                if w.0 == VK_ESCAPE.0 as usize {
-                    hide();
-                } else {
-                    let mut buf = vec![0; GetWindowTextLengthW(hwnd).max(0) as usize + 1];
-                    let len = GetWindowTextW(hwnd, &mut buf).max(0) as usize;
-                    let Some(text) = submission(&String::from_utf16_lossy(&buf[..len])) else {
-                        return LRESULT(0);
-                    };
-                    // Keep the EDIT (and its exact text/selection) alive across
-                    // dispatch. The owner acknowledges only a persisted write.
-                    CURRENT.set(Some(Editor { saving: true, ..state }));
-                    SUBMISSION.set(Some(text));
-                    let saved = SendMessageW(state.owner, WM_TODO_SUBMIT, WPARAM(0), LPARAM(0)).0 == 1;
-                    SUBMISSION.set(None);
-                    let Some(now) = CURRENT.get().filter(|s| s.edit == hwnd && s.saving) else {
-                        return LRESULT(0);
-                    };
-                    if saved {
-                        hide();
-                    } else {
-                        CURRENT.set(Some(Editor { saving: false, failed: true, ..now }));
-                    }
-                }
-                // Only repaint is deferred. No delayed close can destroy a
-                // draft after a focus/IME transition or a subsequent retry.
-                if PostMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0)).is_err() {
-                    SendMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0));
-                }
+                finish_from_editor(state, w.0 == VK_ESCAPE.0 as usize);
                 return LRESULT(0);
+            }
+            WM_KILLFOCUS if !state.composing && !state.saving => {
+                let _ = PostMessageW(state.host, WM_TODO_BLUR, WPARAM(hwnd.0 as usize), LPARAM(0));
             }
             WM_MOUSEWHEEL => return LRESULT(0),
             _ => {}
@@ -296,6 +314,7 @@ mod tests {
             SetWindowTextW(field, w!("  任务 かな task  "))?;
             let enter = WPARAM(VK_RETURN.0 as usize);
             SendMessageW(field, WM_IME_STARTCOMPOSITION, WPARAM(0), LPARAM(0));
+            assert!(!finish(false));
             SendMessageW(field, WM_KEYDOWN, enter, LPARAM(0));
             assert!(is_open() && RECEIVED.take().is_none());
             SendMessageW(field, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
@@ -309,6 +328,22 @@ mod tests {
             SetWindowTextW(field, w!("cancel"))?;
             SendMessageW(field, WM_KEYDOWN, WPARAM(VK_ESCAPE.0 as usize), LPARAM(0));
             assert!(!is_open() && RECEIVED.take().is_none());
+
+            open(owner, r, 0xffffff, 0, 96)?;
+            let state = CURRENT.get().ok_or(E_FAIL)?;
+            SetWindowTextW(state.edit, w!("  外部焦点  "))?;
+            let _ = SetFocus(HWND::default());
+            let mut msg = MSG::default();
+            assert!(PeekMessageW(&mut msg, state.host, WM_TODO_BLUR, WM_TODO_BLUR, PM_REMOVE).as_bool());
+            DispatchMessageW(&msg);
+            assert!(!is_open());
+            assert_eq!(RECEIVED.take().as_deref(), Some("外部焦点"));
+
+            open(owner, r, 0xffffff, 0, 96)?;
+            let field = CURRENT.get().ok_or(E_FAIL)?.edit;
+            SetWindowTextW(field, w!(" 　"))?;
+            assert_eq!(crate::window_proc(owner, WM_MOUSEACTIVATE, WPARAM(0), LPARAM(0)).0, MA_NOACTIVATE as isize);
+            assert!(finish(false) && !is_open() && RECEIVED.take().is_none());
             shutdown();
             DestroyWindow(owner)?;
         }
@@ -366,6 +401,7 @@ mod tests {
             SetWindowTextW(edit, w!("  草稿 かな  "))?;
             SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
             assert!(is_open() && save_failed() && IsWindow(edit).as_bool());
+            assert!(!finish(false) && save_failed());
             assert!(TODOS.with(|s| s.borrow().as_ref().is_some_and(|v| v.items().is_empty())));
             let _ = SetFocus(owner);
             assert!(!PeekMessageW(&mut MSG::default(), state.host, WM_CLOSE, WM_CLOSE, PM_NOREMOVE).as_bool());

@@ -305,6 +305,7 @@ macro_rules! config_fields {
         island_offset_x: i32 = 12, value => (OffsetX, "灵动岛偏移 X", 5, Number, 44);
         island_offset_y: i32 = 6, value => (OffsetY, "灵动岛偏移 Y", 5, Number, 45);
         peek_on_track_change: bool = true, value => (Peek, "切歌自动弹出", 2, Switch, 13);
+        reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 52);
         peek_duration_sec: f32 = 1.7, (range, MIN_PEEK_DURATION_SEC, MAX_PEEK_DURATION_SEC)
             => (DurationSec, "停留时长", 2, Slider(600., 6000., 100.), 14);
 
@@ -770,9 +771,10 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 57);
+        assert_eq!(keys(&template).len(), 58);
+        assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
-        let saved = Config { settings_w: 1200, settings_h: 910, settings_advanced: true,
+        let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,
             settings_x: Some(-120), settings_y: Some(43), ..defaults };
         let original = "\u{feff}# keep\r\nfuture=preserved\r\n";
         let text = saved.serialize(original);

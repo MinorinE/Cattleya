@@ -1,7 +1,7 @@
 use super::animation::Animation;
 use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
 use super::cover::CoverId;
-use super::layout::{content_rect, CompactMusic};
+use super::layout::CompactMusic;
 use super::{modules::Body, CardManifest};
 use super::surface;
 use super::text::Fonts;
@@ -114,6 +114,7 @@ struct StaticKey {
     scale_bits: u32,
     deep_bits: u32,
     playing: bool,
+    peek: bool,
     has_cover: bool,
     cover: Option<CoverId>,
     order_mode: Option<Order>,
@@ -247,6 +248,7 @@ impl Cache {
             scale_bits: s.to_bits(),
             deep_bits: a.deep_t.to_bits(),
             playing: a.playing,
+            peek: plan.pose.peek,
             has_cover: self.cover.is_some(),
             cover: self.cover_id,
             order_mode: a.order,
@@ -323,7 +325,7 @@ impl Cache {
             return Ok(());
         }
         if let Body::Music(g) = &plan.body {
-            surf.set_clip(content_rect(c, card, s));
+            surf.set_clip(plan.geometry.content);
             let (k, ox, oy) = g.transform;
             surf.set_transform(k, ox, oy);
             match c.card_style {
@@ -426,7 +428,7 @@ mod tests {
         let live = StaticKey {
             cjk_font_family: Rc::from(""),
             appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
-            has_cover: false, cover: None, order_mode: None, order_enabled: false, liked: None, clock: None,
+            peek: false, has_cover: false, cover: None, order_mode: None, order_enabled: false, liked: None, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
         let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
@@ -436,6 +438,7 @@ mod tests {
             StaticKey { dib_size: (3, 2), ..live.clone() }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live.clone() },
             StaticKey { deep_bits: 1.0f32.to_bits(), ..live.clone() },
             StaticKey { clock: Some((61, 120)), ..live.clone() },
+            StaticKey { peek: true, ..live.clone() },
             StaticKey { liked: Some(true), ..live.clone() },
             StaticKey { liked: Some(false), ..live.clone() },
             StaticKey { playing: false, ..live.clone() }, StaticKey { has_cover: true, ..live.clone() },

@@ -96,16 +96,22 @@ pub(crate) fn hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<Hi
     })
 }
 
-fn finish(c: &Config, pressed: Hit, snapshot: &Snapshot, unlocked: bool, now: Instant) {
-    let Some(mut a) = current(c, now) else { return };
-    if !unlocked || c.click_through || a.index(snapshot).is_none() {
+fn finish<'a>(c: &Config, pressed: Hit, snapshot: &'a Snapshot, unlocked: bool, now: Instant)
+    -> Option<&'a crate::notifications::Target>
+{
+    let mut a = current(c, now)?;
+    let Some(index) = a.index(snapshot).filter(|_| unlocked && !c.click_through) else {
         dismiss();
-    } else if pressed == Hit::Open(a.id) && a.until.is_some() {
+        return None;
+    };
+    if pressed == Hit::Open(a.id) && a.until.is_some() {
+        // Local reminders and activation failures keep the safe detail/back view.
         a.until = None;
         CURRENT.replace(Some(a));
-    } else if pressed == Hit::Back(a.id) && a.until.is_none() {
-        dismiss();
+        return snapshot.rows[index].target.as_ref();
     }
+    if pressed == Hit::Back(a.id) && a.until.is_none() { dismiss(); }
+    None
 }
 
 // Called only after the captured gesture has ended on the same target.
@@ -117,7 +123,10 @@ pub(crate) unsafe fn release(hwnd: HWND, pressed: Hit) {
     });
     let Some((snapshot, unlocked)) = live else { dismiss(); return };
     let c = CONFIG.with(|slot| slot.borrow().clone());
-    finish(&c, pressed, &snapshot, unlocked && IsWindowVisible(hwnd).as_bool(), Instant::now());
+    let target = finish(&c, pressed, &snapshot, unlocked && IsWindowVisible(hwnd).as_bool(), Instant::now());
+    if target.is_some_and(|t| t.activate()) && dismiss() {
+        interaction::escape(); // collapse until the pointer leaves the old notification
+    }
 }
 
 #[cfg(test)]
@@ -158,8 +167,10 @@ mod tests {
             let Some(a) = current(&c, now) else { panic!("hover lost the ID") };
             assert!(a.until.is_some() && !eligible(&c));
             assert_eq!(MODULE.get(), home);
-            let n = history(&[13, 12]);
-            finish(&c, press, &n, true, now + Duration::from_millis(250));
+            let mut n = history(&[13, 12]);
+            n.rows[0].target = Some(crate::notifications::Target::App("Other!App".into()));
+            n.rows[1].target = Some(crate::notifications::Target::App("Right!App".into()));
+            assert_eq!(finish(&c, press, &n, true, now + Duration::from_millis(250)), n.rows[1].target.as_ref());
             let Some(a) = current(&c, now + Duration::from_secs(5)) else { panic!("lost focus") };
             assert_eq!(a.until, None);
             assert_eq!(a.index(&n), Some(1));
@@ -168,7 +179,7 @@ mod tests {
             let r = render::card_rect(&c, 1.0, 1.0);
             let back = hit(&c, 96, 1.0, r.right - 40, r.top + 20);
             assert_eq!(back, Some(Hit::Back(12)));
-            finish(&c, Hit::Back(12), &n, true, now + Duration::from_secs(6));
+            assert!(finish(&c, Hit::Back(12), &n, true, now + Duration::from_secs(6)).is_none());
             assert!(!active() && MODULE.get() == home && !DEEP.get());
             assert_eq!(interaction::with_module_view(|v| v.revision), revision);
             assert!(crate::TODOS.with(|s| s.borrow().is_none()));
@@ -187,11 +198,11 @@ mod tests {
         ] {
             c.enable_notifications = enabled;
             show(12, "A".into(), now);
-            finish(&c, Hit::Open(12), rows, unlocked, now + Duration::from_millis(elapsed));
+            assert!(finish(&c, Hit::Open(12), rows, unlocked, now + Duration::from_millis(elapsed)).is_none());
             assert!(!active());
         }
         show(13, "B".into(), now);
-        finish(&c, Hit::Open(12), &history(&[13]), true, now);
+        assert!(finish(&c, Hit::Open(12), &history(&[13]), true, now).is_none());
         assert!(current(&c, now).is_some_and(|a| a.id == 13 && a.until.is_some()));
         assert!(presentation(&c, now).is_none()); // listener gone
         assert!(!active());
@@ -203,7 +214,7 @@ mod tests {
         let n = history(&[12]);
         let now = Instant::now();
         show(12, "A".into(), now);
-        finish(&c, Hit::Open(12), &n, true, now);
+        assert!(finish(&c, Hit::Open(12), &n, true, now).is_none());
         let Some(a) = current(&c, now) else { panic!("expected a focused notification") };
         MORPH.set(1.0);
         unsafe {

@@ -13,7 +13,7 @@ use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotificationHit {
-    Activate(u64), // Stable local ID; only flashing windows have a target.
+    Activate(u64), // Stable local ID, never the label or payload.
     ClearOne(u64),
     ClearAll,
 }
@@ -183,7 +183,8 @@ impl Cache {
             text(surf, if opened { "返回" } else { "查看" }, action, 12.0, true, t.ac)?;
             text(surf, &island_badge(row), title, 14.0, false, t.fg)?;
             if !opened {
-                return text(surf, "点击查看这条通知", body, 12.0, false, t.mut_fg);
+                let hint = if row.target.is_some() { "点击打开来源应用" } else { "点击查看这条通知" };
+                return text(surf, hint, body, 12.0, false, t.mut_fg);
             }
             let (w, h) = (body.right - body.left, body.bottom - body.top);
             if w > 0.0 && h > 0.0 {
@@ -305,7 +306,7 @@ mod tests {
     #[test]
     fn only_flash_rows_activate_and_delete_takes_precedence() {
         let mut n = sample(2);
-        n.rows[0].target = Some(Default::default());
+        n.rows[0].target = Some(crate::notifications::Target::Flash(Default::default()));
         for depth in [0.0, 1.0] {
             let view = ModuleView { notifications: Some(&n), ..Default::default() };
             let g = NotificationLayout::new(&config(), 1.0, 1.0, depth, view);

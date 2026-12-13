@@ -15,7 +15,9 @@ use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::desktop::FULLSCREEN_HIDDEN;
 use crate::interaction::{self, advance_dock, arm_mini_peek, resize_frame_due, DEEP, DEEP_T,
-    HOVER, MODULE, MORPH};
+    HOVER, MORPH};
+#[cfg(test)]
+use crate::interaction::MODULE;
 use crate::render::{self, Pace};
 use crate::{config, log, settings, smtc, sync_audio, warn, CONFIG, RENDERER, WM_APP_DPI_REDRAW};
 
@@ -80,8 +82,9 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
     let now = Instant::now();
     let notice = crate::notice::presentation(&config, now);
+    let (module, peek) = interaction::shown_page();
     let (caption, change) = caption_for(notice.as_ref().map(|n| &n.0), || {
-        lyric_target(&config, MORPH.get(), DEEP_T.get(), MODULE.get())
+        lyric_target(&config, MORPH.get(), DEEP_T.get(), module)
             .zip(media.as_deref()).and_then(|(deep, m)| {
                 let preview = interaction::seek_preview(Some(m));
                 crate::LYRICS.with(|slot| slot.borrow().as_ref()
@@ -108,7 +111,8 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
                     false, render::ActiveModule::Notifications, a.view(snapshot, *index), None, None)
             } else {
                 interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi, shown, caption,
-                    show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), interaction::pressed_button()))
+                    show_main, DEEP.get(), module, render::ModuleView { peek, ..view },
+                    HOVER.get(), interaction::pressed_button()))
             };
             if PAINT_AGAIN.get() || interaction::is_dragging() || interaction::settling() {
                 renderer.presented = None;
@@ -119,6 +123,9 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             }
             let previous_morph = MORPH.replace(renderer.morph());
             DEEP_T.set(renderer.deep_t());
+            if !show_main && renderer.morph() == 0.0 && notice.is_none() {
+                interaction::folded(&config);
+            }
             if (previous_morph == 0.0) != (renderer.morph() == 0.0)
                 || (previous_morph == 1.0) != (renderer.morph() == 1.0) {
                 sync_audio();
@@ -366,7 +373,7 @@ unsafe fn progress_due(hwnd: HWND, media: &smtc::MediaSnapshot, now: Instant) ->
 // position samples. A seek may change the line within a single progress pixel.
 pub(crate) unsafe fn timeline_changed(hwnd: HWND, change: smtc::Change) -> Result<()> {
     if FULLSCREEN_HIDDEN.get() || crate::notice::active() || interaction::is_dragging() { return Ok(()); }
-    let (m, d, module) = (MORPH.get(), DEEP_T.get(), MODULE.get());
+    let (m, d, module) = (MORPH.get(), DEEP_T.get(), interaction::shown_page().0);
     let (visible, lyric) = CONFIG.with(|s| {
         let c = s.borrow();
         (timeline_visible(&c, m, d, module), lyric_target(&c, m, d, module))

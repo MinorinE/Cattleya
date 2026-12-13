@@ -1,7 +1,9 @@
 //! Taskbar and local reminders; a separately opted-in, current-user Toast mirror.
+mod activation;
 mod pipe;
 mod wpn_db;
 
+pub(crate) use activation::Target;
 pub(crate) use pipe::cli;
 
 use std::cell::Cell;
@@ -76,13 +78,13 @@ impl Window {
         }
     }
 
-    // Called only from an explicit row click, with no UI-state borrow held.
-    pub(crate) fn activate(self) {
+    // Never hold a UI-state borrow while restoring or foregrounding a window.
+    fn activate(self) -> bool {
         let hwnd = HWND(self.handle as _);
-        if Self::identify(hwnd) != Some(self) { return; }
+        if Self::identify(hwnd) != Some(self) { return false; }
         unsafe {
             if IsIconic(hwnd).as_bool() { let _ = ShowWindowAsync(hwnd, SW_RESTORE); }
-            let _ = SetForegroundWindow(hwnd);
+            SetForegroundWindow(hwnd).as_bool()
         }
     }
 }
@@ -154,7 +156,7 @@ pub(crate) struct Entry {
     pub(crate) time: String,
     pub(crate) body: Option<String>,
     pub(crate) count: u32,
-    pub(crate) target: Option<Window>,
+    pub(crate) target: Option<Target>,
 }
 
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
@@ -227,7 +229,7 @@ impl Notifications {
                     snapshot.revision = snapshot.revision.wrapping_add(1);
                 } else if update.rows.is_empty() { return false; }
                 for row in update.rows {
-                    self.push(format!("系统 · {}", row.app), row.body, None);
+                    self.push(format!("系统 · {}", row.app), row.body, row.target);
                 }
                 true
             }
@@ -259,7 +261,7 @@ impl Notifications {
                     (n > 0).then(|| format!("窗口标题：{}", String::from_utf16_lossy(&text[..n])))
                 } else { None };
                 if Window::identify(source) != Some(key) { return false; }
-                self.push(name.to_owned(), title, Some(key));
+                self.push(name.to_owned(), title, Some(Target::Flash(key)));
                 true
             }
         }
@@ -280,13 +282,16 @@ impl Notifications {
 
     fn forget_window(&mut self, handle: isize) {
         self.recent.retain(|(k, _)| k.handle != handle);
-        if !self.snapshot.rows.iter().any(|r| r.target.is_some_and(|w| w.handle == handle)) { return; }
-        for row in &mut Rc::make_mut(&mut self.snapshot).rows {
-            if row.target.is_some_and(|w| w.handle == handle) { row.target = None; }
+        let lost = |r: &Entry| matches!(&r.target, Some(Target::Flash(w)) if w.handle == handle);
+        if !self.snapshot.rows.iter().any(lost) { return; }
+        let snapshot = Rc::make_mut(&mut self.snapshot);
+        for row in &mut snapshot.rows {
+            if lost(row) { row.target = None; }
         }
+        snapshot.revision = snapshot.revision.wrapping_add(1);
     }
 
-    fn push(&mut self, app: String, body: Option<String>, target: Option<Window>) {
+    fn push(&mut self, app: String, body: Option<String>, target: Option<Target>) {
         static NEXT: AtomicU64 = AtomicU64::new(1);
         let t = unsafe { GetLocalTime() };
         let snapshot = Rc::make_mut(&mut self.snapshot);
@@ -373,10 +378,10 @@ mod tests {
         let mut n = Notifications::default();
         let now = Instant::now();
         n.repeated(key(1), now);
-        n.push("chat".into(), None, Some(key(1)));
-        n.push("chat".into(), None, Some(key(2)));
+        n.push("chat".into(), None, Some(Target::Flash(key(1))));
+        n.push("chat".into(), None, Some(Target::Flash(key(2))));
         n.forget_window(1);
-        assert_eq!(n.snapshot.rows[0].target, Some(key(2)));
+        assert_eq!(n.snapshot.rows[0].target, Some(Target::Flash(key(2))));
         assert_eq!(n.snapshot.rows[1].target, None);
         assert!(!n.repeated(key(1), now));
     }

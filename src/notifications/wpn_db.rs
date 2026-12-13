@@ -59,6 +59,7 @@ struct Key {
 pub(super) struct Toast {
     key: Key,
     pub(super) app: String,
+    pub(super) target: Option<super::Target>,
     pub(super) body: Option<String>,
 }
 
@@ -488,7 +489,7 @@ impl Sqlite {
                     let body = if show && Some(key) > base.newest {
                         self.text(stmt.0, 4, 65536)
                     } else { None };
-                    data.push(Toast { key, app, body });
+                    data.push(Toast { key, app, body, target: super::Target::from_handler(source) });
                 }
                 rc => return Err(sql_error(rc)),
             }
@@ -624,6 +625,7 @@ mod tests {
         let private = sql.read(&tmp.0, fp.file, &mut base, false)?;
         assert_eq!(private.len(), 1);
         assert!(private[0].body.is_none());
+        assert_eq!(private[0].target, Some(crate::notifications::Target::App("Demo!App".into())));
         assert!(sql.read(&tmp.0, fp.file, &mut base, true)?.is_empty());
         drop(db);
         assert!(matches!(probe_files(&tmp.0), Err(NO_WAL)));
@@ -637,7 +639,7 @@ mod tests {
         let mut engine = Notifications::default();
         for i in 0..LIMIT { engine.push(format!("local {i}"), None, None); }
         let update = Update { status: READY, rows: vec![Toast {
-            key: Key { id: 1, handler: 1, stamp: 100 }, app: "Demo".into(), body: None,
+            key: Key { id: 1, handler: 1, stamp: 100 }, app: "Demo".into(), body: None, target: None,
         }] };
         engine.database = Some(Reader {
             generation: 2, stop: Arc::new(Event::new(true)?), worker: None,

@@ -108,7 +108,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let state = LIST.get();
     draw(ModuleView {
         notifications: notifications.as_deref(),
-        notification_badge: None, activity: None,
+        notification_badge: None, activity: None, peek: false,
         quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
@@ -119,7 +119,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
 }
 
 pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T) -> Option<T> {
-    let module = MODULE.get();
+    let (module, peek) = super::shown_page();
     if crate::notice::active() || crate::FULLSCREEN_HIDDEN.get()
         || !IsWindowVisible(hwnd).as_bool() || is_dragging() || super::settling()
         || super::RESIZING.get().is_some() || MORPH.get() < 0.90 {
@@ -140,7 +140,7 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
             ActiveModule::Music => crate::smtc::shared_snapshot().1.map_or(0, |m| m.track_id),
             _ => 0,
         },
-        hwnd, dpi, module, scale, size: (client.right, client.bottom),
+        hwnd, dpi, module, peek, scale, size: (client.right, client.bottom),
         revision: LIST.get().revision, morph: MORPH.get(), depth: DEEP_T.get(),
     };
     RENDERER.with(|slot| {
@@ -174,7 +174,8 @@ impl CardTarget {
     }
 
     pub(super) unsafe fn valid(self, hwnd: HWND, x: i32, y: i32) -> bool {
-        if inline_edit::is_open() || target_at(hwnd, x, y) != Some(self) { return false; }
+        if target_at(hwnd, x, y) != Some(self) { return false; }
+        if inline_edit::is_open() && !matches!(self, Self::Row(a) if a.object.is_some()) { return false; }
         match self {
             Self::Control(_, ControlHit::Module(tab)) => CONFIG.with(|slot| tab.enabled(&slot.borrow())),
             Self::Control(pose, _) => crate::smtc::shared_snapshot().1.is_some_and(|m| m.track_id == pose.epoch),
@@ -233,6 +234,20 @@ pub(crate) fn submit_todo(text: &str) -> bool {
     true
 }
 
+// A click on an existing todo keeps its original row until mouse-up. Saving
+// inserts at index zero, so resolve the frozen ID, not the newly occupied slot.
+pub(super) unsafe fn release_row(action: CardAction) -> Option<ModuleHit> {
+    if !inline_edit::is_open() { return Some(action.hit); }
+    let row = action.object?;
+    if !inline_edit::finish(false) { return None; }
+    let index = TODOS.with(|slot| slot.borrow().as_ref()?.items().iter().position(|r| r.id == row.id))?;
+    match action.hit {
+        ModuleHit::TodoToggle(_) => Some(ModuleHit::TodoToggle(index)),
+        ModuleHit::TodoDelete(_) => Some(ModuleHit::TodoDelete(index)),
+        _ => None,
+    }
+}
+
 pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
     use ModuleHit::*;
     let changed = match hit {
@@ -260,14 +275,14 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
                 let before = history.snapshot().revision;
                 match action {
                     Activate(id) => target = history.snapshot().rows.iter()
-                        .find(|r| r.id == id).and_then(|r| r.target),
+                        .find(|r| r.id == id).and_then(|r| r.target.clone()),
                     ClearOne(id) => history.remove(id),
                     ClearAll => history.clear(),
                 }
                 history.snapshot().revision != before
             });
             // SetForegroundWindow can synchronously re-enter the main window.
-            if let Some(window) = target { window.activate(); }
+            if let Some(target) = target { target.activate(); }
             changed
         }
         Quota(render::QuotaHit::Refresh) => crate::refresh_quota(),

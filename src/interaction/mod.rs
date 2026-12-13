@@ -18,7 +18,7 @@ use crate::{inline_edit, log, settings, smtc, warn, CONFIG, WORKER};
 
 pub(crate) use dock::{
     advance_dock, arm_mini_peek, clear_dock_hover, dismiss_deep, dock_pinned, escape, frame_config,
-    holding_card, landing_origin, open_module, reset_dock, settling, toggle_dock_pin,
+    folded, holding_card, landing_origin, open_module, reset_dock, settling, shown_page, toggle_dock_pin,
 };
 pub(crate) use hit::{finish_resize, on_card, over_favorite, rebase_resize, resize_frame_due, seek_preview};
 pub(crate) use list::{
@@ -274,8 +274,18 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         WM_LBUTTONDOWN => {
             reset_wheel();
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
-            if inline_edit::is_open() || pointer_busy() { return Some(LRESULT(0)); }
+            if pointer_busy() { return Some(LRESULT(0)); }
             let (x, y) = mouse_xy(lparam);
+            if inline_edit::is_open() {
+                let hit = target_at(hwnd, x, y);
+                if !matches!(hit, Some(CardTarget::Row(a)) if a.object.is_some()) {
+                    let closed = inline_edit::finish(false);
+                    warn("finish todo", redraw(hwnd));
+                    if !closed || matches!(hit, Some(CardTarget::Row(a)) if a.hit == ModuleHit::TodoInput) {
+                        return Some(LRESULT(0));
+                    }
+                }
+            }
             if crate::notice::active() {
                 if resize_grip(hwnd, x, y).is_none() {
                     warn("press notification", press_card(hwnd, x, y, None));
@@ -324,8 +334,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 if CONFIG.with(|slot| !slot.borrow().dock_mode.is_free()) {
                     DOCK.with(|slot| {
                         let mut dock = slot.borrow_mut();
-                        dock.peek = 0.0;
-                        dock.peek_end = None;
+                        dock.end_peek();
                         dock.transition = None;
                     });
                 }
@@ -348,11 +357,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 }
                 match press {
                     CardTarget::Control(pose, hit) => run_control(hit, pose.epoch),
-                    CardTarget::Row(action) => match action.hit {
-                        ModuleHit::TodoInput => warn("open todo input", open_todo_input(hwnd)),
-                        ModuleHit::Quota(render::QuotaHit::Configure) =>
-                            warn("open quota settings", settings::open_page(hwnd, settings::QUOTA_PAGE)),
-                        hit => { apply_list_action(hit); hover_list(None); }
+                    CardTarget::Row(action) => if let Some(hit) = list::release_row(action) {
+                        match hit {
+                            ModuleHit::TodoInput => warn("open todo input", open_todo_input(hwnd)),
+                            ModuleHit::Quota(render::QuotaHit::Configure) =>
+                                warn("open quota settings", settings::open_page(hwnd, settings::QUOTA_PAGE)),
+                            hit => { apply_list_action(hit); hover_list(None); }
+                        }
                     },
                 }
                 warn("target up", redraw(hwnd));

@@ -56,9 +56,9 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
             let shown = plan(&c, Quota, scale, depth, ModuleView::default());
             let route = |y| shown.wheel(&c, x, y);
             assert_eq!(route((top - 12.0 * scale) as i32), Some(Pages));
-            assert_eq!(route((top + 18.0 * scale) as i32), None);
+            assert_eq!(route((top + 18.0 * scale) as i32), (depth < 0.5).then_some(Pages));
             let center = (top as i32 + card.bottom) / 2;
-            assert_eq!(route(center), Some(List));
+            assert_eq!(route(center), Some(if depth < 0.5 { Pages } else { List }));
         }
     }
 }
@@ -124,7 +124,7 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
                 let r = render::card_rect_at(&c, 1.0, d, s);
                 let top = render::module_content_top(&c, 1.0, d, s) as i32;
                 let x = (r.left + r.right) / 2;
-                let body = POINT { x, y: top };
+                let body = POINT { x, y: (top + r.bottom) / 2 };
                 let header = POINT { x, y: r.top + (17.0 * s) as i32 };
                 for module in [Music, Todo, Clipboard] {
                     let card = plan(&c, module, s, d, ModuleView::default());
@@ -133,14 +133,11 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
                     assert_eq!(route(POINT { x: r.right, y: top }), None);
                     let folded = CardManifest::sample(&c, module, s, 0.89, d, ModuleView::default());
                     assert_eq!(folded.wheel(&c, body.x, body.y), None);
-                    if module != Music {
-                        let expected = render::details_visible(d).then_some(List);
-                        assert_eq!(route(body), expected);
-                        let mut state = ListState::default();
-                        assert!(!state.scroll_by(-120, 0));
-                        assert_eq!(route(body), expected);
-                    } else {
+                    if module == Music || d < 0.5 {
                         assert_eq!(route(body), Some(Pages));
+                    } else {
+                        assert_eq!(route(body), render::details_visible(d).then_some(List));
+                        assert_eq!(route(POINT { x, y: top }), None); // input or list margin
                     }
                 }
             }
@@ -149,7 +146,7 @@ fn wheel_respects_hover_depth_list_body_and_header_on_every_dock() {
 }
 
 #[test]
-fn explicit_nav_only_includes_painted_tabs_and_their_gaps() {
+fn compact_pages_everywhere_but_deep_list_headers_only_page_over_tabs() {
     use WheelRegion::*;
     for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
         let c = config::Config { enable_todo: module == ActiveModule::Todo,
@@ -164,11 +161,12 @@ fn explicit_nav_only_includes_painted_tabs_and_their_gaps() {
                 assert_eq!(card.control(x, y), None);
                 assert_eq!(route(x, y), Some(Pages));
                 assert_eq!(route(x + (29.0 * s) as i32, y), Some(Pages));
-                assert_eq!(route(r.left + (38.0 * s) as i32, y), None);
-                assert_eq!(route(r.right - (38.0 * s) as i32, y), None);
-                assert_eq!(route(x, r.top + 1), None);
-                assert_eq!(route(x, r.top + (30.0 * s).round() as i32 - 1), None);
-                assert_eq!(route(x, r.bottom - 2), Some(List));
+                let compact = (depth < 0.5).then_some(Pages);
+                assert_eq!(route(r.left + (38.0 * s) as i32, y), compact);
+                assert_eq!(route(r.right - (38.0 * s) as i32, y), compact);
+                assert_eq!(route(x, r.top + 1), compact);
+                assert_eq!(route(x, r.top + (30.0 * s).round() as i32 - 1), compact);
+                assert_eq!(route(x, r.bottom - 2), compact);
             }
         }
     }

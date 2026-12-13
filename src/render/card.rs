@@ -1,6 +1,6 @@
 use super::animation::{ActiveModule, Animation};
 use super::layout::{
-    card_rect, content_rect, corner_inset, cover_radius, island_scale_ratio, island_width,
+    card_rect, corner_inset, cover_radius, island_scale_ratio, island_width,
     lerp, mini_scale_ratio, smooth, CompactMusic, ControlButton, Geometry, COVER_INSET,
     ISLAND_COVER, ISLAND_INSET, ISLAND_TEXT_GAP,
 };
@@ -261,7 +261,7 @@ impl Cache {
                 Body::Music(layout) => {
                     surf.set_opacity(ae * detail);
                     let (k, ox, oy) = layout.transform;
-                    surf.set_clip(content_rect(c, card, s));
+                    surf.set_clip(plan.geometry.content);
                     surf.set_transform(k, ox, oy);
                     match c.card_style {
                         CardStyle::Horizontal => self.draw_horizontal(surf, c, tokens, media, fonts,

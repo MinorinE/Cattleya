@@ -454,7 +454,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     }
     if let Some(value) = interaction::pointer_message(hwnd, message, wparam, lparam) { return value; }
     match message {
-        WM_MOUSEACTIVATE if inline_edit::is_open() => return LRESULT(MA_NOACTIVATEANDEAT as isize),
+        // Deliver this same click to the card; keep the owned EDIT out of the
+        // activation exchange while its draft is being committed.
+        WM_MOUSEACTIVATE if inline_edit::is_open() => return LRESULT(MA_NOACTIVATE as isize),
+        WM_RBUTTONDOWN | WM_MBUTTONDOWN if inline_edit::is_open() => {
+            inline_edit::finish(false);
+            warn("finish todo", redraw(hwnd));
+            return LRESULT(0);
+        }
         WM_SHOWWINDOW if wparam.0 == 0 => {
             runtime::try_update_renderer(render::Renderer::clear_static_cache);
             inline_edit::suspend();
@@ -590,7 +597,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
-        WM_RBUTTONUP => { if on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
+        WM_RBUTTONUP => { if !inline_edit::is_open() && on_card(hwnd,lparam) {warn("card menu", menu(hwnd));} return LRESULT(0); }
         WM_KILLFOCUS | WM_ACTIVATEAPP if inline_edit::is_open() => {
             // Showing the owned EDIT and switching IME candidates can both move focus.
             return DefWindowProcW(hwnd, message, wparam, lparam);

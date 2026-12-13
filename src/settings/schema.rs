@@ -160,12 +160,13 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 52);
+        assert_eq!(ROWS.len(), 53);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
         assert!(NotificationsShowBody.dim(&draft) && LyricsInIsland.dim(&draft) && ClipboardLimit.dim(&draft));
-        for (k, v) in [(EnableNotifications, "true"), (NotificationsWpnDb, "true"), (EnableLyrics, "true"),
+        for (k, v) in [(ResetToMusic, "true"), (EnableNotifications, "true"),
+            (NotificationsWpnDb, "true"), (EnableLyrics, "true"),
             (EnableClipboard, "true"), (ClipboardLimit, "73"), (NeteaseCdpPort, "9223"),
             (CjkFamily, "Noto Serif SC"), (FavoriteHotkey, "Ctrl+Shift+F9")] {
             assert!(k.assign(&mut draft, v).is_ok());

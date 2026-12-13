@@ -462,7 +462,7 @@ impl Renderer {
             _ => 0,
         };
         let pose = CardPose {
-            hwnd, dpi, module: self.animation.module, revision: view.revision, epoch,
+            hwnd, dpi, module: self.animation.module, peek: view.peek, revision: view.revision, epoch,
             morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
         };
         if list_key.is_some() && list_key == self.cache.list_key

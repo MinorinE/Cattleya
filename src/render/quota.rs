@@ -275,7 +275,7 @@ impl Cache {
         }
         self.quota_masks.0.truncate(index);
         surf.set_clip(g.body);
-        if g.max_scroll() > 0 {
+        if g.deep && g.max_scroll() > 0 {
             let h = g.list.bottom - g.list.top;
             let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
             let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;

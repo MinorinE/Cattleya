@@ -48,6 +48,7 @@ pub(crate) struct CardPose {
     pub(crate) hwnd: HWND,
     pub(crate) dpi: u32,
     pub(crate) module: ActiveModule,
+    pub(crate) peek: bool,
     pub(crate) revision: u64,
     pub(crate) epoch: u64, // media track, quota profile or notification snapshot
     pub(crate) morph: f32,
@@ -113,9 +114,9 @@ impl CardManifest {
         use ActiveModule::*;
         let CardPose { scale: s, morph, depth, module, .. } = pose;
         let bounds = card_rect_at(c, morph, depth, s);
-        let geometry = geometry(c, bounds, morph, depth, s);
+        let geometry = geometry(c, bounds, morph, depth, s, pose.peek);
         let open = if c.dock_mode.is_mini() { 1.0 } else { morph.max(0.60) };
-        let slot = if open == morph { geometry } else { geometry_at(c, open, depth, s) };
+        let slot = if open == morph { geometry } else { geometry_at(c, open, depth, s, pose.peek) };
         let body = match module {
             Music if depth >= 0.5 => Body::DeepMusic(MusicLayout::for_card(c, bounds, s)),
             Music => Body::Music(CompactMusic::new(c, &slot, s)),
@@ -128,7 +129,7 @@ impl CardManifest {
             Body::DeepMusic(g) => Some(g.progress_rect()),
             _ => None,
         }.filter(|r| c.progress_enabled && morph >= 0.90 && r.right - r.left > 1 && r.bottom > r.top);
-        let tabs: Vec<_> = module_tabs(c, bounds, s).collect();
+        let tabs: Vec<_> = if pose.peek { Vec::new() } else { module_tabs(c, bounds, s).collect() };
         let navigation = tabs.first().zip(tabs.last()).map(|((_, first), (_, last))|
             RectF { right: last.right, ..*first });
         Self { pose, bounds, tabs, progress, geometry, slot, body, navigation }
@@ -138,7 +139,7 @@ impl CardManifest {
     pub(crate) fn sample(c: &Config, module: ActiveModule, s: f32, morph: f32, depth: f32, view: ModuleView<'_>) -> Self {
         let size = crate::render::physical_size(c, s);
         Self::prepare(c, CardPose {
-            hwnd: HWND::default(), module, dpi: (96.0 * s / c.card_scale).round() as u32, revision: view.revision,
+            hwnd: HWND::default(), module, peek: view.peek, dpi: (96.0 * s / c.card_scale).round() as u32, revision: view.revision,
             epoch: view.quota.map_or_else(|| view.notifications.map_or(0, |n| n.revision), |q| q.epoch),
             scale: s, morph, depth, size: (size.cx, size.cy),
         }, view)
@@ -171,14 +172,15 @@ impl CardManifest {
             || !self.contains(c, x, y) {
             return None;
         }
-        if self.navigation.is_some_and(|band| inside(band, x, y)) { return Some(Pages); }
-        // Preserve the music and notification pager. List cards own both their
-        // compact and deep bodies, even on the first or last row.
+        // L2 always pages, even over a quick-list row. Only the L3 viewport scrolls.
+        if self.pose.depth < 0.5 || self.navigation.is_some_and(|band| inside(band, x, y)) {
+            return Some(Pages);
+        }
         let list = match &self.body {
             Body::Music(_) | Body::DeepMusic(_) => return Some(Pages),
             Body::Notifications(g) if !g.in_list(x, y) => return Some(Pages),
             Body::Notifications(_) => true,
-            Body::List(g) => inside(g.body, x, y),
+            Body::List(g) => inside(g.list, x, y),
             Body::Quota(g) => g.in_list(x, y),
         };
         (list && details_visible(self.pose.depth)).then_some(List)

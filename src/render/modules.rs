@@ -40,6 +40,7 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
     pub(crate) notification_badge: Option<&'a str>,
+    pub(crate) peek: bool,
     pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
     pub(crate) revision: u64,
     pub(crate) anchor: Option<RowAnchor>,
@@ -347,7 +348,7 @@ pub(super) unsafe fn draw_list(
             }
         }
     }
-    if g.max_scroll() > 0 {
+    if g.deep && g.max_scroll() > 0 {
         let h = g.list.bottom - g.list.top;
         let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
         let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;

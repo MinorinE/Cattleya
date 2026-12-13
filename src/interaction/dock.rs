@@ -29,11 +29,20 @@ pub(super) struct DockInteraction {
     pinned: bool,
     pub(super) peek_end: Option<Instant>,
     pub(super) peek:f32,
+    // Keep the transient page through the closing spring, not just its dwell.
+    peeking: bool,
     last_tick:Option<Instant>, counting:bool,
     track:Option<(String,String,String)>, initialized:bool,
 }
 
 impl DockInteraction {
+    pub(super) fn end_peek(&mut self) {
+        self.peeking = false;
+        self.peek = 0.0;
+        self.peek_end = None;
+        self.counting = false;
+    }
+
     fn advance(&mut self,c:&config::Config,inside:bool,m:f32,now:Instant)->(bool,Option<Instant>) {
         let elapsed=self.last_tick.replace(now).map_or(0.0,|t|now.duration_since(t).as_secs_f32());
         if c.dock_mode.is_free() {
@@ -41,18 +50,21 @@ impl DockInteraction {
             self.hover_expanded = false;
             self.transition = None;
             self.counting = false;
-            self.peek = 0.0;
+            self.end_peek();
             return (true, None);
         }
         // A drop under a stationary mouse is not a new hover.
         self.wait_for_leave &= inside;
         let inside = inside && !self.wait_for_leave;
-        if !c.peek_on_track_change || c.peek_duration_sec<=0.0 {self.peek=0.0;}
+        if inside || self.pinned || !c.peek_on_track_change || c.peek_duration_sec <= 0.0 {
+            if inside && self.peeking { self.hover_expanded = true; }
+            self.end_peek();
+        }
         if c.dock_mode.is_mini() {
             self.inside = inside;
             self.hover_expanded = inside;
             self.transition = None;
-            if inside || self.pinned || self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
+            if self.peek_end.is_some_and(|end| now >= end) { self.peek = 0.0; }
             if self.peek == 0.0 { self.peek_end = None; }
             return (inside || self.pinned || self.peek > 0.0, self.peek_end);
         }
@@ -61,7 +73,6 @@ impl DockInteraction {
         if inside!=self.inside {
             self.inside=inside;
             self.transition=None;
-            if !inside && self.peek>0.0 {self.peek=self.peek.max(0.30);}
         }
         if inside == self.hover_expanded {
             self.transition = None;
@@ -115,6 +126,21 @@ impl Landing {
     }
 }
 
+pub(crate) fn shown_page() -> (ActiveModule, bool) {
+    if DOCK.with(|slot| slot.borrow().peeking) {
+        (ActiveModule::Music, true)
+    } else {
+        (super::MODULE.get(), false)
+    }
+}
+
+pub(crate) fn folded(c: &config::Config) {
+    DOCK.with(|slot| slot.borrow_mut().end_peek());
+    if c.reset_to_music && super::MODULE.get() != ActiveModule::Music && !crate::notice::active() {
+        crate::select_module(ActiveModule::Music);
+    }
+}
+
 pub(crate) fn dock_pinned() -> bool { DOCK.with(|slot| slot.borrow().pinned) }
 pub(crate) fn toggle_dock_pin() {
     DOCK.with(|slot| { let mut dock = slot.borrow_mut(); dock.pinned = !dock.pinned; });
@@ -124,8 +150,7 @@ pub(crate) fn clear_dock_hover() {
         let mut dock = slot.borrow_mut();
         dock.pinned = false;
         dock.wait_for_leave = false;
-        dock.peek_end = None;
-        dock.peek = 0.0;
+        dock.end_peek();
         dock.hover_expanded = false;
         dock.transition = None;
         dock.inside = false;
@@ -171,7 +196,10 @@ pub(crate) fn landing_origin(
 }
 
 fn toggle_depth() {
-    if !dismiss_deep() { DEEP.set(true); }
+    if !dismiss_deep() {
+        DOCK.with(|slot| slot.borrow_mut().end_peek());
+        DEEP.set(true);
+    }
 }
 
 pub(crate) fn dismiss_deep() -> bool {
@@ -196,6 +224,7 @@ pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()>
     if inline_edit::is_open() { return Ok(()); }
     if !CONFIG.with(|slot| module.enabled(&slot.borrow())) { return Ok(()); }
     discard_pointer(hwnd);
+    DOCK.with(|slot| slot.borrow_mut().end_peek());
     crate::enter_module(module);
     let _ = SetForegroundWindow(hwnd);
     DEEP.set(true);
@@ -239,13 +268,19 @@ pub(crate) unsafe fn advance_dock(
             target_at(hwnd, cursor.x, cursor.y).and_then(CardTarget::playback)
         } else { None });
     }
-    DOCK.with(|slot| {
+    let preview = settings::preview_page().is_some();
+    let was_peeking = shown_page().1;
+    let result = DOCK.with(|slot| {
         let mut state=slot.borrow_mut();
+        if preview { state.end_peek(); }
         if generation!=0 {
             if let Some(snapshot)=media {
                 let changed=!state.track.as_ref().is_some_and(|(a,t,r)|a==&snapshot.app && t==&snapshot.title && r==&snapshot.artist);
                 if changed {
-                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change {
+                    if state.initialized && !resizing && !config.dock_mode.is_free() && config.peek_on_track_change
+                        && !preview && !inside && !state.hover_expanded && !state.pinned && !crate::notice::active()
+                        && (MORPH.get() == 0.0 || state.peeking) {
+                        state.peeking = true;
                         state.peek=config.peek_duration_sec;
                         state.counting=false;
                         state.peek_end=None;
@@ -256,7 +291,9 @@ pub(crate) unsafe fn advance_dock(
             } else {state.track=None;state.peek=0.0;}
         }
         state.advance(config, inside, MORPH.get(), Instant::now())
-    })
+    });
+    if was_peeking != shown_page().1 { crate::sync_audio(); }
+    result
 }
 
 pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
@@ -273,6 +310,7 @@ pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
 fn expand_on_click() {
     DOCK.with(|slot| {
         let mut dock = slot.borrow_mut();
+        dock.end_peek();
         dock.wait_for_leave = false;
         dock.hover_expanded = true;
         dock.transition = None;

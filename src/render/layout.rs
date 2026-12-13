@@ -191,6 +191,7 @@ pub(super) fn smooth(t: f32) -> f32 {
 
 #[derive(Clone, Copy)]
 pub(super) struct Geometry {
+    pub(super) content: RectF,
     pub(super) r_top: f32,
     pub(super) r_bottom: f32,
     pub(super) k: f32,
@@ -267,14 +268,15 @@ fn plate_radius(c: &Config, card: RECT, open_t: f32, s: f32) -> f32 {
     outer.min(limit)
 }
 
-pub(super) fn geometry_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> Geometry {
-    geometry(c, card_rect_at(c, open_t, deep_t, s), open_t, deep_t, s)
+pub(super) fn geometry_at(c: &Config, open_t: f32, deep_t: f32, s: f32, peek: bool) -> Geometry {
+    geometry(c, card_rect_at(c, open_t, deep_t, s), open_t, deep_t, s, peek)
 }
 
-pub(super) fn geometry(c: &Config, card: RECT, open_t: f32, deep_t: f32, s: f32) -> Geometry {
+pub(super) fn geometry(c: &Config, card: RECT, open_t: f32, deep_t: f32, s: f32, peek: bool) -> Geometry {
     use DockMode::*;
     let radius = plate_radius(c, card, open_t, s);
-    let content = content_rect(c, card, s);
+    let mut content = content_rect(c, card, s);
+    if peek { content.top = card.top as f32; }
     let size = scaled_size(expanded_size(c), s);
     let (w, h) = (size.cx as f32, size.cy as f32);
     let k = lerp(1.0, MUSIC_ZOOM, deep_t)
@@ -294,6 +296,7 @@ pub(super) fn geometry(c: &Config, card: RECT, open_t: f32, deep_t: f32, s: f32)
         _ => 0.5,
     };
     Geometry {
+        content,
         r_top: if c.dock_mode == IslandTop { 0.0 } else { radius },
         r_bottom: radius,
         k,
@@ -518,7 +521,7 @@ mod tests {
             let s = effective_scale(&c, 144);
             let size = scaled_size(expanded_size(&c), s);
             for d in [0.0, 0.25, 0.49] {
-                let g = geometry_at(&c, 1.0, d, s);
+                let g = geometry_at(&c, 1.0, d, s, false);
                 let music = plan(&c, 144, 1.0, d, Music);
                 let Some(track) = music.progress else { panic!("missing track") };
                 let painted = progress_track(&c, size, s);
@@ -642,7 +645,7 @@ mod tests {
                     progress_enabled: true, ..Default::default() };
                 for dpi in [96, 120, 144] {
                     let s = effective_scale(&c, dpi);
-                    let g = geometry_at(&c, 1.0, 0.0, s);
+                    let g = geometry_at(&c, 1.0, 0.0, s, false);
                     let size = scaled_size(expanded_size(&c), s);
                     let (left, right) = match card_style {
                         CardStyle::Horizontal => horizontal_progress_bounds(&c, size, s),
@@ -688,7 +691,7 @@ mod tests {
                     let c = Config { card_style: style, corner_radius: outer, card_scale: factor,
                         dock_mode: DockMode::Floating, ..Config::default() };
                     let s = effective_scale(&c, 120);
-                    let g = geometry_at(&c, 1.0, 0.0, s);
+                    let g = geometry_at(&c, 1.0, 0.0, s, false);
                     assert_eq!(g.r_top, outer);
                     assert_eq!(g.r_bottom, outer);
                     let inner = cover_radius(&c, cover) * s;

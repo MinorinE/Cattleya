@@ -126,6 +126,36 @@ fn mini_peek_expires_at_deadline_or_yields_to_hover_or_pin() {
 }
 
 #[test]
+fn automatic_peek_is_music_without_navigation_and_only_the_preference_changes_home() {
+    use super::super::MODULE;
+    use render::{CardManifest, ControlHit, ModuleView, WheelRegion};
+    let mut c = config::Config { dock_mode: DockMode::IslandTop, enable_todo: true, ..Default::default() };
+    MODULE.set(ActiveModule::Todo);
+    DOCK.with(|slot| *slot.borrow_mut() = DockInteraction { peeking: true, peek: 1.7, ..Default::default() });
+    let card = || {
+        let (module, peek) = shown_page();
+        CardManifest::sample(&c, module, 1.0, 1.0, 0.0, ModuleView { peek, ..Default::default() })
+    };
+    let auto = card();
+    assert_eq!(auto.pose.module, ActiveModule::Music);
+    assert!(auto.tabs.is_empty());
+    DOCK.with(|slot| assert!(slot.borrow_mut().advance(&c, true, 1.0, Instant::now()).0));
+    let manual = card();
+    assert_eq!(manual.pose.module, ActiveModule::Todo);
+    let (tab, r) = manual.tabs[0];
+    let (x, y) = (((r.left + r.right) / 2.) as i32, ((r.top + r.bottom) / 2.) as i32);
+    assert_eq!(auto.wheel(&c, x, y), None);
+    assert!(!matches!(auto.control(x, y), Some(ControlHit::Module(_))));
+    assert_eq!(manual.control(x, y), Some(ControlHit::Module(tab)));
+    assert_eq!(manual.wheel(&c, x, y), Some(WheelRegion::Pages));
+    folded(&c);
+    assert_eq!(MODULE.get(), ActiveModule::Todo);
+    c.reset_to_music = true;
+    folded(&c);
+    assert_eq!(shown_page(), (ActiveModule::Music, false));
+}
+
+#[test]
 fn frozen_press_never_retargets_and_capture_loss_or_drag_cancels_the_open() {
     use crate::notice::{self, Hit};
     let c = config::Config { dock_mode: DockMode::Island, enable_notifications: true, ..Default::default() };
