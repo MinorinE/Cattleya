@@ -1,0 +1,229 @@
+//! One ephemeral notification on top of the resident card. Never select a
+//! module here: selecting the resident page again could start a quota request.
+use std::{cell::RefCell, rc::Rc, time::{Duration, Instant}};
+use windows::Win32::{Foundation::HWND, UI::WindowsAndMessaging::IsWindowVisible};
+
+use crate::config::{Config, DockMode};
+use crate::interaction::{self, DEEP, DEEP_T, MODULE, MORPH};
+use crate::{desktop::FULLSCREEN_HIDDEN, inline_edit, notifications::Snapshot, render, settings,
+    ActiveModule, CONFIG, NOTIFICATIONS};
+
+#[derive(Clone)]
+pub(crate) struct Activity {
+    id: u64,
+    label: Rc<str>,
+    // The underlying task and its list stay in place; never save a stale lyric or row.
+    home: ActiveModule,
+    pub(crate) until: Option<Instant>, // None only after an explicit click.
+}
+
+thread_local! {
+    static CURRENT: RefCell<Option<Activity>> = const { RefCell::new(None) };
+}
+
+pub(crate) fn active() -> bool { CURRENT.with(|slot| slot.borrow().is_some()) }
+
+fn allowed(c: &Config) -> bool {
+    c.enable_notifications && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop)
+        && !FULLSCREEN_HIDDEN.get() && !DEEP.get() && DEEP_T.get() == 0.0
+        && !inline_edit::is_open() && settings::preview_page().is_none()
+}
+
+pub(crate) fn eligible(c: &Config) -> bool {
+    allowed(c) && MORPH.get() == 0.0 && !interaction::pointer_busy()
+        && CURRENT.with(|slot| slot.borrow().as_ref().is_none_or(|a| a.until.is_some()))
+}
+
+pub(crate) fn show(id: u64, label: String, now: Instant) {
+    CURRENT.replace(Some(Activity {
+        id, label: label.into(), home: MODULE.get(), until: Some(now + Duration::from_secs(3)),
+    }));
+}
+
+pub(crate) fn dismiss() -> bool {
+    let changed = CURRENT.take().is_some();
+    if changed && MORPH.get() == 1.0 { crate::sync_audio(); }
+    changed
+}
+
+pub(crate) fn current(c: &Config, now: Instant) -> Option<Activity> {
+    let a = CURRENT.with(|slot| slot.borrow().clone())?;
+    if !allowed(c) || a.home != MODULE.get() || !a.home.enabled(c)
+        || interaction::is_dragging() || a.until.is_some_and(|until| now >= until) {
+        dismiss();
+        return None;
+    }
+    Some(a)
+}
+
+impl Activity {
+    fn index(&self, snapshot: &Snapshot) -> Option<usize> {
+        snapshot.rows.iter().position(|entry| entry.id == self.id)
+    }
+
+    pub(crate) fn view<'a>(&'a self, snapshot: &'a Snapshot, index: usize) -> render::ModuleView<'a> {
+        render::ModuleView {
+            notification_badge: Some(&self.label),
+            activity: Some((&snapshot.rows[index], self.until.is_none())),
+            ..Default::default()
+        }
+    }
+}
+
+pub(crate) fn presentation(c: &Config, now: Instant) -> Option<(Activity, Rc<Snapshot>, usize)> {
+    let a = current(c, now)?;
+    let snapshot = NOTIFICATIONS.with(|slot| slot.try_borrow().ok()?.as_ref().map(|n| n.snapshot()));
+    if let Some(snapshot) = snapshot {
+        if let Some(index) = a.index(&snapshot) { return Some((a, snapshot, index)); }
+    }
+    // A new arrival can evict the focused row. Never substitute the new head.
+    dismiss();
+    None
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Hit { Open(u64), Back(u64), Body }
+
+pub(crate) fn hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) -> Option<Hit> {
+    CURRENT.with(|slot| {
+        let state = slot.borrow();
+        let a = state.as_ref()?;
+        Some(if a.until.is_some() {
+            Hit::Open(a.id)
+        } else if render::notice_back_hit(c, dpi, morph, x, y) {
+            Hit::Back(a.id)
+        } else { Hit::Body })
+    })
+}
+
+fn finish(c: &Config, pressed: Hit, snapshot: &Snapshot, unlocked: bool, now: Instant) {
+    let Some(mut a) = current(c, now) else { return };
+    if !unlocked || c.click_through || a.index(snapshot).is_none() {
+        dismiss();
+    } else if pressed == Hit::Open(a.id) && a.until.is_some() {
+        a.until = None;
+        CURRENT.replace(Some(a));
+    } else if pressed == Hit::Back(a.id) && a.until.is_none() {
+        dismiss();
+    }
+}
+
+// Called only after the captured gesture has ended on the same target.
+pub(crate) unsafe fn release(hwnd: HWND, pressed: Hit) {
+    let live = NOTIFICATIONS.with(|slot| {
+        let state = slot.try_borrow().ok()?;
+        let engine = state.as_ref()?;
+        Some((engine.snapshot(), engine.session_unlocked()))
+    });
+    let Some((snapshot, unlocked)) = live else { dismiss(); return };
+    let c = CONFIG.with(|slot| slot.borrow().clone());
+    finish(&c, pressed, &snapshot, unlocked && IsWindowVisible(hwnd).as_bool(), Instant::now());
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::notifications::Entry;
+    use windows::core::{w, Result};
+    use windows::Win32::Foundation::{HINSTANCE, LPARAM, WPARAM};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::UI::WindowsAndMessaging::*;
+
+    fn island(home: ActiveModule) -> Config {
+        let c = Config { dock_mode: DockMode::IslandTop, enable_notifications: true,
+            enable_todo: true, enable_clipboard: true, enable_quota: true, ..Default::default() };
+        CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+        MODULE.set(home);
+        MORPH.set(0.0);
+        c
+    }
+
+    fn history(ids: &[u64]) -> Snapshot {
+        Snapshot { rows: ids.iter().map(|&id| Entry {
+            id, app: format!("App {id}"), count: 1, time: "11:34".into(), ..Default::default()
+        }).collect(), ..Default::default() }
+    }
+
+    #[test]
+    fn hover_and_focus_stay_on_a_after_b_arrives_and_back_keeps_the_resident_task() {
+        let now = Instant::now();
+        for home in ActiveModule::ORDER {
+            let c = island(home);
+            let revision = interaction::with_module_view(|v| v.revision);
+            assert!(eligible(&c));
+            show(12, "A".into(), now);
+            let Some(press) = hit(&c, 96, 0.0, 20, 10) else { panic!("badge missing") };
+            assert_eq!(press, Hit::Open(12));
+            MORPH.set(1.0);
+            let Some(a) = current(&c, now) else { panic!("hover lost the ID") };
+            assert!(a.until.is_some() && !eligible(&c));
+            assert_eq!(MODULE.get(), home);
+            let n = history(&[13, 12]);
+            finish(&c, press, &n, true, now + Duration::from_millis(250));
+            let Some(a) = current(&c, now + Duration::from_secs(5)) else { panic!("lost focus") };
+            assert_eq!(a.until, None);
+            assert_eq!(a.index(&n), Some(1));
+            assert_eq!(a.view(&n, 1).activity.map(|(row, open)| (row.id, open)), Some((12, true)));
+            assert_eq!(MODULE.get(), home);
+            let r = render::card_rect(&c, 1.0, 1.0);
+            let back = hit(&c, 96, 1.0, r.right - 40, r.top + 20);
+            assert_eq!(back, Some(Hit::Back(12)));
+            finish(&c, Hit::Back(12), &n, true, now + Duration::from_secs(6));
+            assert!(!active() && MODULE.get() == home && !DEEP.get());
+            assert_eq!(interaction::with_module_view(|v| v.revision), revision);
+            assert!(crate::TODOS.with(|s| s.borrow().is_none()));
+            assert!(crate::QUOTA.with(|s| s.borrow().is_none()));
+        }
+    }
+
+    #[test]
+    fn release_rejects_expired_evicted_disabled_locked_and_replaced_targets() {
+        let now = Instant::now();
+        let mut c = island(ActiveModule::Music);
+        let n = history(&[12]);
+        for (enabled, unlocked, elapsed, rows) in [
+            (true, false, 500, &n), (false, true, 500, &n),
+            (true, true, 3000, &n), (true, true, 500, &history(&[13])),
+        ] {
+            c.enable_notifications = enabled;
+            show(12, "A".into(), now);
+            finish(&c, Hit::Open(12), rows, unlocked, now + Duration::from_millis(elapsed));
+            assert!(!active());
+        }
+        show(13, "B".into(), now);
+        finish(&c, Hit::Open(12), &history(&[13]), true, now);
+        assert!(current(&c, now).is_some_and(|a| a.id == 13 && a.until.is_some()));
+        assert!(presentation(&c, now).is_none()); // listener gone
+        assert!(!active());
+    }
+
+    #[test]
+    fn focused_notification_settles_idle_and_repeated_escape_never_closes_the_host() -> Result<()> {
+        let c = island(ActiveModule::Quota);
+        let n = history(&[12]);
+        let now = Instant::now();
+        show(12, "A".into(), now);
+        finish(&c, Hit::Open(12), &n, true, now);
+        let Some(a) = current(&c, now) else { panic!("expected a focused notification") };
+        MORPH.set(1.0);
+        unsafe {
+            // Exercise the real paint and Escape paths without a listener or a visible window.
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+                -30000, -30000, 400, 400, None, None, instance, None)?;
+            let mut renderer = render::Renderer::new(1.0)?;
+            let pace = renderer.paint(hwnd, &c, 96, None, None, true, false,
+                ActiveModule::Notifications, a.view(&n, 0), None, None)?;
+            assert!(pace == render::Pace::Idle && a.until.is_none());
+            for repeated in [true, false, false, false] {
+                crate::window_proc(hwnd, WM_KEYDOWN, WPARAM(crate::VK_ESCAPE_KEY),
+                    LPARAM(if repeated { 1 << 30 } else { 0 }));
+                assert_eq!(active(), repeated);
+                assert!(IsWindow(hwnd).as_bool());
+                assert_eq!(MODULE.get(), ActiveModule::Quota);
+            }
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+}

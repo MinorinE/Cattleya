@@ -31,7 +31,7 @@ use self::theme::ThemeAnimator;
 pub(crate) use self::animation::{shape_ease, ActiveModule, Pace, Spring, FOLD_DEPTH};
 pub(crate) use self::mini::{audible, FRAME_PERIOD as MINI_PERIOD, PROGRESS_PERIOD};
 pub(crate) use self::modules::{details_visible, ModuleHit, ModuleLayout, ModuleView};
-pub(crate) use self::notifications::{island_badge, NotificationHit, NotificationLayout};
+pub(crate) use self::notifications::{island_badge, notice_back_hit, NotificationHit, NotificationLayout};
 pub(crate) use self::quota::{QuotaHit, QuotaLayout};
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,

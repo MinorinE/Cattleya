@@ -34,6 +34,7 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
     pub(crate) notification_badge: Option<&'a str>,
+    pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
     pub(crate) revision: u64,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,

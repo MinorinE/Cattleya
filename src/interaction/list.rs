@@ -116,7 +116,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let state = LIST.get();
     draw(ModuleView {
         notifications: notifications.as_deref(),
-        notification_badge: None,
+        notification_badge: None, activity: None,
         quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
@@ -278,6 +278,7 @@ pub(crate) unsafe fn sync_inline(hwnd: HWND) -> Result<()> {
 }
 
 pub(super) unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
+    if crate::notice::active() { return None; }
     if MODULE.get() == ActiveModule::Music || MORPH.get() < 0.90 || !render::details_visible(DEEP_T.get()) {
         return None;
     }
@@ -308,7 +309,7 @@ pub(super) fn reset_wheel() {
 }
 
 pub(super) unsafe fn route_wheel(hwnd: HWND, w: WPARAM, l: LPARAM) {
-    if pointer_busy() {
+    if pointer_busy() || crate::notice::active() {
         reset_wheel();
         return;
     }

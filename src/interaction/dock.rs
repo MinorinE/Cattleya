@@ -176,10 +176,20 @@ fn toggle_depth() {
 }
 
 pub(crate) fn dismiss_deep() -> bool {
+    if crate::notice::dismiss() { return true; }
     if !DEEP.replace(false) { return false; }
     list_changed(true);
     unsafe { inline_edit::hide(); }
     expand_on_click();
+    true
+}
+
+pub(crate) fn escape() -> bool {
+    if dismiss_deep() { return true; }
+    if DEEP_T.get() > 0.0 || CONFIG.with(|slot| slot.borrow().dock_mode.is_free()) { return false; }
+    clear_dock_hover();
+    // A stationary cursor must leave before the card can open again.
+    DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
     true
 }
 
@@ -226,7 +236,7 @@ pub(crate) unsafe fn advance_dock(
         track_mouse_leave(hwnd);
     }
     if !config.dock_mode.is_free() {
-        HOVER.set(if inside && media.is_some() && render::details_visible(DEEP_T.get()) {
+        HOVER.set(if inside && !crate::notice::active() && media.is_some() && render::details_visible(DEEP_T.get()) {
             match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
                 Some(ControlHit::Playback(button)) => Some(button),
                 _ => None,
@@ -308,6 +318,7 @@ pub(super) unsafe fn move_press(hwnd: HWND, press: CardPress) -> Result<()> {
     if !press.dragged(cursor, limit, dragging) { return Ok(()); }
     if !dragging {
         DRAGGING.set(true);
+        if press.notice.is_some() && crate::notice::dismiss() { redraw(hwnd)?; }
         inline_edit::hide();
     }
     let dpi = GetDpiForWindow(hwnd);
@@ -344,6 +355,10 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
     }
     // Coalescing can leave the entire drag visible only on the final mouse-up.
     move_press(hwnd, press)?;
+    if GetCapture() != hwnd {
+        clear_pointer(hwnd);
+        return Ok(());
+    }
     if CARD_PRESS.take().is_none() { return Ok(()); }
     let action = press.release(DRAGGING.replace(false));
     ReleaseCapture()?;
@@ -362,6 +377,15 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
                 save_position(hwnd, true)?;
             }
         },
+        Release::Notice(pressed) => {
+            let (x, y) = mouse_xy(lparam);
+            let dpi = GetDpiForWindow(hwnd);
+            if dpi != 0 && on_card(hwnd, lparam)
+                && CONFIG.with(|slot| crate::notice::hit(&slot.borrow(), dpi, MORPH.get(), x, y)) == Some(pressed)
+            {
+                crate::notice::release(hwnd, pressed);
+            }
+        }
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
             if render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)

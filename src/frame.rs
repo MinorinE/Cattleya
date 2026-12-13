@@ -1,6 +1,5 @@
 //! Demand-driven frame scheduling: one waitable timer for the card and settings.
-use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::cell::Cell;
 use std::time::{Duration, Instant};
 use windows::core::{Error, Result, PCWSTR};
 use windows::Win32::Foundation::{CloseHandle, HANDLE, HWND, LPARAM, WPARAM, WAIT_OBJECT_0};
@@ -32,29 +31,18 @@ thread_local! {
     pub(crate) static FALLBACK_TIMER: Cell<bool> = const { Cell::new(false) };
     static WINDOW_TIMER_MS: Cell<u32> = const { Cell::new(0) };
     static DOCK_DEADLINE: Cell<Option<Instant>> = const { Cell::new(None) };
-    static BADGE: RefCell<Option<(Rc<str>, Instant)>> = const { RefCell::new(None) };
     static PAINT_AGAIN: Cell<bool> = const { Cell::new(false) };
 }
 
-pub(crate) fn notification_eligible(c: &config::Config) -> bool {
-    c.enable_notifications && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)
-        && !FULLSCREEN_HIDDEN.get() && MORPH.get() == 0.0 && !DEEP.get() && DEEP_T.get() == 0.0
-        && !interaction::pointer_busy() && !crate::inline_edit::is_open() && settings::preview_page().is_none()
-}
+pub(crate) use crate::notice::dismiss as dismiss_notification;
 
-pub(crate) fn show_notification(text: String, now: Instant) {
-    BADGE.replace(Some((text.into(), now + Duration::from_secs(3))));
-}
-
-pub(crate) fn dismiss_notification() -> bool { BADGE.take().is_some() }
-
-fn notification_at(c: &config::Config, expanded: bool, now: Instant) -> Option<(Rc<str>, Instant)> {
-    BADGE.with(|slot| {
-        let mut current = slot.borrow_mut();
-        let (_, until) = current.as_ref()?;
-        if now >= *until || expanded || !notification_eligible(c) { *current = None; }
-        current.clone()
-    })
+// The overlay owns only its expiry. On return sample live content at this
+// frame's time instead of restoring the caption that was under the badge.
+fn caption_for<T>(
+    activity: Option<&crate::notice::Activity>,
+    sample: impl FnOnce() -> (Option<T>, Option<Instant>),
+) -> (Option<T>, Option<Instant>) {
+    if let Some(a) = activity { (None, a.until) } else { sample() }
 }
 
 fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::ActiveModule) -> Option<bool> {
@@ -81,21 +69,19 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let config = interaction::frame_config();
     let (generation, media) = smtc::shared_snapshot();
     let (expanded, deadline) = advance_dock(hwnd, &config, dpi, generation, media.as_deref());
-    // Arrival already requested this paint. While the badge replaces the
-    // lyrics, arm only its expiry; then sample the current line, not an old one.
-    let badge = notification_at(&config, expanded, Instant::now());
-    let (caption, change) = if let Some((_, until)) = &badge {
-        (None, Some(*until))
-    } else {
+    let now = Instant::now();
+    let notice = crate::notice::presentation(&config, now);
+    let (caption, change) = caption_for(notice.as_ref().map(|n| &n.0), || {
         lyric_target(&config, MORPH.get(), DEEP_T.get(), MODULE.get())
             .zip(media.as_deref()).and_then(|(deep, m)| {
                 let preview = interaction::seek_preview(Some(m));
                 crate::LYRICS.with(|slot| slot.borrow().as_ref()
-                    .map(|engine| engine.sample(m, Instant::now(), deep, preview)))
+                    .map(|engine| engine.sample(m, now, deep, preview)))
             }).unwrap_or_default()
-    };
+    });
     // All discrete UI events share the earliest deadline.
-    let deadline = deadline.into_iter().chain(interaction::list_deadline(&config, dpi)).chain(change).min();
+    let list = if notice.is_none() { interaction::list_deadline(&config, dpi) } else { None };
+    let deadline = deadline.into_iter().chain(list).chain(change).min();
     sync_dock_timer(hwnd, deadline)?;
     RENDERER.with(|slot| -> Result<()> {
         // WIC/COM and Win32 can dispatch another window message during a frame.
@@ -108,12 +94,13 @@ pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
             // On the docking page leave the chosen dock folded for its own live preview.
             let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
-            let frame = interaction::with_module_view(|view| {
-                let notification_badge = badge.as_ref().map(|(label, _)| label.as_ref());
-                let view = render::ModuleView { notification_badge, ..view };
-                renderer.paint(hwnd, &config, dpi, shown, caption, show_main, DEEP.get(),
-                    MODULE.get(), view, HOVER.get(), PRESS.get())
-            });
+            let frame = if let Some((a, snapshot, index)) = &notice {
+                renderer.paint(hwnd, &config, dpi, shown, None, show_main || a.until.is_none(),
+                    false, render::ActiveModule::Notifications, a.view(snapshot, *index), None, None)
+            } else {
+                interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi, shown, caption,
+                    show_main, DEEP.get(), MODULE.get(), view, HOVER.get(), PRESS.get()))
+            };
             if config.dock_mode.is_mini() && !interaction::holding_card() && frame.is_ok() {
                 let end = arm_mini_peek(renderer);
                 if end.is_some() { sync_dock_timer(hwnd, deadline.into_iter().chain(end).min())?; }
@@ -373,6 +360,7 @@ pub(crate) unsafe fn redraw_frame(hwnd: HWND) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::notice::{current, eligible as notification_eligible, show as show_notification};
 
     #[test]
     fn disabled_lyrics_never_fetch_or_arm_a_frame_and_only_visible_views_request_lines() {
@@ -408,20 +396,27 @@ mod tests {
         for dock in [Island, IslandTop] {
             c.dock_mode = dock;
             assert!(notification_eligible(&c));
-            show_notification("1 条 · A".into(), now);
+            show_notification(1, "1 条 · A".into(), now);
             let until = now + Duration::from_secs(3);
-            assert_eq!(notification_at(&c, false, now).map(|b| b.1), Some(until));
-            assert_eq!(notification_at(&c, false, until - Duration::from_millis(1)).map(|b| b.1), Some(until));
-            assert!(notification_at(&c, false, until).is_none());
+            assert_eq!(current(&c, now).and_then(|a| a.until), Some(until));
+            let last = until - Duration::from_millis(1);
+            let before = current(&c, last);
+            let muted = caption_for(before.as_ref(), || (Some("old"), None));
+            assert_eq!(muted, (None, Some(until)));
+            let expired = current(&c, until);
+            assert!(expired.is_none());
+            assert_eq!(caption_for(expired.as_ref(), || (Some("current"), None)), (Some("current"), None));
             assert!(!dismiss_notification());
-            show_notification("1 条 · B".into(), now);
+            show_notification(2, "1 条 · B".into(), now);
             FULLSCREEN_HIDDEN.set(true);
-            assert!(notification_at(&c, false, now).is_none());
+            assert!(current(&c, now).is_none());
             FULLSCREEN_HIDDEN.set(false);
-            assert!(notification_at(&c, false, now).is_none());
-            show_notification("1 条 · C".into(), now);
-            assert!(notification_at(&c, true, now).is_none());
-            assert!(notification_at(&c, false, now).is_none());
+            assert!(current(&c, now).is_none());
+            show_notification(3, "1 条 · C".into(), now);
+            DEEP.set(true);
+            assert!(current(&c, now).is_none());
+            DEEP.set(false);
+            assert!(current(&c, now).is_none());
         }
         for dock in [MiniLeft, MiniRight, Strip, Floating] {
             c.dock_mode = dock;
@@ -445,7 +440,7 @@ mod tests {
             assert_eq!(MODULE.get(), Notifications);
             assert!(interaction::with_module_view(|v| v.notifications.is_some()));
             let large = render::physical_size(&c, 1.0);
-            show_notification("test".into(), Instant::now());
+            show_notification(4, "test".into(), Instant::now());
             crate::stop_notifications();
             assert!(!dismiss_notification());
             c.enable_notifications = false;

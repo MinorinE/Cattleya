@@ -85,6 +85,7 @@ pub(super) struct ListKey {
     module: ActiveModule,
     revision: u64,
     notification_revision: u64,
+    activity: Option<(u64, bool)>,
     scroll: usize,
     hovered: Option<ModuleHit>,
     copied: Option<usize>,
@@ -97,6 +98,7 @@ impl ListKey {
             scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
             revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
             notification_revision: view.notifications.map_or(0, |n| n.revision),
+            activity: view.activity.map(|(row, opened)| (row.id, opened)),
         }
     }
 }

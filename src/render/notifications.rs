@@ -140,6 +140,17 @@ impl<'a> NotificationLayout<'a> {
     }
 }
 
+fn activity_button(c: &Config, s: f32, morph: f32) -> RectF {
+    let card = card_rect_at(c, morph, 0.0, s);
+    let right = card.right as f32 - 13.0 * s;
+    let top = card.top as f32 + 9.0 * s;
+    rect(right - 54.0 * s, top, right, top + 26.0 * s)
+}
+
+pub(crate) fn notice_back_hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) -> bool {
+    morph >= 0.90 && inside(activity_button(c, super::effective_scale(c, dpi), morph), x, y)
+}
+
 impl Cache {
     #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_notifications(
@@ -157,6 +168,32 @@ impl Cache {
             surf.draw_card_mask(&glyph, r.left, r.top, r, ink, 1.0, c.bg_alpha == 0);
             Ok(())
         };
+        if let Some((row, opened)) = view.activity {
+            use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP};
+            let card = card_rect_at(c, morph, 0.0, s);
+            let action = activity_button(c, s, morph);
+            let left = card.left as f32 + 14.0 * s;
+            let header = rect(left, action.top, action.left - 4.0 * s, action.bottom);
+            let title = rect(left, action.bottom + 3.0 * s, action.right, action.bottom + 26.0 * s);
+            let body = rect(left, title.bottom + 2.0 * s, action.right, card.bottom as f32 - 10.0 * s);
+            text(surf, &format!("通知 · {}", row.time), header, 11.0, false, t.mut_fg)?;
+            surf.fill_rounded_rect(action, 13.0 * s, t.ac, 0.15);
+            text(surf, if opened { "返回" } else { "查看" }, action, 12.0, true, t.ac)?;
+            text(surf, &island_badge(row), title, 14.0, false, t.fg)?;
+            if !opened {
+                return text(surf, "点击查看这条通知", body, 12.0, false, t.mut_fg);
+            }
+            let (w, h) = (body.right - body.left, body.bottom - body.top);
+            if w > 0.0 && h > 0.0 {
+                let units: Vec<_> = preview(row, c.notifications_show_body).encode_utf16().collect();
+                let layout = fonts.artist.layout(write, &units, w, h)?;
+                layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
+                layout.SetFontSize(13.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
+                let glyph = super::text::rasterize_layout(write, &layout, w, h)?;
+                surf.draw_card_mask(&glyph, body.left, body.top, body, t.fg, 1.0, c.bg_alpha == 0);
+            }
+            return Ok(());
+        }
         surf.set_clip(g.body);
         surf.set_opacity(opacity * detail_alpha(a.deep_t));
         let status = view.notifications.map_or("正在启动", |n| n.status);
@@ -334,6 +371,23 @@ mod tests {
     }
 
     #[test]
+    fn activity_return_target_tracks_dpi_and_never_appears_while_folded() {
+        for mode in [DockMode::Island, DockMode::IslandTop] {
+            for style in [CardStyle::Horizontal, CardStyle::Portrait] {
+                let c = Config { dock_mode: mode, card_style: style, ..config() };
+                for dpi in [96, 120, 144, 192] {
+                    let s = crate::render::effective_scale(&c, dpi);
+                    let (x, y) = center(activity_button(&c, s, 1.0));
+                    assert!(crate::render::contains(&c, 1.0, 0.0, s, x, y));
+                    assert!(notice_back_hit(&c, dpi, 1.0, x, y));
+                    assert!(!notice_back_hit(&c, dpi, 0.89, x, y));
+                    assert!(!notice_back_hit(&c, dpi, 1.0, x, y + (30.0 * s) as i32));
+                }
+            }
+        }
+    }
+
+    #[test]
     fn static_pixels_hide_body_changes_until_opted_in_and_disappear_on_disable() -> Result<()> {
         use crate::render::{ensure_fonts_for, physical_size, Renderer};
         use windows::Win32::Foundation::E_FAIL;
@@ -345,15 +399,17 @@ mod tests {
             ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, 1.0)?;
         }
         r.animation.deep_t = 1.0;
-        let draw = |r: &mut Renderer, c: &Config, n: &Snapshot| -> Result<Vec<u32>> {
+        let draw_view = |r: &mut Renderer, c: &Config, view: ModuleView<'_>| -> Result<Vec<u32>> {
             let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             surf.clear();
-            let view = ModuleView { notifications: Some(n), ..Default::default() };
             unsafe {
                 r.cache.draw_notifications(&mut surf, c, &ThemePalette::preset(c.theme),
                     r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
+        };
+        let draw = |r: &mut Renderer, c: &Config, n: &Snapshot| {
+            draw_view(r, c, ModuleView { notifications: Some(n), ..Default::default() })
         };
         let mut n = sample(1);
         let hidden = draw(&mut r, &c, &n)?;
@@ -364,6 +420,22 @@ mod tests {
         assert!(hidden != draw(&mut r, &c, &n)?);
         c.enable_notifications = false;
         assert!(draw(&mut r, &c, &n)?.iter().all(|&p| p == 0));
+        let draw_activity = |r: &mut Renderer, c: &Config, row: &Entry, opened: bool| {
+            draw_view(r, c, ModuleView { activity: Some((row, opened)), ..Default::default() })
+        };
+        c.enable_notifications = true;
+        r.animation.deep_t = 0.0;
+        let row = &mut n.rows[0];
+        let hover = draw_activity(&mut r, &c, row, false)?;
+        let opened = draw_activity(&mut r, &c, row, true)?;
+        assert!(hover != opened);
+        row.body = Some("private text that must not appear on hover".into());
+        assert!(hover == draw_activity(&mut r, &c, row, false)?);
+        assert!(opened != draw_activity(&mut r, &c, row, true)?);
+        c.notifications_show_body = false;
+        let redacted = draw_activity(&mut r, &c, row, true)?;
+        row.body = None;
+        assert!(redacted == draw_activity(&mut r, &c, row, true)?);
         Ok(())
     }
 }

@@ -244,7 +244,9 @@ impl Cache {
         }
         if ae > 0.001 {
             surf.set_opacity(ae);
-            self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
+            if view.activity.is_none() {
+                self.draw_module_tabs(surf, c, tokens, fonts, write, card, s, a.module)?;
+            }
             if a.module == ActiveModule::Quota {
                 self.draw_quota(surf, c, tokens, fonts, write, s, a, m, view, ae)?;
             } else if a.module == ActiveModule::Notifications {

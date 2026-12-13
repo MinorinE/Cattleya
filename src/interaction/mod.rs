@@ -17,7 +17,7 @@ use crate::win32::{mouse_xy, track_mouse_leave, WM_MOUSELEAVE_MSG};
 use crate::{inline_edit, log, settings, smtc, warn, CONFIG, RENDERER, WORKER};
 
 pub(crate) use dock::{
-    advance_dock, arm_mini_peek, clear_dock_hover, dismiss_deep, dock_pinned, frame_config,
+    advance_dock, arm_mini_peek, clear_dock_hover, dismiss_deep, dock_pinned, escape, frame_config,
     holding_card, landing_origin, open_module, reset_dock, settling, toggle_dock_pin,
 };
 pub(crate) use hit::{finish_resize, on_card, over_favorite, rebase_resize, resize_frame_due, seek_preview};
@@ -45,11 +45,13 @@ struct CardPress {
     origin: POINT,
     target: DragTarget,
     expanded: bool,
+    notice: Option<crate::notice::Hit>,
 }
 
 impl CardPress {
     fn new(c: &config::Config, dpi: u32, window: RECT, point: POINT, morph: f32, depth: f32) -> Self {
-        let expanded = c.dock_mode.is_free() || morph == 1.0;
+        let notice = crate::notice::hit(c, dpi, morph, point.x, point.y);
+        let expanded = c.dock_mode.is_free() || morph == 1.0 || (notice.is_some() && morph > 0.0);
         // Expansion changes click behavior, not docking. Only the explicit
         // settings/tray switch can take an island off its horizontal rail.
         let target = if matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop) {
@@ -62,7 +64,7 @@ impl CardPress {
             ) }
         };
         let origin = POINT { x: window.left + point.x, y: window.top + point.y };
-        Self { origin, target, expanded }
+        Self { origin, target, expanded, notice }
     }
 
     fn dragged(self, cursor: POINT, threshold: SIZE, was_dragging: bool) -> bool {
@@ -72,13 +74,14 @@ impl CardPress {
 
     fn release(self, dragged: bool) -> Release {
         if dragged { Release::Drop }
+        else if let Some(hit) = self.notice { Release::Notice(hit) }
         else if self.expanded { Release::ToggleDepth }
         else { Release::Expand }
     }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Release { Drop, Expand, ToggleDepth }
+enum Release { Drop, Expand, ToggleDepth, Notice(crate::notice::Hit) }
 
 thread_local! {
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
@@ -119,6 +122,7 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
     hover_list(None);
     SEEK.set(None);
     if let Some(press) = CARD_PRESS.take() {
+        if press.notice.is_some() { crate::notice::dismiss(); }
         if DRAGGING.replace(false) {
             let c = CONFIG.with(|slot| {
                 let mut c = slot.borrow_mut();
@@ -210,6 +214,11 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 match edge {
                     Some(ResizeEdge::Corner) => Some(IDC_SIZENWSE),
                     Some(_) => Some(IDC_SIZEWE),
+                    None if crate::notice::active() => {
+                        let dpi = windows::Win32::UI::HiDpi::GetDpiForWindow(hwnd);
+                        let action = CONFIG.with(|s| crate::notice::hit(&s.borrow(), dpi, MORPH.get(), point.x, point.y));
+                        matches!(action, Some(crate::notice::Hit::Open(_) | crate::notice::Hit::Back(_))).then_some(IDC_HAND)
+                    }
                     None => match module_hit(hwnd, point.x, point.y) {
                         Some(ModuleHit::TodoInput) => Some(IDC_IBEAM),
                         Some(_) => Some(IDC_HAND),
@@ -265,6 +274,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
             inline_edit::hide();
             let (x, y) = mouse_xy(lparam);
+            if crate::notice::active() {
+                if resize_grip(hwnd, x, y).is_none() {
+                    warn("press notification", press_card(hwnd, x, y));
+                    return Some(LRESULT(0));
+                }
+                crate::notice::dismiss();
+            }
             let hit = control_at(hwnd, x, y);
             let mode = CONFIG.with(|slot| slot.borrow().dock_mode);
             if hit == Some(ControlHit::Favorite) {

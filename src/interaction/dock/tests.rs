@@ -123,3 +123,42 @@ fn mini_peek_expires_at_deadline_or_yields_to_hover_or_pin() {
         assert_eq!(dock.advance(&c, false, 1.0, end), (false, None));
     }
 }
+
+#[test]
+fn frozen_press_never_retargets_and_capture_loss_or_drag_cancels_the_open() {
+    use crate::notice::{self, Hit};
+    let c = config::Config { dock_mode: DockMode::Island, enable_notifications: true, ..Default::default() };
+    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    MODULE.set(ActiveModule::Music);
+    MORPH.set(0.0);
+    let now = Instant::now();
+    notice::show(41, "A".into(), now);
+    let point = POINT { x: 60, y: 10 };
+    let press = CardPress::new(&c, 96, RECT::default(), point, 0.0, 0.0);
+    CARD_PRESS.set(Some(press));
+    assert!(!notice::eligible(&c)); // B can enter history, not replace A.
+    assert_eq!(press.release(false), Release::Notice(Hit::Open(41)));
+    let dragged = press.dragged(POINT { x: 66, y: 10 }, SIZE { cx: 4, cy: 4 }, false);
+    assert_eq!(press.release(press.dragged(point, SIZE::default(), dragged)), Release::Drop);
+    unsafe {
+        super::super::pointer_message(HWND::default(), WM_CAPTURECHANGED,
+            windows::Win32::Foundation::WPARAM(0), LPARAM(0));
+    }
+    assert!(!notice::active() && CARD_PRESS.get().is_none());
+    assert!(!DEEP.get());
+}
+
+#[test]
+fn escape_cancels_hover_until_the_cursor_leaves() {
+    let c = config::Config { dock_mode: DockMode::IslandTop, ..Default::default() };
+    CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+    expand_on_click();
+    assert!(escape());
+    DOCK.with(|slot| {
+        let mut dock = slot.borrow_mut();
+        let now = Instant::now();
+        assert_eq!(dock.advance(&c, true, 1.0, now), (false, None));
+        assert_eq!(dock.advance(&c, false, 0.0, now), (false, None));
+        assert!(dock.advance(&c, true, 0.0, now).1.is_some());
+    });
+}

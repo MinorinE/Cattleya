@@ -10,6 +10,7 @@ mod interaction;
 mod lyrics;
 mod netease_cdp;
 mod netease_log;
+mod notice;
 mod notifications;
 mod quota;
 mod render;
@@ -311,17 +312,17 @@ unsafe fn receive_notification(event: notifications::Event) {
         // A database status change is not a new notification.
         let snapshot = engine.snapshot();
         let badge = if before != snapshot.rows.first().map(|r| r.id)
-            && CONFIG.with(|c| frame::notification_eligible(&c.borrow()))
+            && CONFIG.with(|c| notice::eligible(&c.borrow()))
             && IsWindowVisible(hwnd).as_bool() && engine.session_unlocked()
         {
-            snapshot.rows.first().map(render::island_badge)
+            snapshot.rows.first().map(|row| (row.id, render::island_badge(row)))
         } else { None };
         Some(badge)
     });
     let Some(badge) = change else { return };
-    let mut repaint = false;
-    if let Some(text) = badge {
-        frame::show_notification(text, std::time::Instant::now());
+    let mut repaint = notice::active(); // The active ID could have fallen out of the history.
+    if let Some((id, text)) = badge {
+        notice::show(id, text, std::time::Instant::now());
         repaint = true;
     }
     if MODULE.get() == ActiveModule::Notifications {
@@ -423,8 +424,12 @@ unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
 
 unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if desktop::on_taskbar_created(hwnd, message) { return LRESULT(0); }
+    if message == WM_KEYDOWN && wparam.0 == VK_ESCAPE_KEY {
+        // Normally the owned EDIT gets the key. Never tear down its IME session.
+        if inline_edit::is_open() || lparam.0 & (1 << 30) != 0 { return LRESULT(0); }
+    }
     if let Some(value) = interaction::pointer_message(hwnd, message, wparam, lparam) { return value; }
-    let reason = match message {
+    match message {
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
@@ -549,14 +554,11 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             if interaction::dismiss_deep() { warn("leave deep card", redraw(hwnd)); }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY && lparam.0 & (1 << 30) == 0 => {
-            if interaction::dismiss_deep() || DEEP_T.get() > 0.0 {
-                warn("collapse deep card", redraw(hwnd));
-                return LRESULT(0);
-            }
-            "Escape"
+        WM_KEYDOWN if wparam.0 == VK_ESCAPE_KEY => {
+            if interaction::escape() { warn("return to card", redraw(hwnd)); }
+            return LRESULT(0);
         }
-        WM_CLOSE => "WM_CLOSE",
+        WM_CLOSE => (),
         WM_DESTROY => {
             stop_notifications();
             inline_edit::shutdown();
@@ -576,7 +578,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };
     if updater::installing() { return LRESULT(0); }
-    log(format_args!("Close requested: {reason}"));
+    log(format_args!("Close requested: WM_CLOSE"));
     if let Err(error) = DestroyWindow(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));
     }
