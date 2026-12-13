@@ -34,7 +34,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 - One window now moves between a folded island, Mini or strip (L1), a quick card (L2) and a detail view (L3). Click empty space to toggle detail. Click a tab or use the wheel to switch enabled modules; over a detail list, the wheel scrolls rows instead.
 - Opt-in to-dos with native IME input, in-memory text clipboard history with pinning, and separate Chinese/Japanese font selection with a visible fallback warning.
 - Optional synced lyrics in the island and music detail view. LRCLIB receives the title, artist and duration on a cache miss. The detail view distinguishes missing timing, no match and lookup failure.
-- On-demand quota views and a settings editor for Codex, Claude, DeepSeek, Magpie, Antigravity and custom endpoints. Local import is explicit and limited to supported settings and developer keys. Keys are protected with Windows DPAPI. A compatible, authorized quota endpoint is required.
+- On-demand quota views and a settings editor for Codex, Claude, DeepSeek, Antigravity and custom endpoints. Local import is explicit and limited to supported settings and developer keys. Keys are protected with Windows DPAPI. A compatible, authorized quota endpoint is required.
 - Taskbar flash alerts and same-user, same-session `--notify` messages. A separate experiment reads new Toasts from the current user’s Windows notification database. Both switches and message details default to off. The last 30 alerts stay in memory only.
 
 ### Changed

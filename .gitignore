@@ -13,7 +13,6 @@
 *.log
 
 # ── Local development files ──────────────────────────────────────
-/.alma-snapshots/
 /PROGRESS.md
 /release-test/
 /design/
