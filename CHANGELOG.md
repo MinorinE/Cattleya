@@ -7,6 +7,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [v0.3.1] - 2026-12-13
+
+### Added
+
+- The tray menu can check for a newer stable release. Updating requires a separate confirmation; the app does not check on startup. It downloads the portable EXE over HTTPS, verifies its SHA-256, and replaces it in place. The normal settings location stays unchanged.
+- GitHub Releases include a standalone Windows x64 EXE and `SHA256SUMS.txt` alongside the existing ZIP.
+
+### Changed
+
+- Card transitions start immediately when collapsing from Mini. Reversing a transition preserves its current velocity; the quick card and detail view can transition at the same time. Docking follows the changing card geometry.
+
 ## [v0.3.0] - 2026-12-13
 
 ### Added
@@ -74,7 +85,8 @@ First public release of the Floatune music widget for Windows 10 and 11 (x64).
 - Prevents a click-expanded card from staying open when the pointer is already outside it.
 - Removes a visible center seam in round shapes caused by blending the center column twice.
 
-[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.3.0...HEAD
+[Unreleased]: https://github.com/MinorinE/Cattleya/compare/v0.3.1...HEAD
+[v0.3.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.1
 [v0.3.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.3.0
 [v0.2.1]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.1
 [v0.2.0]: https://github.com/MinorinE/Cattleya/releases/tag/v0.2.0

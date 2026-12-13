@@ -2,7 +2,7 @@
 
 Windows 10 / 11（x64）桌面音乐卡片。平时可以贴在任务栏或屏幕顶部，只留一行歌名或歌词；想换歌、勾掉待办或找回刚复制的文字时，展开同一张卡片即可。
 
-**本文对应 v0.3.0。** 可用版本见 [GitHub Releases](https://github.com/MinorinE/Cattleya/releases)。版本差异见 [中文更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)。
+**本文对应 v0.3.1。** 可用版本见 [GitHub Releases](https://github.com/MinorinE/Cattleya/releases)。版本差异见 [中文更新日志](CHANGELOG.zh-CN.md) · [English changelog](CHANGELOG.md)。
 
 ## 开始使用
 
@@ -11,6 +11,10 @@ Windows 10 / 11（x64）桌面音乐卡片。平时可以贴在任务栏或屏�
 3. 右键单击托盘图标打开「设置」。在「停靠」选择形态，在「交互」开启需要的功能，然后点「应用」。桌面主卡会实时预览外观；预览不会提前启动剪贴板或通知监听。
 
 设置保存在 `%APPDATA%\Cattleya\config.ini`。如果这里还没有配置，程序会尝试从可执行文件旁的旧 `config.ini` 迁移，保留原文件。
+
+### 检查更新
+
+右键打开托盘菜单，点「检查更新」。检测到新版后，确认才会下载、校验并重启。原地更新要求 EXE 所在目录可写；不便写入时，也可从 Releases 手动下载替换。
 
 ## 一张卡片，三种展开程度
 
