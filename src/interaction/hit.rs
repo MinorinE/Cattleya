@@ -64,6 +64,7 @@ pub(super) unsafe fn control_at(hwnd: HWND, x: i32, y: i32) -> Option<ControlHit
         let c = slot.borrow();
         if !contains(&c, render::effective_scale(&c, dpi), x, y) { return None; }
         render::hit_test(&c, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), x, y)
+            .filter(|hit| matches!(hit, ControlHit::Module(_)) || render::details_visible(DEEP_T.get()))
     })
 }
 
@@ -109,6 +110,7 @@ fn seek_target(r: RECT, (x, y): (i32, i32), track_id: u64, held: Option<SeekDrag
 }
 
 unsafe fn progress_area(hwnd: HWND) -> Option<RECT> {
+    if SEEK.get().is_none() && !render::details_visible(DEEP_T.get()) { return None; }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return None; }
     CONFIG.with(|slot| render::progress_rect(&slot.borrow(), dpi, MORPH.get(), DEEP_T.get(), MODULE.get()))

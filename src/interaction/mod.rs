@@ -284,6 +284,9 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 warn("switch module", redraw(hwnd));
                 return Some(LRESULT(0));
             }
+            // The tabs remain visible across L2/L3. Under them, neither the
+            // old controls nor the card body should steal a click mid-fade.
+            if !render::details_visible(DEEP_T.get()) { return Some(LRESULT(0)); }
             // Do not let row controls turn into a body drag or depth toggle.
             if let Some(target) = module_hit(hwnd, x, y) {
                 let revision = LIST.get().revision;

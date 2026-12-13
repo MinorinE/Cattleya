@@ -237,7 +237,9 @@ fn can_edit(module: ActiveModule, deep: bool, dragging: bool) -> bool {
 }
 
 unsafe fn edit_position(hwnd: HWND) -> Result<Option<(RECT, u32)>> {
-    if !can_edit(MODULE.get(), DEEP.get(), is_dragging()) { return Ok(None); }
+    if !can_edit(MODULE.get(), DEEP.get(), is_dragging()) || !render::details_visible(DEEP_T.get()) {
+        return Ok(None);
+    }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return Err(Error::from_win32()); }
     let c = frame_config();
@@ -276,7 +278,9 @@ pub(crate) unsafe fn sync_inline(hwnd: HWND) -> Result<()> {
 }
 
 pub(super) unsafe fn module_hit(hwnd: HWND, x: i32, y: i32) -> Option<ModuleHit> {
-    if MODULE.get() == ActiveModule::Music || MORPH.get() < 0.90 { return None; }
+    if MODULE.get() == ActiveModule::Music || MORPH.get() < 0.90 || !render::details_visible(DEEP_T.get()) {
+        return None;
+    }
     let dpi = GetDpiForWindow(hwnd);
     if dpi == 0 { return None; }
     CONFIG.with(|slot| {

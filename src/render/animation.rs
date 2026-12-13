@@ -34,70 +34,62 @@ impl ActiveModule {
     }
 }
 
-// L2 <-> L3 has its own clock. Reversing retraces the very same easing curve;
-// the remaining time is proportional to the part of the curve left to travel.
-pub(super) struct Depth {
-    pub(super) deep_t: f32,
-    phase: Duration,
-    last: Instant,
-    opening: bool,
-}
-
-impl Depth {
-    const DURATION: Duration = Duration::from_millis(260);
-
-    pub(super) fn new(now: Instant) -> Self {
-        Self { deep_t: 0.0, phase: Duration::ZERO, last: now, opening: false }
-    }
-
-    pub(super) fn update(&mut self, target: bool, now: Instant) -> bool {
-        let elapsed = now.duration_since(self.last);
-        self.last = now;
-        self.phase = if self.opening {
-            (self.phase + elapsed).min(Self::DURATION)
-        } else {
-            self.phase.saturating_sub(elapsed)
-        };
-        self.deep_t = super::layout::smooth(self.phase.as_secs_f32() / Self::DURATION.as_secs_f32());
-        self.opening = target;
-        self.phase != if target { Self::DURATION } else { Duration::ZERO }
-    }
-}
+// Unit travel settles at ~278 ms / ~260 ms respectively. The two clocks
+// overlap at the visual handoff, not at an exact floating-point endpoint.
+pub(super) const OPEN_OMEGA: f32 = 36.0;
+pub(super) const DEPTH_OMEGA: f32 = 38.5;
+pub(crate) const FOLD_DEPTH: f32 = 0.35;
 
 #[derive(Clone, Copy)]
 pub(crate) struct Spring {
-    from: f32,
-    to: f32,
     pub(crate) value: f32,
+    velocity: f32,
+    target: f32,
     omega: f32,
-    start: Instant,
+    last: Instant,
 }
 
 impl Spring {
     pub(crate) fn fixed(value: f32, now: Instant) -> Self {
-        Self {
-            from: value,
-            to: value,
-            value,
-            omega: 1.0,
-            start: now,
+        Self { value, velocity: 0.0, target: value, omega: 1.0, last: now }
+    }
+
+    pub(super) fn settled(&self) -> bool {
+        self.value == self.target && self.velocity == 0.0
+    }
+
+    pub(super) fn sample(&mut self, now: Instant) {
+        let dt = now.saturating_duration_since(self.last).as_secs_f32();
+        if dt == 0.0 { return; }
+        self.last = now;
+        if self.settled() { return; }
+
+        // Critical damping: x(t) - target = (d + (v + w*d)t) exp(-w*t).
+        // Integrate the OLD target up to the input event, including velocity.
+        let d = self.value - self.target;
+        let slope = self.velocity + self.omega * d;
+        let decay = (-self.omega * dt).exp();
+        self.value = self.target + (d + slope * dt) * decay;
+        self.velocity = (self.velocity - self.omega * slope * dt) * decay;
+
+        // Scroll positions are in pixels, not normalized. Allow for float
+        // precision there, but never stop on a fast pass through the target.
+        let tolerance = 0.0005_f32.max(4.0 * f32::EPSILON * self.target.abs());
+        if (self.value - self.target).abs() <= tolerance && self.velocity.abs() <= self.omega * tolerance {
+            self.value = self.target;
+            self.velocity = 0.0;
         }
     }
 
+    pub(super) fn aim(&mut self, target: f32, omega: f32) -> bool {
+        self.target = target;
+        self.omega = omega;
+        !self.settled()
+    }
+
     pub(crate) fn update(&mut self, target: f32, omega: f32, now: Instant) -> bool {
-        let phase = self.omega * now.duration_since(self.start).as_secs_f32();
-        self.value = if phase >= 8.0 {
-            self.to
-        } else {
-            self.to + (self.from - self.to) * (-phase).exp() * (1.0 + phase)
-        };
-        if target != self.to {
-            self.from = self.value;
-            self.to = target;
-            self.start = now;
-            self.omega = omega;
-        }
-        self.from != self.to && now.duration_since(self.start).as_secs_f32() * self.omega < 8.0
+        self.sample(now);
+        self.aim(target, omega)
     }
 }
 
@@ -164,17 +156,21 @@ pub(crate) enum Pace {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
-pub(super) struct Layers {
-    pub shape: f32,
+pub(super) struct Handoff {
     pub info: f32,
     pub controls: f32,
     pub mini: f32,
 }
 
-impl Layers {
-    fn fixed(open: bool) -> Self {
-        let v = if open { 1.0 } else { 0.0 };
-        Self { shape: v, info: v, controls: v, mini: 1.0 - v }
+impl Handoff {
+    // No second timeline: the same physical shape always paints the same
+    // layers, even on a reversal. Controls recede before the title on close.
+    pub(super) fn at(shape: f32) -> Self {
+        Self {
+            info: smooth((shape - 0.64) / 0.32),
+            controls: smooth((shape - 0.72) / 0.25),
+            mini: 1.0 - smooth((shape - 0.15) / 0.58),
+        }
     }
 }
 
@@ -194,66 +190,6 @@ fn parameter(x: f32, a: f32, b: f32) -> f32 {
 }
 
 pub(crate) fn shape_ease(x: f32) -> f32 { cubic(parameter(x, 0.3, 0.4), 1.0, 1.0) }
-fn ease_in(x: f32) -> f32 { cubic(parameter(x, 0.0, 0.58), 0.0, 1.0) }
-
-pub(super) struct Handoff {
-    from: Layers,
-    open: bool,
-    start: Instant,
-    duration: f32,
-    shape_delay: f32,
-    info_delay: f32,
-    end: f32,
-}
-
-impl Handoff {
-    pub fn fixed(open: bool, now: Instant) -> Self {
-        Self { from: Layers::fixed(open), open, start: now, duration: 0.0, shape_delay: 0.0, info_delay: 0.0, end: 0.0 }
-    }
-
-    pub fn finish(&self) -> Instant { self.start + std::time::Duration::from_secs_f32(self.end / 1000.0) }
-
-    fn sample(&self, ms: f32) -> Layers {
-        if ms >= self.end { return Layers::fixed(self.open); }
-        let stage = |delay: f32, duration: f32| ((ms - delay) / duration).clamp(0.0, 1.0);
-        let f = self.from;
-        let to = Layers::fixed(self.open);
-        let mix = super::layout::lerp;
-        let shape = mix(f.shape, to.shape, shape_ease(stage(self.shape_delay, self.duration)));
-        let (info, controls, mini) = if self.open {
-            (mix(f.info, 1.0, ease_in(stage(self.info_delay, 120.0))),
-             mix(f.controls, 1.0, ease_in(stage(self.info_delay + 50.0, 140.0))),
-             f.mini * (1.0 - stage(0.0, 120.0)))
-        } else {
-            let fade = 1.0 - stage(0.0, 90.0);
-            (f.info * fade, f.controls * fade, mix(f.mini, 1.0, ease_in(stage(self.end - 120.0, 120.0))))
-        };
-        Layers { shape, info, controls, mini }
-    }
-
-    pub fn update(&mut self, open: bool, now: Instant) -> (Layers, bool) {
-        let ms = now.duration_since(self.start).as_secs_f64() * 1000.0;
-        let ms = ms as f32;
-        let frame = self.sample(ms);
-        if open == self.open { return (frame, ms < self.end); }
-        let reversed = ms < self.end;
-        self.from = frame;
-        self.start = now;
-        self.open = open;
-        let distance = (Layers::fixed(open).shape - frame.shape).abs();
-        self.duration = (280.0 * distance).max(120.0);
-        self.shape_delay = if !open && (frame.info > 0.0 || frame.controls > 0.0) { 90.0 } else { 0.0 };
-        self.info_delay = if open && reversed {
-            // Invert E_shape at the fraction still needed to reach 68% geometry.
-            let needed = ((0.68 - frame.shape) / distance.max(f32::EPSILON)).clamp(0.0, 1.0);
-            self.duration * cubic(parameter(needed, 1.0, 1.0), 0.3, 0.4)
-        } else { 190.0 };
-        self.end = self.shape_delay + self.duration;
-        if open { self.end = self.end.max(self.info_delay + 190.0); }
-        if frame == Layers::fixed(open) { self.end = 0.0; }
-        (frame, self.end > 0.0)
-    }
-}
 
 #[cfg(test)]
 mod tests {
@@ -304,108 +240,157 @@ mod tests {
     #[test]
     fn depth_has_exact_deadlines_and_no_idle_wakeups() {
         let start = Instant::now();
-        let mut d = Depth::new(start);
-        assert!(!d.update(false, start));
-        for target in [true, false] {
-            let now = start + Duration::from_secs(if target { 10 } else { 20 });
-            assert!(d.update(target, now));
+        let mut d = Spring::fixed(0.0, start);
+        assert!(!d.update(0.0, DEPTH_OMEGA, start));
+        for target in [1.0, 0.0] {
+            let now = start + Duration::from_secs(if target == 1.0 { 10 } else { 20 });
+            assert!(d.update(target, DEPTH_OMEGA, now));
             for ms in 1..=260 {
-                let before = d.deep_t;
-                assert_eq!(d.update(target, now + Duration::from_millis(ms)), ms < 260);
-                assert!((0.0..=1.0).contains(&d.deep_t));
-                assert!(if target { d.deep_t > before } else { d.deep_t < before });
+                let before = d.value;
+                assert_eq!(d.update(target, DEPTH_OMEGA, now + Duration::from_millis(ms)), ms < 260);
+                assert!((0.0..=1.0).contains(&d.value));
+                assert!(if target == 1.0 { d.value > before } else { d.value < before });
             }
-            assert_eq!(d.deep_t, if target { 1.0 } else { 0.0 });
-            assert!(!d.update(target, now + Duration::from_secs(1)));
+            assert_eq!((d.value, d.velocity), (target, 0.0));
+            assert!(!d.update(target, DEPTH_OMEGA, now + Duration::from_secs(1)));
         }
     }
 
     #[test]
-    fn depth_retraces_the_current_frame_on_repeated_interrupts() {
+    fn depth_preserves_velocity_on_repeated_interrupts() {
         let start = Instant::now();
-        let mut d = Depth::new(start);
+        let mut d = Spring::fixed(0.0, start);
         let at = |ms| start + Duration::from_millis(ms);
-        assert!(d.update(true, start));
-        assert!(d.update(true, at(74)));
-        let earlier = d.deep_t;
-        assert!(d.update(true, at(130)));
-        let middle = d.deep_t;
-        assert!(d.update(false, at(130)));
-        assert_eq!(d.deep_t, middle);
-        assert!(d.update(true, at(186)));
-        assert_eq!(d.deep_t, earlier);
-        assert!(d.update(false, at(242)));
-        assert_eq!(d.deep_t, middle);
-        assert!(!d.update(false, at(372)));
-        assert_eq!(d.deep_t, 0.0);
+        assert!(d.update(1.0, DEPTH_OMEGA, start));
+        for (ms, next) in [(43, 0.0), (61, 1.0), (72, 0.0), (101, 1.0), (109, 0.0)] {
+            let mut incoming = d;
+            incoming.sample(at(ms));
+            assert!(incoming.velocity.abs() > 0.1);
+            assert!(d.update(next, DEPTH_OMEGA, at(ms)));
+            assert_eq!((d.value, d.velocity), (incoming.value, incoming.velocity));
+            d.sample(at(ms + 1));
+            assert!((d.value - incoming.value) * incoming.velocity > 0.0);
+        }
+        assert!(!d.update(0.0, DEPTH_OMEGA, at(600)));
+        assert_eq!((d.value, d.velocity), (0.0, 0.0));
     }
 
     #[test]
-    fn opening_layers_use_independent_deadlines() {
-        let now = Instant::now();
-        let mut h = Handoff::fixed(false, now);
-        h.update(true, now);
-        assert_eq!(h.sample(60.0).mini, 0.5);
-        assert_eq!(h.sample(120.0).mini, 0.0);
-        assert_eq!(h.sample(190.0).info, 0.0);
-        assert!(h.sample(240.0).info > 0.5);
-        assert_eq!(h.sample(240.0).controls, 0.0);
-        assert_eq!(h.sample(280.0).shape, 1.0);
-        assert_eq!(h.sample(310.0).info, 1.0);
-        assert!(h.sample(379.0).controls < 1.0);
-        assert_eq!(h.update(true, now + Duration::from_millis(380)), (Layers::fixed(true), false));
+    fn opening_layers_follow_the_geometry() {
+        let mut previous = Handoff::at(0.0);
+        for step in 1..=100 {
+            let frame = Handoff::at(step as f32 / 100.0);
+            assert!(frame.info >= previous.info && frame.controls >= previous.controls);
+            assert!(frame.mini <= previous.mini && frame.controls <= frame.info);
+            previous = frame;
+        }
+        assert_eq!(Handoff::at(0.60).info, 0.0);
+        assert!(Handoff::at(0.68).info > 0.0 && Handoff::at(0.68).mini > 0.0);
+        assert_eq!(Handoff::at(0.70).controls, 0.0);
+        assert!(Handoff::at(0.90).controls > 0.5);
+        assert_eq!(previous, Handoff { info: 1.0, controls: 1.0, mini: 0.0 });
     }
 
     #[test]
-    fn closing_waits_for_content_and_finishes_at_370() {
-        let now = Instant::now();
-        let mut h = Handoff::fixed(true, now);
-        h.update(false, now);
-        assert_eq!(h.sample(45.0), Layers { shape: 1.0, info: 0.5, controls: 0.5, mini: 0.0 });
-        assert_eq!(h.sample(90.0).shape, 1.0);
-        assert_eq!(h.sample(90.0).controls, 0.0);
-        assert_eq!(h.sample(250.0).mini, 0.0);
-        assert!(h.sample(310.0).mini > 0.5);
-        assert_eq!(h.update(false, now + Duration::from_millis(370)), (Layers::fixed(false), false));
+    fn closing_moves_on_the_first_frame_and_sheds_controls_early() {
+        let start = Instant::now();
+        let mut m = Spring::fixed(1.0, start);
+        assert!(m.update(0.0, OPEN_OMEGA, start));
+        m.sample(start + Duration::from_millis(6));
+        assert!(m.value < 1.0);
+        m.sample(start + Duration::from_millis(30));
+        let frame = Handoff::at(m.value);
+        assert!(frame.info > 0.0 && frame.controls == 0.0);
+        m.sample(start + Duration::from_millis(45));
+        assert_eq!(Handoff::at(m.value).info, 0.0);
+        assert!(!m.update(0.0, OPEN_OMEGA, start + Duration::from_millis(278)));
+        assert_eq!(Handoff::at(m.value), Handoff { info: 0.0, controls: 0.0, mini: 1.0 });
     }
 
     #[test]
-    fn interrupted_opening_only_waits_for_visible_content() {
+    fn interrupted_opening_preserves_visible_content() {
         let now = Instant::now();
-        for ms in [12, 180, 210, 260, 340] {
-            let mut h = Handoff::fixed(false, now);
-            h.update(true, now);
-            let frame = h.sample(ms as f32);
-            assert_eq!(h.update(false, now + Duration::from_millis(ms)).0, frame);
-            if ms < 190 { assert!(h.sample(1.0).shape < frame.shape); }
-            else {
-                assert_eq!(h.sample(45.0).info, frame.info * 0.5);
-                assert_eq!(h.sample(90.0).shape, frame.shape);
-            }
-            assert_eq!(h.duration, (280.0 * frame.shape).max(120.0));
+        for ms in [12, 66, 90, 120, 210, 340] {
+            let mut m = Spring::fixed(0.0, now);
+            m.update(1.0, OPEN_OMEGA, now);
+            let time = now + Duration::from_millis(ms);
+            m.sample(time);
+            let frame = Handoff::at(m.value);
+            assert!(m.update(0.0, OPEN_OMEGA, time));
+            assert_eq!(Handoff::at(m.value), frame);
+            m.sample(time + Duration::from_millis(30));
+            assert!(m.velocity < 0.0);
+            assert!(!m.update(0.0, OPEN_OMEGA, time + Duration::from_millis(370)));
         }
     }
 
     #[test]
-    fn rapid_reversals_preserve_all_layers_and_restart_at_threshold() {
+    fn rapid_reversals_preserve_all_layers_and_stay_bounded() {
         let now = Instant::now();
-        let mut h = Handoff::fixed(true, now);
-        h.update(false, now);
-        for (ms, open) in [(220, true), (240, false), (253, true), (289, false), (311, true)] {
-            let t = now + Duration::from_millis(ms);
-            let previous = h.update(!open, t).0;
-            assert_eq!(h.update(open, t).0, previous);
-            assert_eq!(h.sample(0.0), previous);
-            if open && previous.shape < 0.68 {
-                assert!((h.sample(h.info_delay).shape - 0.68).abs() < 0.0001);
+        let mut m = Spring::fixed(1.0, now);
+        for i in 0..150 {
+            let t = now + Duration::from_millis(i * 7);
+            m.sample(t);
+            let previous = (Handoff::at(m.value), m.velocity);
+            assert!(m.update((i % 2) as f32, OPEN_OMEGA, t));
+            assert_eq!((Handoff::at(m.value), m.velocity), previous);
+            assert!((0.0..=1.0).contains(&m.value));
+        }
+        assert!(!m.update(1.0, OPEN_OMEGA, now + Duration::from_secs(2)));
+        assert_eq!((m.value, m.velocity), (1.0, 0.0));
+    }
+
+    #[test]
+    fn sparse_and_dense_frames_agree_and_sleep_finishes_the_old_leg() {
+        let start = Instant::now();
+        let mut dense = Spring::fixed(0.0, start);
+        dense.update(1.0, OPEN_OMEGA, start);
+        let mut sparse = dense;
+        for ms in 1..=110 { dense.sample(start + Duration::from_millis(ms)); }
+        sparse.sample(start + Duration::from_millis(110));
+        assert!((dense.value - sparse.value).abs() < 0.00001);
+        assert!((dense.velocity - sparse.velocity).abs() < 0.0001);
+        let wake = start + Duration::from_secs(86_400);
+        assert!(sparse.update(0.0, OPEN_OMEGA, wake));
+        assert_eq!((sparse.value, sparse.velocity), (1.0, 0.0));
+        assert!(!sparse.update(0.0, OPEN_OMEGA, wake + Duration::from_secs(1)));
+        assert_eq!((sparse.value, sparse.velocity), (0.0, 0.0));
+    }
+
+    #[test]
+    fn a_fast_crossing_cannot_be_mistaken_for_rest() {
+        let start = Instant::now();
+        let mut s = Spring::fixed(0.0, start);
+        s.update(1.0, 40.0, start);
+        s.sample(start + Duration::from_millis(30));
+        let crossing = s.value;
+        assert!(s.update(crossing, 40.0, start + Duration::from_millis(30)));
+        assert!(s.update(crossing, 40.0, start + Duration::from_millis(31)));
+        assert!(s.value > crossing);
+        assert!(!s.update(crossing, 40.0, start + Duration::from_millis(400)));
+        assert_eq!(s.value, crossing);
+    }
+
+    #[test]
+    fn unit_motion_reaches_95_percent_and_stops_in_both_directions() {
+        let start = Instant::now();
+        for (omega, first_95, settled) in [(OPEN_OMEGA, 132, 278), (DEPTH_OMEGA, 124, 260)] {
+            for from in [1.0, 0.0] {
+                let mut sp = Spring::fixed(from, start);
+                let target = 1.0 - from;
+                for ms in 0..=settled {
+                    let more = sp.update(target, omega, start + Duration::from_millis(ms));
+                    assert_eq!((target - sp.value).abs() <= 0.05, ms >= first_95);
+                    assert_eq!(more, ms < settled);
+                }
+                assert_eq!((sp.value, sp.velocity), (target, 0.0));
             }
         }
-        assert_eq!(h.update(true, now + Duration::from_secs(1)), (Layers::fixed(true), false));
     }
 }
 
 pub(super) struct Animation {
-    pub(super) layers: Option<Layers>,
+    pub(super) layers: Option<Handoff>,
     pub(super) deep_t: f32,
     pub(super) module: ActiveModule,
     last_sample: Instant,
@@ -477,8 +462,8 @@ impl Animation {
         morph: f32,
         hover: Option<ControlButton>,
         press: Option<ControlButton>,
+        now: Instant,
     ) -> (bool, bool) {
-        let now = Instant::now();
         let playing = media.is_some_and(|m| m.status == "Playing");
         let progress = media.and_then(|m| m.timeline?.progress_at(now, playing));
         if let Some(value) = progress {

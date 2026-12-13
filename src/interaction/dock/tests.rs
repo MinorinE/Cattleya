@@ -85,8 +85,25 @@ fn open_body_toggles_depth_only_for_a_click_even_after_returning_to_origin() {
     assert!(!dismiss_deep());
     DEEP_T.set(0.4);
     assert_eq!(held_level(), Some(true));
+    DEEP_T.set(render::FOLD_DEPTH);
+    assert_eq!(held_level(), None);
     DEEP_T.set(0.0);
     assert_eq!(held_level(), None);
+}
+
+#[test]
+fn mini_peek_dwell_starts_once_after_the_plate_is_open() -> Result<()> {
+    let mut renderer = unsafe { render::Renderer::new(0.0)? };
+    DOCK.with(|slot| slot.borrow_mut().peek = 1.7);
+    assert!(arm_mini_peek(&renderer).is_none());
+    renderer.reset_morph(true);
+    let before = Instant::now();
+    let Some(end) = arm_mini_peek(&renderer) else { panic!("missing dwell deadline") };
+    assert!(end >= before + Duration::from_millis(1700));
+    assert!(arm_mini_peek(&renderer).is_none());
+    assert_eq!(DOCK.with(|slot| slot.borrow().peek_end), Some(end));
+    clear_dock_hover();
+    Ok(())
 }
 
 #[test]

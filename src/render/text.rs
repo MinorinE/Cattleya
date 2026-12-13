@@ -1,4 +1,4 @@
-use super::{portrait, ArtistMask, Cache};
+use super::{portrait, LabelMask, Cache};
 use crate::config::{CardStyle, Config};
 use crate::smtc::MediaSnapshot;
 use super::surface::div255;
@@ -558,7 +558,7 @@ impl Cache {
         });
         if !self.artist.as_ref().is_some_and(|a| a.text == artist && a.width == width && a.height == height) {
             let mask = format.rasterize(write, artist, width, height)?;
-            self.artist = Some(ArtistMask { text: artist.to_owned(), width, height, mask });
+            self.artist = Some(LabelMask { text: artist.to_owned(), width, height, mask });
         }
         Ok(())
     }

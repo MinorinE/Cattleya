@@ -226,9 +226,10 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
 
 fn place_drop(
     c: &mut config::Config, visible: RECT, monitor: &MONITORINFO, dpi: u32,
-    expanded: bool, depth: f32, now: Instant,
+    morph: f32, depth: f32, now: Instant,
 ) -> Option<Landing> {
     let source = c.dock_mode;
+    let expanded = morph == 1.0 || source.is_free();
     let work = monitor.rcWork;
     let from = POINT { x: visible.left, y: visible.top };
     let s = render::effective_scale(c, dpi);
@@ -268,7 +269,9 @@ fn place_drop(
         }
     };
     (source != c.dock_mode || from != to || (expanded && c.dock_mode.is_mini()))
-        .then_some(Landing { from, to, source, target: c.dock_mode, was_open: expanded, start: now })
+        .then_some(Landing {
+            from, to, source, target: c.dock_mode, start_morph: morph, start_depth: depth, start: now,
+        })
 }
 
 pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
@@ -286,8 +289,7 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
         let r = render::card_rect_at(&c, m, depth, render::effective_scale(&c, dpi));
         let visible = RECT { left: bounds.left + r.left, right: bounds.left + r.right,
             top: bounds.top + r.top, bottom: bounds.top + r.bottom };
-        let expanded = m == 1.0 || c.dock_mode.is_free();
-        LANDING.set(place_drop(&mut c, visible, &monitor, dpi, expanded, depth, Instant::now()));
+        LANDING.set(place_drop(&mut c, visible, &monitor, dpi, m, depth, Instant::now()));
         if !c.dock_mode.is_free() { DEEP.set(false); list_changed(true); }
         clear_dock_hover();
         DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);

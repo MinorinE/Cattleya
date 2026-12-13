@@ -88,22 +88,28 @@ pub(super) struct Landing {
     pub(super) start: Instant,
     pub(super) source: DockMode,
     pub(super) target: DockMode,
-    pub(super) was_open: bool,
+    pub(super) start_morph: f32,
+    pub(super) start_depth: f32,
 }
 
 impl Landing {
-    pub(super) fn opening(self) -> bool { !self.was_open && self.source.is_mini() && self.target.is_free() }
+    pub(super) fn opening(self) -> bool {
+        self.start_morph < 1.0 && self.source.is_mini() && self.target.is_free()
+    }
 
     pub(super) fn point(self, now: Instant, morph: f32) -> (POINT, bool) {
-        let elapsed = now.duration_since(self.start);
+        // A release can interrupt a hover morph. Normalize from the actual
+        // painted geometry instead of jumping to a full-length trajectory.
         let (t, done) = if self.opening() {
-            (morph, elapsed >= Duration::from_millis(380) && morph == 1.0)
-        } else if self.target.is_mini() && self.was_open {
-            (1.0 - morph, morph == 0.0)
+            ((morph - self.start_morph) / (1.0 - self.start_morph), morph == 1.0)
+        } else if self.target.is_mini() && self.start_morph > 0.0 {
+            (1.0 - morph / self.start_morph, morph == 0.0)
         } else {
-            let phase = (elapsed.as_secs_f32() / 0.18).min(1.0);
+            // A translation with no shape change needs its own short clock.
+            let phase = (now.duration_since(self.start).as_secs_f32() / 0.18).min(1.0);
             (render::shape_ease(phase), phase == 1.0)
         };
+        let t = t.clamp(0.0, 1.0);
         let lerp = |a: i32, b: i32| a + ((b - a) as f32 * t).round() as i32;
         (POINT { x: lerp(self.from.x, self.to.x), y: lerp(self.from.y, self.to.y) }, done)
     }
@@ -139,7 +145,7 @@ pub(crate) fn settling() -> bool { LANDING.get().is_some() }
 pub(crate) fn frame_config() -> config::Config {
     let mut c = CONFIG.with(|slot| slot.borrow().clone());
     if let Some(drop) = LANDING.get() {
-        if drop.opening() && !drop.point(Instant::now(), MORPH.get()).1 {
+        if drop.opening() && MORPH.get() < 1.0 {
             c.dock_mode = drop.source;
         }
     }
@@ -150,9 +156,18 @@ pub(crate) fn landing_origin(
     c: &config::Config, s: f32, morph: f32, depth: f32, now: Instant,
 ) -> Option<POINT> {
     let drop = LANDING.get()?;
-    let (p, done) = drop.point(now, morph);
+    let (mut p, done) = drop.point(now, morph);
     if done && c.dock_mode == drop.target { LANDING.set(None); }
     let r = render::card_rect_at(c, morph, depth, s);
+    if drop.target.is_mini() && drop.start_depth > 0.0 {
+        // The shell interpolates the top-left at release depth. Account for
+        // L3 shrinking at the same time: keep the edge and vertical center.
+        let full = render::card_rect_at(c, morph, drop.start_depth, s);
+        if drop.target == DockMode::MiniRight {
+            p.x += (full.right - full.left) - (r.right - r.left);
+        }
+        p.y += ((full.bottom - full.top) - (r.bottom - r.top)) / 2;
+    }
     Some(POINT { x: p.x - r.left, y: p.y - r.top })
 }
 
@@ -180,7 +195,7 @@ pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()>
 fn held_level() -> Option<bool> {
     if let Some(press) = CARD_PRESS.get() { return Some(press.expanded); }
     if let Some(drop) = LANDING.get() { return Some(drop.target.is_free()); }
-    (DEEP.get() || DEEP_T.get() > 0.0).then_some(true)
+    (DEEP.get() || DEEP_T.get() > render::FOLD_DEPTH).then_some(true)
 }
 
 pub(crate) unsafe fn advance_dock(
@@ -211,7 +226,7 @@ pub(crate) unsafe fn advance_dock(
         track_mouse_leave(hwnd);
     }
     if !config.dock_mode.is_free() {
-        HOVER.set(if inside && media.is_some() {
+        HOVER.set(if inside && media.is_some() && render::details_visible(DEEP_T.get()) {
             match render::hit_test(config, dpi, MORPH.get(), DEEP_T.get(), MODULE.get(), cursor.x, cursor.y) {
                 Some(ControlHit::Playback(button)) => Some(button),
                 _ => None,
@@ -241,8 +256,9 @@ pub(crate) unsafe fn advance_dock(
 pub(crate) fn arm_mini_peek(renderer: &render::Renderer) -> Option<Instant> {
     DOCK.with(|slot| {
         let mut dock = slot.borrow_mut();
-        if dock.peek <= 0.0 || dock.peek_end.is_some() { return None; }
-        let end = renderer.open_at().max(Instant::now()) + Duration::from_secs_f32(dock.peek);
+        // Start the dwell exactly once, after the actual opening has settled.
+        if dock.peek <= 0.0 || dock.peek_end.is_some() || !renderer.open_for_peek() { return None; }
+        let end = Instant::now() + Duration::from_secs_f32(dock.peek);
         dock.peek_end = Some(end);
         Some(end)
     })
@@ -348,7 +364,8 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
         },
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
-            if on_card(hwnd, lparam) && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
+            if render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)
+                && control_at(hwnd, x, y).is_none() && module_hit(hwnd, x, y).is_none()
                 && !on_progress(hwnd, x, y) && resize_grip(hwnd, x, y).is_none() {
                 toggle_depth();
             }

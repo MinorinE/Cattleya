@@ -55,7 +55,7 @@ fn release_alone_snaps_or_tears_off_and_landing_uses_visible_pixels() {
     for dock_mode in [DockMode::MiniLeft, DockMode::MiniRight] {
         let mut c = config::Config { dock_mode, ..Default::default() };
         let mini = RECT { left: -1050, top: 240, right: -1018, bottom: 340 };
-        let Some(drop) = place_drop(&mut c, mini, &monitor, 96, false, 0.0, now) else {
+        let Some(drop) = place_drop(&mut c, mini, &monitor, 96, 0.0, 0.0, now) else {
             panic!("missing tear-off")
         };
         assert!(drop.opening());
@@ -63,7 +63,7 @@ fn release_alone_snaps_or_tears_off_and_landing_uses_visible_pixels() {
         assert_eq!(drop.point(now, 0.0), (drop.from, false));
         assert_eq!(drop.point(now + Duration::from_millis(380), 1.0), (drop.to, true));
         let card = RECT { left: -340, top: 120, right: -4, bottom: 216 };
-        let Some(drop) = place_drop(&mut c, card, &monitor, 96, true, 0.0, now) else {
+        let Some(drop) = place_drop(&mut c, card, &monitor, 96, 1.0, 0.0, now) else {
             panic!("missing right edge snap")
         };
         assert_eq!(c.dock_mode, DockMode::MiniRight);
@@ -72,6 +72,47 @@ fn release_alone_snaps_or_tears_off_and_landing_uses_visible_pixels() {
         let (to, done) = drop.point(now + Duration::from_millis(370), 0.0);
         assert!(done);
         assert_eq!(to.x + folded.right - folded.left, work.right);
+    }
+}
+
+#[test]
+fn interrupted_tear_off_uses_relative_geometry_not_elapsed_time() {
+    let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
+    let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+    let now = Instant::now();
+    let mut c = config::Config { dock_mode: DockMode::MiniRight, ..Default::default() };
+    let visible = RECT { left: 650, top: 280, right: 760, bottom: 380 };
+    let Some(drop) = place_drop(&mut c, visible, &monitor, 96, 0.25, 0.0, now) else {
+        panic!("missing tear-off")
+    };
+    assert_eq!(drop.point(now, 0.25), (drop.from, false));
+    let (half, done) = drop.point(now + Duration::from_secs(5), 0.625);
+    assert!(!done);
+    assert!((2 * half.x - drop.from.x - drop.to.x).abs() <= 1);
+    assert_eq!(drop.point(now + Duration::from_millis(201), 1.0), (drop.to, true));
+}
+
+#[test]
+fn snapping_from_l3_tracks_the_painted_edge_and_center_during_overlap() {
+    use super::super::landing_origin;
+    let work = RECT { left: -1920, top: 0, right: 0, bottom: 1080 };
+    let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };
+    let now = Instant::now();
+    for right in [false, true] {
+        let mut c = config::Config { dock_mode: DockMode::Floating, enable_todo: true, ..Default::default() };
+        let plate = render::card_rect_at(&c, 1.0, 1.0, 1.0);
+        let x = if right { work.right - plate.right } else { work.left };
+        let visible = RECT { left: x, top: 300, right: x + plate.right, bottom: 300 + plate.bottom };
+        LANDING.set(place_drop(&mut c, visible, &monitor, 96, 1.0, 1.0, now));
+        for (m, d) in [(1.0, 1.0), (1.0, 0.7), (0.95, 0.2), (0.4, 0.04), (0.0, 0.0)] {
+            let Some(p) = landing_origin(&c, 1.0, m, d, now) else { panic!("landing ended early") };
+            let r = render::card_rect_at(&c, m, d, 1.0);
+            let dx = if right { p.x + r.right - work.right } else { p.x + r.left - work.left };
+            assert!(dx.abs() <= 1);
+            let dy = 2 * p.y + r.bottom + r.top - visible.top - visible.bottom;
+            assert!(dy.abs() <= 3);
+            assert_eq!(LANDING.get().is_none(), m == 0.0);
+        }
     }
 }
 
