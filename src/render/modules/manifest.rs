@@ -161,10 +161,14 @@ impl CardManifest {
         }
     }
 
+    pub(crate) fn contains(&self, c: &Config, x: i32, y: i32) -> bool {
+        crate::render::contains_card(c, self.bounds, self.pose.morph, self.pose.scale, x, y)
+    }
+
     pub(crate) fn wheel(&self, c: &Config, x: i32, y: i32) -> Option<WheelRegion> {
         use WheelRegion::*;
         if self.pose.morph < 0.90 || self.tabs.is_empty() || c.click_through
-            || !crate::render::contains_card(c, self.bounds, self.pose.morph, self.pose.scale, x, y) {
+            || !self.contains(c, x, y) {
             return None;
         }
         if self.navigation.is_some_and(|band| inside(band, x, y)) { return Some(Pages); }

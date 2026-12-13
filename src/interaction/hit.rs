@@ -53,8 +53,11 @@ pub(super) fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
 }
 
 pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
-    let dpi = GetDpiForWindow(hwnd);
     let (x, y) = mouse_xy(l);
+    if MORPH.get() >= 0.90 && !crate::notice::active() {
+        return presented(hwnd, |card| CONFIG.with(|s| card.contains(&s.borrow(), x, y))) == Some(true);
+    }
+    let dpi = GetDpiForWindow(hwnd);
     CONFIG.with(|slot| {
         let c = slot.borrow();
         contains(&c, render::effective_scale(&c, dpi), x, y)
@@ -101,7 +104,7 @@ impl SeekDrag {
 
     pub(super) unsafe fn begin(hwnd: HWND, r: RECT, p: (i32, i32), epoch: u64) -> Option<Self> {
         let mut origin = POINT::default();
-        ClientToScreen(hwnd, &mut origin).ok()?;
+        if !ClientToScreen(hwnd, &mut origin).as_bool() { return None; }
         let track = seek_track(smtc::shared_snapshot().1?.timeline)?;
         if track != epoch { return None; }
         let mut drag = Self::start(r, p, track)?;
@@ -114,7 +117,7 @@ impl SeekDrag {
         if GetCapture() != hwnd { return None; }
         let (x, y) = mouse_xy(lparam);
         let mut p = POINT { x, y };
-        ClientToScreen(hwnd, &mut p).ok()?;
+        if !ClientToScreen(hwnd, &mut p).as_bool() { return None; }
         self.moved(p.x, seek_track(smtc::shared_snapshot().1?.timeline)?)
     }
 }

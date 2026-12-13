@@ -323,7 +323,10 @@ pub(crate) unsafe fn sync_inline(hwnd: HWND) -> Result<()> {
 }
 
 pub(super) unsafe fn target_at(hwnd: HWND, x: i32, y: i32) -> Option<CardTarget> {
-    presented(hwnd, |card| CardTarget::on_card(card, x, y)).flatten()
+    presented(hwnd, |card| {
+        if !CONFIG.with(|s| card.contains(&s.borrow(), x, y)) { return None; }
+        CardTarget::on_card(card, x, y)
+    }).flatten()
 }
 
 pub(super) fn hover_list(hovered: Option<ModuleHit>) -> bool {
