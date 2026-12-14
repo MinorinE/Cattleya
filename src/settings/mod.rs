@@ -637,7 +637,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                     }
                 }
                 if rect.bottom - rect.top < min_h {
-                    if matches!(w.0, 3 | 4 | 5) {
+                    if matches!(w.0, 3..=5) {
                         rect.top = rect.bottom - min_h;
                     } else {
                         rect.bottom = rect.top + min_h;

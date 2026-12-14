@@ -1086,6 +1086,15 @@ impl<'a> Surface<'a> {
     }
 }
 
+pub(super) fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
+    let ch = |shift: u32| -> u32 {
+        let v0 = ((a >> shift) & 255) as f32;
+        let v1 = ((b >> shift) & 255) as f32;
+        (v0 + (v1 - v0) * t + 0.5).clamp(0.0, 255.0) as u32
+    };
+    (ch(16) << 16) | (ch(8) << 8) | ch(0)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1205,13 +1214,4 @@ mod tests {
             }
         }
     }
-}
-
-pub(super) fn lerp_rgb(a: u32, b: u32, t: f32) -> u32 {
-    let ch = |shift: u32| -> u32 {
-        let v0 = ((a >> shift) & 255) as f32;
-        let v1 = ((b >> shift) & 255) as f32;
-        (v0 + (v1 - v0) * t + 0.5).clamp(0.0, 255.0) as u32
-    };
-    (ch(16) << 16) | (ch(8) << 8) | ch(0)
 }

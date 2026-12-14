@@ -256,6 +256,12 @@ impl Cache {
                         }
                         surf.set_clip(plate);
                     }
+                    if c.enable_notifications && view.notification_badge.is_some() {
+                        let x = anchor.0 + 3.0 * island_s;
+                        let h = 7.0 * island_s;
+                        surf.fill_rounded_rect(rect(x, anchor.1 - h, x + 2.5 * island_s, anchor.1 + h),
+                            1.25 * island_s, tokens.ac, ac);
+                    }
                     self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, plate.right, anchor);
                 }
             }
@@ -394,7 +400,7 @@ impl Cache {
             let ac = ac * smooth((cx - tx - 7.0 * s) / (8.0 * s));
             let dot = a.dot.value;
             if c.spectrum_enabled {
-                for (j, bands) in a.bands.chunks_exact(3).enumerate() {
+                for (j, bands) in a.bands.as_chunks::<3>().0.iter().enumerate() {
                     let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
                     let x = cx + (4.0 * j as f32 - 7.0) * s;
                     surf.fill_rounded_rect(

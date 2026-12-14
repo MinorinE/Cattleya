@@ -3,7 +3,8 @@
 use super::animation::Animation;
 use super::layout::{card_rect_at, content_rect};
 use super::modules::{detail_alpha, inside, mask, stroke, ModuleHit, ModuleView};
-use super::surface::{rect, RectF, Surface};
+use super::surface::{lerp_rgb, rect, RectF, Surface};
+use super::theme::readable;
 use super::text::Fonts;
 use super::{Cache, ThemePalette};
 use crate::config::Config;
@@ -42,10 +43,18 @@ fn preview(entry: &Entry, show_body: bool) -> String {
     }
 }
 
+fn app_mark(app: &str) -> (char, u32) {
+    const COLORS: [u32; 6] = [0x528af5, 0x1baa92, 0x9775df, 0xdf7966, 0xcc6195, 0xd69235];
+    let hash = app.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
+    let initial = app.chars().find(|c| c.is_alphanumeric()).unwrap_or('应').to_ascii_uppercase();
+    (initial, COLORS[hash % COLORS.len()])
+}
+
 struct Row {
     id: u64,
     activatable: bool,
     tile: RectF,
+    mark: RectF,
     name: RectF,
     time: RectF,
     body: RectF,
@@ -106,13 +115,16 @@ impl NotificationLayout {
             let y = (top + bottom) * 0.5;
             let clear = deep.then(|| rect(list.right - 32.0 * s, y - 14.0 * s,
                 list.right - 4.0 * s, y + 14.0 * s));
-            let left = list.left + inset;
+            let x = list.left + inset;
+            let d = ((bottom - top - 3. * s).max(0.)).min(if deep { 26. * s } else { 20. * s });
+            let mark = rect(x, y - d * 0.5, x + d, y + d * 0.5);
+            let left = mark.right + 6. * s;
             let right = clear.map_or(list.right - inset, |r| r.left - 2.0 * s);
             let line = ((bottom - top) * 0.5).min(20.0 * s);
             let time = rect(right - 38.0 * s, y - line, right, y);
             let name = rect(left, y - line, time.left - 2.0 * s, y);
             let body = rect(left, y, right, y + line);
-            Row { id: entry.id, activatable: entry.target.is_some(), tile, name, time, body, clear }
+            Row { id: entry.id, activatable: entry.target.is_some(), tile, mark, name, time, body, clear }
         }).collect();
         Self {
             rows, total, body, heading, clear_all, list, deep, first, capacity,
@@ -163,37 +175,41 @@ impl Cache {
     ) -> Result<()> {
         use NotificationHit::*;
         if !c.enable_notifications { return Ok(()); }
+        let background = c.surface_style.background_alpha(c.bg_alpha);
         let hot = |hit| view.hovered == Some(ModuleHit::Notifications(hit));
         let text = |surf: &mut Surface<'_>, value: &str, r: RectF, em: f32,
-                    centered: bool, ink: u32| -> Result<()> {
-            let glyph = mask(write, &fonts.artist, value, r, em * s, centered)?;
-            surf.draw_card_mask(&glyph, r.left, r.top, r, ink, 1.0, c.bg_alpha == 0);
+                    centered: bool, ink: u32, alpha: f32| -> Result<()> {
+            let font = if em >= 12.5 { &fonts.title } else { &fonts.artist };
+            let glyph = mask(write, font, value, r, em * s, centered)?;
+            surf.draw_card_mask(&glyph, r.left, r.top, r, ink, alpha, c.bg_alpha == 0);
             Ok(())
         };
         if let Some((row, opened)) = view.activity {
             use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP};
             let card = card_rect_at(c, morph, 0.0, s);
             let action = activity_button(c, s, morph);
-            let left = card.left as f32 + 14.0 * s;
+            let left = card.left as f32 + 17.0 * s;
+            let edge = rect(left - 10. * s, action.top + 4. * s, left - 7. * s, card.bottom as f32 - 13. * s);
+            surf.fill_rounded_rect(edge, 1.5 * s, t.ac, 1.);
             let header = rect(left, action.top, action.left - 4.0 * s, action.bottom);
             let title = rect(left, action.bottom + 3.0 * s, action.right, action.bottom + 26.0 * s);
             let body = rect(left, title.bottom + 2.0 * s, action.right, card.bottom as f32 - 10.0 * s);
-            text(surf, &format!("通知 · {}", row.time), header, 11.0, false, t.mut_fg)?;
-            surf.fill_rounded_rect(action, 13.0 * s, t.ac, 0.15);
-            text(surf, if opened { "返回" } else { "查看" }, action, 12.0, true, t.ac)?;
-            text(surf, &island_badge(row), title, 14.0, false, t.fg)?;
+            text(surf, &format!("通知 · {}", row.time), header, 11.0, false, t.fg, 0.68)?;
+            surf.fill_rounded_rect(action, 13.0 * s, t.ac, 0.15 * background);
+            text(surf, if opened { "返回" } else { "查看" }, action, 12.0, true, t.ac, 1.)?;
+            text(surf, &island_badge(row), title, 14.0, false, t.fg, 1.)?;
             if !opened {
                 let hint = if row.target.is_some() { "点击打开来源应用" } else { "点击查看这条通知" };
-                return text(surf, hint, body, 12.0, false, t.mut_fg);
+                return text(surf, hint, body, 12.0, false, t.fg, 0.82);
             }
             let (w, h) = (body.right - body.left, body.bottom - body.top);
             if w > 0.0 && h > 0.0 {
                 let units: Vec<_> = preview(row, c.notifications_show_body).encode_utf16().collect();
                 let layout = fonts.artist.layout(write, &units, w, h)?;
                 layout.SetWordWrapping(DWRITE_WORD_WRAPPING_WRAP)?;
-                layout.SetFontSize(13.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
+                layout.SetFontSize(12.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
                 let glyph = super::text::rasterize_layout(write, &layout, w, h)?;
-                surf.draw_card_mask(&glyph, body.left, body.top, body, t.fg, 1.0, c.bg_alpha == 0);
+                surf.draw_card_mask(&glyph, body.left, body.top, body, t.fg, 0.84, c.bg_alpha == 0);
             }
             return Ok(());
         }
@@ -203,26 +219,40 @@ impl Cache {
         let db = view.notifications.map_or("", |n| n.db_status);
         let heading = if !db.is_empty() { format!("通知 · {db} · {status}") }
             else if status.is_empty() { "通知".to_owned() } else { format!("通知 · {status}") };
-        text(surf, &heading, g.heading, if g.deep { 13.0 } else { 11.0 }, false, t.mut_fg)?;
+        text(surf, &heading, g.heading, if g.deep { 13.0 } else { 11.0 }, false, t.fg, 0.78)?;
         if let Some(r) = g.clear_all {
-            surf.fill_rounded_rect(r, 13.0 * s, t.ac, if hot(ClearAll) { 0.20 } else { 0.095 });
-            text(surf, "清空", r, 12.0, true, t.ac)?;
+            surf.fill_rounded_rect(r, 13.0 * s, t.ac, background * if hot(ClearAll) { 0.20 } else { 0.095 });
+            text(surf, "清空", r, 12.0, true, t.ac, 1.)?;
         }
 
         surf.set_clip(g.list);
         if g.total == 0 {
-            text(surf, "暂无新通知", g.list, 12.0, true, t.mut_fg)?;
+            text(surf, "暂无新通知", g.list, 12.0, true, t.fg, 0.78)?;
         }
         let entries = view.notifications.map_or(&[][..], |n| n.rows.as_slice());
         for (row, entry) in g.rows.iter().zip(&entries[g.first..]) {
-            if row.activatable && hot(Activate(row.id)) {
-                surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12);
-            } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052); }
+            let hover = row.activatable && hot(Activate(row.id));
+            if hover {
+                surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12 * background);
+            } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052 * background); }
+            let (initial, color) = app_mark(&entry.app);
+            let mark = row.mark;
+            let radius = (mark.right - mark.left) * 0.5;
+            let fill = lerp_rgb(t.card, color, 0.32);
+            surf.fill_circle(mark.left + radius, mark.top + radius, radius, fill, 1.);
+            text(surf, &initial.to_string(), mark, if g.deep { 13. } else { 11. }, true,
+                readable(t.fg, fill, 4.5), 1.)?;
             let name = island_badge(entry);
-            text(surf, &name, row.name, if g.deep { 13.0 } else { 12.0 }, false, t.fg)?;
-            text(surf, &entry.time, row.time, 11.0, true, t.mut_fg)?;
+            text(surf, &name, row.name, if g.deep { 13.5 } else { 12.5 }, false, t.fg, 1.)?;
+            text(surf, &entry.time, row.time, 10., true, t.fg, 0.68)?;
+            let mut area = row.body;
+            if hover {
+                area.right -= 15. * s;
+                let arrow = RectF { left: area.right, ..row.body };
+                text(surf, "↗", arrow, 12., true, t.ac, 1.)?;
+            }
             let body = preview(entry, c.notifications_show_body);
-            text(surf, &body, row.body, if g.deep { 12.0 } else { 11.0 }, false, t.mut_fg)?;
+            text(surf, &body, area, if g.deep { 12.0 } else { 11.0 }, false, t.fg, 0.84)?;
             if let Some(r) = row.clear {
                 let hover = hot(ClearOne(row.id));
                 let x = (r.left + r.right) * 0.5;
@@ -262,12 +292,11 @@ mod tests {
     }
 
     fn sample(n: u64) -> Snapshot {
-        let mut snapshot = Snapshot::default();
-        snapshot.rows = (1..=n).rev().map(|id| Entry {
+        let rows = (1..=n).rev().map(|id| Entry {
             id: id + 100, app: "Calendar".into(), time: "09:42".into(),
             body: Some("Lunch\nat noon".into()), count: 2, target: None,
         }).collect();
-        snapshot
+        Snapshot { rows, ..Snapshot::default() }
     }
 
     fn center(r: RectF) -> (i32, i32) {
@@ -300,6 +329,26 @@ mod tests {
             let (x, y) = center(row.tile);
             assert!(!g.in_list(x, y));
             assert_eq!(g.hit_test(x, y), None);
+        }
+    }
+
+    #[test]
+    fn badge_and_hover_arrow_stay_in_activation_target_across_dpi() {
+        assert_eq!(app_mark(" calendar").0, 'C');
+        assert_eq!(app_mark("日历").0, '日');
+        let mut n = sample(1);
+        n.rows[0].target = Some(crate::notifications::Target::Flash(Default::default()));
+        let view = ModuleView { notifications: Some(&n), ..Default::default() };
+        for scale in [0.75, 1., 1.25, 2.] {
+            for depth in [0., 1.] {
+                let g = NotificationLayout::new(&config(), scale, 1., depth, view);
+                let row = &g.rows[0];
+                assert!(row.mark.right < row.name.left && row.name.right < row.time.left);
+                let arrow = RectF { left: row.body.right - 15. * scale, ..row.body };
+                for (x, y) in [center(row.mark), center(arrow)] {
+                    assert_eq!(g.hit_test(x, y), Some(NotificationHit::Activate(row.id)));
+                }
+            }
         }
     }
 
@@ -369,7 +418,7 @@ mod tests {
         let g = NotificationLayout::new(&c, 1.0, 1.0, 1.0, ModuleView::default());
         let (x, y) = center(g.list);
         assert!(g.in_list(x, y));
-        assert!(g.clear_all.is_none() && g.rows.iter().next().is_none());
+        assert!(g.clear_all.is_none() && g.rows.is_empty());
         assert_eq!(g.max_scroll(), 0);
         assert_eq!(g.hit_test(x, y), None);
     }
