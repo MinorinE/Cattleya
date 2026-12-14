@@ -31,12 +31,17 @@ pub(crate) enum ModuleHit {
     ClipPin(usize),
     ClipDelete(usize),
     ClipClearUnpinned,
+    ShelfCopy(usize),
+    ShelfDelete(usize),
+    ShelfClear,
 }
 
 #[derive(Clone, Copy, Default)]
 pub(crate) struct ModuleView<'a> {
     pub(crate) todos: &'a [TodoItem],
     pub(crate) clips: &'a [Clip],
+    pub(crate) shelf: &'a [crate::shelf::Row],
+    pub(crate) drop_hover: bool,
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
     pub(crate) notification_badge: Option<&'a str>,
@@ -79,6 +84,7 @@ struct Row {
 pub(crate) struct ModuleLayout {
     body: RectF,
     todo: bool,
+    shelf: bool,
     deep: bool,
     interactive: bool,
     s: f32,
@@ -105,6 +111,7 @@ impl ModuleLayout {
     ) -> Self {
         let module = module.resolve(c);
         let todo = module == ActiveModule::Todo;
+        let shelf = module == ActiveModule::Shelf;
         let deep = deep_t >= 0.5;
         let body = content_rect(c, card, s);
         // TodoList maintains a stable unfinished prefix, Clipboard a pinned one.
@@ -113,6 +120,7 @@ impl ModuleLayout {
                 let open = view.todos.partition_point(|item| !item.done);
                 (if deep { view.todos.len() } else { open }, open < view.todos.len())
             }
+            ActiveModule::Shelf => (view.shelf.len(), !view.shelf.is_empty()),
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
             ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications => (0, false),
         };
@@ -125,11 +133,17 @@ impl ModuleLayout {
         let bottom = body.bottom - (if deep { 10.0 } else { 5.0 }) * s;
         let (cx, _) = center(body);
         let half = (0.5 * (right - left)).min(61.0 * s);
-        let footer = rect(cx - half, bottom - (if deep { 28.0 } else { 20.0 }) * s,
-            cx + half, bottom);
-        let list_bottom = footer.top - if deep { 5.0 * s } else { 0.0 };
+        let footer = if shelf {
+            rect(right - 54.0 * s, top, right, top + (if deep { 26. } else { 20. }) * s)
+        } else {
+            rect(cx - half, bottom - (if deep { 28.0 } else { 20.0 }) * s, cx + half, bottom)
+        };
+        let (list_top, list_bottom) = if shelf { (footer.bottom + 2. * s, bottom) }
+            else { (list_top, footer.top - if deep { 5.0 * s } else { 0.0 }) };
         let available = (list_bottom - list_top).max(0.0);
-        let capacity = if deep {
+        let capacity = if shelf {
+            ((available / (32. * s)).floor() as usize).min(if deep { 16 } else { 3 })
+        } else if deep {
             (available / (35.0 * s)).floor() as usize
         } else {
             ((available / (27.0 * s)).floor() as usize).min(3)
@@ -154,8 +168,8 @@ impl ModuleLayout {
             let top = list.top + n as f32 * pitch;
             let bottom = top + pitch;
             let slot = |x| rect(x, top, x + width, bottom);
-            let delete = deep.then(|| slot(list.right - width));
-            let pin = (deep && !todo).then(|| slot(list.right - 2.0 * width));
+            let delete = (deep || shelf).then(|| slot(list.right - width));
+            let pin = (deep && module == ActiveModule::Clipboard).then(|| slot(list.right - 2.0 * width));
             let right = pin.or(delete).map_or(list.right, |r| r.left);
             let primary = if todo { slot(list.left) } else { rect(list.left, top, right, bottom) };
             let left = if todo { primary.right } else { list.left + 7.0 * s };
@@ -164,7 +178,7 @@ impl ModuleLayout {
             Some(Row { object: view.row(module, index)?, index, line, primary, pin, delete })
         }).collect();
         Self {
-            body, todo, deep, interactive: morph >= 0.90 && matches!(module, ActiveModule::Todo | ActiveModule::Clipboard),
+            body, todo, shelf, deep, interactive: morph >= 0.90 && matches!(module, ActiveModule::Todo | ActiveModule::Clipboard | ActiveModule::Shelf),
             s, input, list, footer, can_clear, total, first, capacity, rows,
         }
     }
@@ -189,18 +203,18 @@ impl ModuleLayout {
         use ModuleHit::*;
         if !self.interactive || !inside(self.body, x, y) { return None; }
         if self.input.is_some_and(|r| inside(r, x, y)) { return Some(TodoInput); }
-        if self.deep && self.can_clear && inside(self.footer, x, y) {
-            return Some(if self.todo { TodoClearCompleted } else { ClipClearUnpinned });
+        if (self.deep || self.shelf) && self.can_clear && inside(self.footer, x, y) {
+            return Some(if self.shelf { ShelfClear } else if self.todo { TodoClearCompleted } else { ClipClearUnpinned });
         }
         if !inside(self.list, x, y) { return None; }
         for &row in &self.rows {
             let i = row.index;
             if inside(row.primary, x, y) {
-                return Some(if self.todo { TodoToggle(i) } else { ClipCopy(i) });
+                return Some(if self.shelf { ShelfCopy(i) } else if self.todo { TodoToggle(i) } else { ClipCopy(i) });
             }
             if row.pin.is_some_and(|r| inside(r, x, y)) { return Some(ClipPin(i)); }
             if row.delete.is_some_and(|r| inside(r, x, y)) {
-                return Some(if self.todo { TodoDelete(i) } else { ClipDelete(i) });
+                return Some(if self.shelf { ShelfDelete(i) } else if self.todo { TodoDelete(i) } else { ClipDelete(i) });
             }
         }
         None
@@ -267,7 +281,9 @@ pub(super) fn draw_scrollbar(
 pub(super) unsafe fn draw_list(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
     s: f32, a: &Animation, view: ModuleView<'_>, g: &ModuleLayout, opacity: f32,
+    icons: &mut super::cache::IconCache<std::path::PathBuf>,
 ) -> Result<()> {
+    use crate::shelf::{domain, Item};
     use ModuleHit::*;
     let shadow = c.bg_alpha == 0;
     let background = c.surface_style.background_alpha(c.bg_alpha);
@@ -291,7 +307,20 @@ pub(super) unsafe fn draw_list(
         label(surf, "添加待办...", box_, 13.0, false, fg, 0.58)?;
     }
     let clear = if g.todo { TodoClearCompleted } else { ClipClearUnpinned };
-    if g.deep && g.todo && view.save_failed {
+    if g.shelf {
+        let area = RectF { left: g.list.left, right: g.footer.left, ..g.footer };
+        let heading = if g.deep { format!("暂存架 · {}   拖出时按 Ctrl 保留", g.total) }
+            else if g.total > g.capacity { format!("暂存架 · {}   点击展开", g.total) }
+            else { "暂存架 / Shelf".into() };
+        label(surf, &heading, area, 11., false, tokens.mut_fg, 1.)?;
+        if g.can_clear {
+            surf.fill_rounded_rect(g.footer, 10. * s, tokens.ac, background * if hot(ShelfClear) { 0.2 } else { 0.1 });
+            label(surf, "清空", g.footer, 12., true, tokens.ac, 1.)?;
+        }
+        icons.prepare(g.rows.iter().filter_map(|row| match &view.shelf[row.index].item {
+            Item::File { path, .. } => Some(path), _ => None,
+        }));
+    } else if g.deep && g.todo && view.save_failed {
         let area = RectF { left: g.list.left, right: g.list.right, ..g.footer };
         label(surf, "保存失败 · Enter 重试", area, 12.0, true, tokens.fg, 1.0)?;
     } else if g.deep {
@@ -307,7 +336,7 @@ pub(super) unsafe fn draw_list(
     }
     surf.set_clip(g.list);
     if g.total == 0 {
-        let empty = if g.todo {
+        let empty = if g.shelf { "拖入文件、链接或文本" } else if g.todo {
             if g.can_clear { "待办已全部完成" } else { "暂无待办" }
         } else { "暂无剪贴板历史" };
         label(surf, empty, g.list, 13.0, true, tokens.mut_fg, 1.0)?;
@@ -316,6 +345,10 @@ pub(super) unsafe fn draw_list(
         let i = row.index;
         let (x, y) = center(row.primary);
         let text = row.line;
+        if let Some(r) = row.delete {
+            let hover = hot(if g.shelf { ShelfDelete(i) } else if g.todo { TodoDelete(i) } else { ClipDelete(i) });
+            draw_delete(surf, r, s, tokens.fg, hover);
+        }
         if g.todo {
             let item = &view.todos[i];
             if hot(TodoToggle(i)) { surf.fill_circle(x, y, 11.0 * s, tokens.ac, 0.10); }
@@ -334,9 +367,8 @@ pub(super) unsafe fn draw_list(
                 stroke(surf, (text.left, y), (text.left + len, y), s, rgb, 0.80);
             }
         } else {
-            let item = &view.clips[i];
             let copied = view.copied == Some(i);
-            if copied || hot(ClipCopy(i)) {
+            if copied || hot(if g.shelf { ShelfCopy(i) } else { ClipCopy(i) }) {
                 surf.fill_rounded_rect(row.primary, 8.0 * s, tokens.ac, background * if copied { 0.14 } else { 0.075 });
             }
             let right = if copied {
@@ -344,6 +376,31 @@ pub(super) unsafe fn draw_list(
                 label(surf, "已复制", feedback, 11.0, true, tokens.ac, 1.0)?;
                 feedback.left - 3.0 * s
             } else { text.right };
+            if g.shelf {
+                let mark = rect(text.left, y - 10. * s, text.left + 20. * s, y + 10. * s);
+                let (title, subtitle, symbol) = match &view.shelf[i].item {
+                    Item::File { path, directory } => {
+                        let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
+                        let kind = if *directory { "文件夹" } else { "文件" };
+                        let symbol = if let Some(icon) = icons.image(path) {
+                            surf.blit_cover(icon, mark, 0., 1.);
+                            ""
+                        } else if *directory { "目" } else { "文" };
+                        (preview(&name), kind, symbol)
+                    }
+                    Item::Text(text) => match domain(text) {
+                        Some(host) => (preview(text), host, "↗"),
+                        None => (preview(text), "文本", "T"),
+                    },
+                };
+                if !symbol.is_empty() { label(surf, symbol, mark, 14., true, tokens.ac, 1.)?; }
+                let left = mark.right + 6. * s;
+                let mid = y + 1.5 * s;
+                label(surf, &title, rect(left, text.top, right, mid), 12., false, tokens.fg, 1.)?;
+                label(surf, &preview(subtitle), rect(left, mid, right, text.bottom), 10., false, tokens.mut_fg, 1.)?;
+                continue;
+            }
+            let item = &view.clips[i];
             let (title, left) = match &item.payload {
                 Payload::Text(value) => (preview(value), text.left),
                 Payload::Image(image) => {
@@ -366,10 +423,6 @@ pub(super) unsafe fn draw_list(
                 stroke(surf, (x - 5.0 * s, y + s), (x + 5.0 * s, y + s), 1.5 * s, ink, alpha);
                 stroke(surf, (x, y + s), (x, y + 6.0 * s), 1.4 * s, ink, alpha);
             }
-        }
-        if let Some(r) = row.delete {
-            let hover = hot(if g.todo { TodoDelete(i) } else { ClipDelete(i) });
-            draw_delete(surf, r, s, tokens.fg, hover);
         }
     }
     surf.set_clip(g.body);

@@ -77,11 +77,15 @@ impl Cache {
         let s = plan.pose.scale;
         // Masks are fixed at the current font/DPI, not re-laid out as the card grows.
         let (w, h) = (48.0 * s, 20.0 * s);
+        let compact = plan.tabs.iter().any(|(_, r)| r.right - r.left < 35.0 * s);
         let draw = |(module, area): (ActiveModule, RectF)| -> Result<()> {
             let (index, label) = match module {
                 ActiveModule::Music => (0, "音乐"),
                 ActiveModule::Todo => (1, "待办"),
+                ActiveModule::Clipboard if compact => (6, "剪贴"),
+                ActiveModule::Shelf if compact => (7, "暂存"),
                 ActiveModule::Clipboard => (2, "剪贴板"),
+                ActiveModule::Shelf => (5, "暂存架"),
                 ActiveModule::Quota => (3, "额度"),
                 ActiveModule::Notifications => (4, "通知"),
             };
@@ -194,6 +198,18 @@ impl Cache {
             surf.draw_card_plate(plate, (g.r_top * s, radius), c.bg_alpha, tokens, c.surface_style);
         }
 
+        if view.drop_hover && mini_plate.is_none() {
+            let rim = plate.inset(s);
+            let radius = (radius - s).max(0.);
+            if island_top {
+                let split = ((plate.top + plate.bottom) * 0.5).round();
+                surf.set_clip(RectF { bottom: split, ..plate });
+                surf.stroke_rounded_rect_width(rim, 0., tokens.ac, 0.95, 2. * s);
+                surf.set_clip(RectF { top: split, ..plate });
+            }
+            surf.stroke_rounded_rect_width(rim, radius, tokens.ac, 0.95, 2. * s);
+            surf.set_clip(plate);
+        }
         // Keep the glass shadow inside the lower rim: no extra hit area or
         // pixels outside the single plate when the card shrinks at an edge.
         if c.bg_alpha != 0 && ae > 0.001 {
@@ -287,7 +303,8 @@ impl Cache {
                 Body::Notifications(layout) => {
                     self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, layout, ae)?;
                 }
-                Body::List(layout) => modules::draw_list(surf, c, tokens, fonts, write, s, a, view, layout, ae)?,
+                Body::List(layout) => modules::draw_list(surf, c, tokens, fonts, write, s, a, view, layout, ae,
+                    &mut self.shelf_icons)?,
                 Body::DeepMusic(layout) => {
                     surf.set_opacity(ae * detail);
                     self.draw_deep_music(surf, c, tokens, media, fonts, s, a, layout, write, include_dynamic)?;

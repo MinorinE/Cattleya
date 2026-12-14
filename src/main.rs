@@ -18,6 +18,7 @@ mod quota;
 mod render;
 mod runtime;
 mod settings;
+mod shelf;
 mod smtc;
 mod todo;
 mod updater;
@@ -43,6 +44,7 @@ use runtime::{
 use windows::core::{w, Error, Result};
 use windows::Win32::Foundation::{HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, RECT, WPARAM};
 use windows::Win32::Graphics::Gdi::HBRUSH;
+use windows::Win32::System::Ole::{OleInitialize, OleUninitialize, RegisterDragDrop, RevokeDragDrop};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::UI::HiDpi::{
     GetDpiForWindow, SetProcessDpiAwarenessContext, DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2,
@@ -174,15 +176,17 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
 
     let mut style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     if config.click_through { style |= WS_EX_TRANSPARENT; }
-    let result = CreateWindowExW(
-        style, class_name, w!("Cattleya"), WS_POPUP,
-        config.x, config.y, config.width, config.height, None, None, instance, None,
-    ).and_then(|hwnd| {
-        let result = show_and_dispatch(hwnd, &config, backup);
-        if IsWindow(hwnd).as_bool() {
-            DestroyWindow(hwnd)?;
-        }
+    let result = OleInitialize(None).and_then(|()| {
+        let result = CreateWindowExW(
+            style, class_name, w!("Cattleya"), WS_POPUP,
+            config.x, config.y, config.width, config.height, None, None, instance, None,
+        ).and_then(|hwnd| {
+            let result = show_and_dispatch(hwnd, &config, backup);
+            if IsWindow(hwnd).as_bool() { destroy_main(hwnd)?; }
+            result
+        });
         RENDERER.with(|slot| slot.borrow_mut().take());
+        OleUninitialize();
         result
     });
     UnregisterClassW(class_name, instance)?;
@@ -201,6 +205,10 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config, backup: Option<
     position(hwnd,config,true)?;
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
+    match RegisterDragDrop(hwnd, &shelf::target(hwnd)) {
+        Ok(()) => shelf::REGISTERED.set(Some(hwnd)),
+        Err(err) => log(format_args!("WARN RegisterDragDrop: {err}")),
+    }
     warn("configure modules", apply_modules(hwnd, config));
     let _hooks = desktop::install_event_hooks();
     apply_topmost(hwnd, config.always_on_top)?;
@@ -230,6 +238,13 @@ unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config, backup: Option<
     });
     runtime::after_dispatch();
     result
+}
+
+unsafe fn destroy_main(hwnd: HWND) -> Result<()> {
+    if shelf::REGISTERED.take() == Some(hwnd) {
+        warn("revoke shelf", RevokeDragDrop(hwnd));
+    }
+    DestroyWindow(hwnd)
 }
 
 fn warn(operation: &str, result: Result<()>) {
@@ -553,9 +568,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         notifications::icons::READY => {
-            if interaction::shown_page().0 == ActiveModule::Notifications && MORPH.get() > 0.0
+            if matches!(interaction::shown_page().0, ActiveModule::Notifications | ActiveModule::Shelf) && MORPH.get() > 0.0
                 && !FULLSCREEN_HIDDEN.get() && !notice::active() {
-                warn("notification icons", redraw(hwnd));
+                warn("module icons", redraw(hwnd));
             }
             return LRESULT(0);
         }
@@ -633,6 +648,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             stop_lyrics();
             stop_quota();
             CLIPBOARD.take();
+            shelf::ROWS.take();
+            interaction::DROP_HOVER.set(false);
             TODOS.take();
             finish_resize(hwnd);
             interaction::discard_pointer(hwnd);
@@ -647,7 +664,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
     };
     if updater::installing() { return LRESULT(0); }
     log(format_args!("Close requested: WM_CLOSE"));
-    if let Err(error) = DestroyWindow(hwnd) {
+    if let Err(error) = destroy_main(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));
     }
     LRESULT(0)

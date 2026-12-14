@@ -247,14 +247,12 @@ pub(super) fn module_tabs(c: &Config, card: RECT, s: f32) -> impl Iterator<Item 
     let count = modules.clone().count().max(1) as f32;
     let gap = 2.0 * s;
     let w = (card.right - card.left) as f32;
-    // At minimum width the three-character clipboard label needs more space.
-    let extra = if count == 5.0 { 8.0 * s } else { 0.0 };
-    let pitch = ((w - 24.0 * s + gap - extra) / count).min(58.0 * s);
-    let mut x = card.left as f32 + (w - pitch * count - extra + gap) * 0.5;
+    let pitch = ((w - 24.0 * s + gap) / count).min(58.0 * s);
+    let mut x = card.left as f32 + (w - pitch * count + gap) * 0.5;
     let top = card.top as f32 + 6.0 * s;
     modules.map(move |module| {
         let left = x;
-        x += pitch + if module == ActiveModule::Clipboard { extra } else { 0.0 };
+        x += pitch;
         (module, rect(left, top, x - gap, top + 22.0 * s))
     })
 }
@@ -468,7 +466,7 @@ mod tests {
             (false, true, true, vec![Music, Clipboard, Quota]), (true, true, true, vec![Music, Todo, Clipboard, Quota]),
         ] {
             for dock_mode in DockMode::ALL {
-                let c = Config { dock_mode, enable_todo, enable_clipboard, enable_quota, width: MIN_WIDTH,
+                let c = Config { dock_mode, enable_todo, enable_clipboard, enable_quota, enable_shelf: false, width: MIN_WIDTH,
                     corner_radius: MAX_CORNER_RADIUS, ..Default::default() };
                 let s = effective_scale(&c, 120);
                 let l2 = card_rect(&c, 1.0, s);
@@ -498,20 +496,21 @@ mod tests {
     }
 
     #[test]
-    fn notification_tab_is_last_and_clickable_with_every_subset() {
+    fn six_tabs_fit_default_and_minimum_width_and_share_hit_bounds() {
         use ActiveModule::*;
-        for bits in 0..8 {
-            let c = Config { enable_notifications: true, enable_quota: bits & 4 != 0,
+        for bits in 0..16 {
+            let c = Config { enable_shelf: bits & 8 != 0, enable_notifications: true, enable_quota: bits & 4 != 0,
                 enable_todo: bits & 1 != 0, enable_clipboard: bits & 2 != 0, width: MIN_WIDTH,
                 ..Default::default() };
             let s = effective_scale(&c, 120);
-            let expected: Vec<_> = [Music, Todo, Clipboard, Quota, Notifications].into_iter()
+            let expected: Vec<_> = [Music, Todo, Clipboard, Quota, Notifications, Shelf].into_iter()
                 .filter(|m| m.enabled(&c)).collect();
             for depth in [0.0, 1.0] {
                 let card = card_rect_at(&c, 1.0, depth, s);
                 let tabs: Vec<_> = module_tabs(&c, card, s).collect();
                 assert_eq!(tabs.iter().map(|(m, _)| *m).collect::<Vec<_>>(), expected);
                 for (module, area) in tabs {
+                    assert!(area.right - area.left >= 23.0 * s);
                     let x = ((area.left + area.right) * 0.5) as i32;
                     let y = ((area.top + area.bottom) * 0.5) as i32;
                     assert!(matches!(plan(&c, 120, 1.0, depth, Music).control(x, y),
@@ -519,6 +518,11 @@ mod tests {
                 }
             }
         }
+        let c = Config { enable_todo: true, enable_clipboard: true, enable_quota: true,
+            enable_notifications: true, ..Default::default() };
+        let card = plan(&c, 96, 1., 0., Shelf);
+        assert_eq!(card.tabs.len(), 6);
+        assert!(card.tabs.iter().all(|(_, r)| r.right - r.left >= 48.));
     }
 
     #[test]
@@ -646,7 +650,7 @@ mod tests {
     #[test]
     fn strip_centers_its_visible_capsule_independently_of_the_clear_canvas() {
         for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
-            let c = Config { dock_mode: DockMode::Strip, card_style, corner_radius: 0.0, ..Default::default() };
+            let c = Config { dock_mode: DockMode::Strip, card_style, enable_shelf: false, corner_radius: 0.0, ..Default::default() };
             for s in [0.75, 1.0, 1.125, 1.6, 2.4] {
                 let r = card_rect(&c, 0.0, s);
                 let canvas = physical_size(&c, s);
@@ -701,7 +705,7 @@ mod tests {
     #[test]
     fn narrow_transport_controls_are_separate_and_clear_the_cover() {
         for width in [MIN_WIDTH, 208, 280, 336] {
-            let c = Config { width, ..Default::default() };
+            let c = Config { width, enable_shelf: false, ..Default::default() };
             let size = scaled_size(expanded_size(&c), 1.0);
             let mut previous_right = 84.0;
             for (_, (button, r)) in buttons(size, 1.0, c.corner_radius) {
@@ -739,7 +743,7 @@ mod tests {
             for dpi in [96, 120, 144] {
                 for card_scale in [0.75, 1.0, 1.6] {
                     for island_scale in [0.75, 1.0, 1.25] {
-                        let c = Config { dock_mode: mode, card_style: CardStyle::Portrait, island_width: 300,
+                        let c = Config { dock_mode: mode, card_style: CardStyle::Portrait, island_width: 300, enable_shelf: false,
                             card_scale, island_scale, ..Config::default() };
                         let s = effective_scale(&c, dpi);
                         let z = island_effective_scale(&c, dpi);
@@ -758,7 +762,7 @@ mod tests {
 
     #[test]
     fn short_taskbar_caps_only_the_folded_island() {
-        let c = Config { dock_mode: DockMode::Island, card_scale: 1.6, island_scale: 1.25, ..Config::default() };
+        let c = Config { dock_mode: DockMode::Island, card_scale: 1.6, enable_shelf: false, island_scale: 1.25, ..Config::default() };
         let old = TASKBAR_HEIGHT.replace(30);
         let s = effective_scale(&c, 144);
         let folded = card_rect(&c, 0.0, s);
@@ -770,7 +774,7 @@ mod tests {
 
     #[test]
     fn right_controls_clear_the_largest_outer_arc() {
-        let c = Config { dock_mode: DockMode::Floating, card_style: CardStyle::Horizontal,
+        let c = Config { dock_mode: DockMode::Floating, card_style: CardStyle::Horizontal, enable_shelf: false,
             corner_radius: MAX_CORNER_RADIUS, ..Config::default() };
         for dpi in [96, 120, 144] {
             let s = effective_scale(&c, dpi);

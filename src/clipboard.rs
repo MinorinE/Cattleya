@@ -35,7 +35,7 @@ extern "system" {
 
 #[link(name = "kernel32")]
 extern "system" {
-    fn GlobalSize(data: HGLOBAL) -> usize;
+    pub(crate) fn GlobalSize(data: HGLOBAL) -> usize;
     fn GlobalLock(data: HGLOBAL) -> *mut u16;
     fn GlobalUnlock(data: HGLOBAL) -> BOOL;
     fn GlobalAlloc(flags: u32, bytes: usize) -> HGLOBAL;
@@ -227,13 +227,13 @@ impl Drop for Open {
     }
 }
 
-struct Locked {
+pub(crate) struct Locked {
     handle: HGLOBAL,
-    ptr: *mut u16,
+    pub(crate) ptr: *mut u16,
 }
 
 impl Locked {
-    fn acquire(handle: HGLOBAL) -> Option<Self> {
+    pub(crate) fn acquire(handle: HGLOBAL) -> Option<Self> {
         let ptr = unsafe { GlobalLock(handle) };
         if ptr.is_null() { return None; }
         Some(Self { handle, ptr })
@@ -246,7 +246,18 @@ impl Drop for Locked {
     }
 }
 
-struct Allocation(HGLOBAL);
+pub(crate) struct Allocation(pub(crate) HGLOBAL);
+
+impl Allocation {
+    pub(crate) fn copy(bytes: &[u8]) -> Option<Self> {
+        let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) };
+        if data.is_invalid() { return None; }
+        let owned = Self(data);
+        let locked = Locked::acquire(data)?;
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.ptr.cast(), bytes.len()); }
+        Some(owned)
+    }
+}
 
 impl Drop for Allocation {
     fn drop(&mut self) {
@@ -301,18 +312,12 @@ fn decode_text(words: impl IntoIterator<Item = u16>) -> Option<String> {
     None // Missing terminator or oversized text: never save a partial copy.
 }
 
-fn write_clipboard(hwnd: HWND, format: u32, bytes: &[u8]) -> Option<u32> {
+pub(crate) fn write_clipboard(hwnd: HWND, format: u32, bytes: &[u8]) -> Option<u32> {
     // Allocate and fill first: an allocation/lock failure must not empty the clipboard.
-    let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) };
-    if data.is_invalid() { return None; }
-    let owned = Allocation(data);
-    {
-        let locked = Locked::acquire(data)?;
-        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.ptr.cast(), bytes.len()); }
-    }
+    let owned = Allocation::copy(bytes)?;
     let _open = Open::acquire(hwnd)?;
     if !unsafe { EmptyClipboard() }.as_bool() { return None; }
-    if unsafe { SetClipboardData(format, data) }.is_invalid() { return None; }
+    if unsafe { SetClipboardData(format, owned.0) }.is_invalid() { return None; }
     forget(owned); // Only a successful SetClipboardData transfers the HGLOBAL.
     Some(unsafe { GetClipboardSequenceNumber() })
 }

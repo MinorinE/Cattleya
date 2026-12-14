@@ -17,6 +17,7 @@ use super::{is_dragging, pointer_busy, DEEP, DEEP_T, LIST, MODULE, MORPH};
 pub(super) struct ListState {
     pub(super) revision: u64,
     todo: Option<RowAnchor>,
+    pub(super) shelf: Option<RowAnchor>,
     clipboard: Option<RowAnchor>,
     quota: Option<RowAnchor>,
     notifications: Option<RowAnchor>,
@@ -31,6 +32,7 @@ impl ListState {
     fn anchor(&self, module: ActiveModule) -> Option<RowAnchor> {
         match module {
             ActiveModule::Todo => self.todo,
+            ActiveModule::Shelf => self.shelf,
             ActiveModule::Clipboard => self.clipboard,
             ActiveModule::Quota => self.quota,
             ActiveModule::Notifications => self.notifications,
@@ -41,6 +43,7 @@ impl ListState {
     fn remember(&mut self, module: ActiveModule, row: Option<RowAnchor>) {
         match module {
             ActiveModule::Todo => self.todo = row,
+            ActiveModule::Shelf => self.shelf = row,
             ActiveModule::Clipboard => self.clipboard = row,
             ActiveModule::Quota => self.quota = row,
             ActiveModule::Notifications => self.notifications = row,
@@ -93,6 +96,7 @@ impl ListState {
 // borrow across DirectWrite, Win32 window messages or clipboard callbacks.
 pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let module = MODULE.get();
+    let shelf = (module == ActiveModule::Shelf).then(|| crate::shelf::ROWS.with(|s| s.borrow().clone()));
     let todos = if module == ActiveModule::Todo {
         TODOS.with(|slot| slot.borrow().as_ref().map(TodoStore::snapshot))
     } else { None };
@@ -107,6 +111,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     } else { None };
     let state = LIST.get();
     draw(ModuleView {
+        shelf: shelf.as_deref().map(Vec::as_slice).unwrap_or_default(), drop_hover: false,
         notifications: notifications.as_deref(),
         notification_badge: None, activity: None, peek: false,
         quota: quota.as_deref(),
@@ -120,7 +125,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
 
 pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T) -> Option<T> {
     let (module, peek) = super::shown_page();
-    if crate::notice::active() || crate::FULLSCREEN_HIDDEN.get()
+    if super::DROP_HOVER.get() || crate::notice::active() || crate::FULLSCREEN_HIDDEN.get()
         || !IsWindowVisible(hwnd).as_bool() || is_dragging() || super::settling()
         || super::RESIZING.get().is_some() || MORPH.get() < 0.90 {
         return None;
@@ -189,7 +194,7 @@ pub(crate) fn list_changed(reset: bool) {
     let module = MODULE.get();
     let mut next = ListState {
         todo: previous.todo, clipboard: previous.clipboard, quota: previous.quota,
-        notifications: previous.notifications,
+        notifications: previous.notifications, shelf: previous.shelf,
         revision: previous.revision.wrapping_add(1),
         scroll: if reset { 0 } else { previous.scroll },
         ..Default::default()
@@ -204,6 +209,7 @@ pub(crate) fn release_disabled(c: &config::Config) {
     let mut state = LIST.get();
     if !c.enable_todo { state.todo = None; }
     if !c.enable_quota { state.quota = None; }
+    if !c.enable_shelf { state.shelf = None; }
     if !c.enable_clipboard { state.clipboard = None; }
     if !c.enable_notifications { state.notifications = None; }
     LIST.set(state);
@@ -254,15 +260,23 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         TodoToggle(i) => todo_change(|todos| todos.toggle(i)),
         TodoDelete(i) => todo_change(|todos| todos.remove(i)),
         TodoClearCompleted => todo_change(TodoStore::clear_completed),
-        ClipCopy(i) => {
+        ClipCopy(i) | ShelfCopy(i) => {
             let revision = LIST.get().revision;
-            let ok = CLIPBOARD.with(|slot| ClipboardStore::copy(slot, i));
+            let ok = if matches!(hit, ShelfCopy(_)) {
+                let Some(hwnd) = crate::MAIN_HWND.get() else { return false };
+                let bytes = crate::shelf::ROWS.with(|slot| slot.borrow().get(i).map(|r| r.item.unicode()));
+                let cf = windows::Win32::System::Ole::CF_UNICODETEXT;
+                bytes.is_some_and(|b| crate::clipboard::write_clipboard(hwnd, cf.0.into(), &b).is_some())
+            } else { CLIPBOARD.with(|slot| ClipboardStore::copy(slot, i)) };
             let mut state = LIST.get();
             if state.revision != revision { return false; }
             let repaint = state.copy_result(i, ok, Instant::now());
             LIST.set(state);
             return repaint;
         }
+        ShelfDelete(i) => crate::shelf::ROWS.with(|slot| slot.borrow().get(i).map(|r| r.id))
+            .is_some_and(crate::shelf::remove),
+        ShelfClear => !crate::shelf::ROWS.take().is_empty(),
         ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),

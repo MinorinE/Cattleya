@@ -15,6 +15,7 @@ impl ModuleView<'_> {
     pub(crate) fn row(self, module: ActiveModule, index: usize) -> Option<RowAnchor> {
         let id = match module {
             ActiveModule::Todo => self.todos.get(index)?.id,
+            ActiveModule::Shelf => self.shelf.get(index)?.id,
             ActiveModule::Clipboard => self.clips.get(index)?.id,
             ActiveModule::Quota => self.quota?.rows.get(index)?.id,
             ActiveModule::Notifications => self.notifications?.rows.get(index)?.id,
@@ -26,6 +27,7 @@ impl ModuleView<'_> {
     pub(crate) fn resolved_anchor(self, module: ActiveModule) -> Option<RowAnchor> {
         let total = match module {
             ActiveModule::Todo => self.todos.len(),
+            ActiveModule::Shelf => self.shelf.len(),
             ActiveModule::Clipboard => self.clips.len(),
             ActiveModule::Quota => self.quota?.rows.len(),
             ActiveModule::Notifications => self.notifications?.rows.len(),
@@ -75,6 +77,7 @@ impl CardAction {
                 NotificationHit::ClearOne(id) => n.rows.iter().any(|r| r.id == id),
                 NotificationHit::Activate(id) => n.rows.iter().any(|r| r.id == id && r.target.is_some()),
             }),
+            ShelfClear => !view.shelf.is_empty(),
             TodoInput => true,
             TodoClearCompleted => view.todos.last().is_some_and(|r| r.done),
             ClipClearUnpinned => view.clips.last().is_some_and(|r| !r.pinned),
@@ -120,7 +123,7 @@ impl CardManifest {
         let body = match module {
             Music if depth >= 0.5 => Body::DeepMusic(MusicLayout::for_card(c, bounds, s)),
             Music => Body::Music(CompactMusic::new(c, &slot, s)),
-            Todo | Clipboard => Body::List(ModuleLayout::for_card(c, bounds, s, morph, depth, module, view)),
+            Todo | Clipboard | Shelf => Body::List(ModuleLayout::for_card(c, bounds, s, morph, depth, module, view)),
             Quota => Body::Quota(QuotaLayout::for_card(c, bounds, s, morph, depth, view)),
             Notifications => Body::Notifications(NotificationLayout::for_card(c, bounds, s, morph, depth, view)),
         };
@@ -206,7 +209,8 @@ impl CardManifest {
             Body::List(g) => {
                 let hit = g.hit_test(x, y)?;
                 let object = match hit {
-                    TodoToggle(i) | TodoDelete(i) | ClipCopy(i) | ClipPin(i) | ClipDelete(i) =>
+                    TodoToggle(i) | TodoDelete(i) | ClipCopy(i) | ClipPin(i) | ClipDelete(i)
+                    | ShelfCopy(i) | ShelfDelete(i) =>
                         Some(g.rows[i - g.first].object),
                     _ => None,
                 };

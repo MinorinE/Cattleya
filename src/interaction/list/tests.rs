@@ -15,10 +15,11 @@ fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
     use ActiveModule::*;
     let mut state = ListState::default();
     let mut c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
-    for (current, next) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Music)] {
+    for (current, next) in [(Music, Todo), (Todo, Clipboard), (Clipboard, Shelf), (Shelf, Music)] {
         assert_eq!(page(&mut state, &c, current, -120), Some(next));
         assert_eq!(page(&mut state, &c, next, 120), Some(current));
     }
+    c.enable_shelf = false;
     c.enable_todo = false;
     assert_eq!(page(&mut state, &c, Music, -120), Some(Clipboard));
     assert_eq!(page(&mut state, &c, Clipboard, -120), Some(Music));
@@ -38,7 +39,7 @@ fn wheel_cycles_enabled_pages_in_both_directions_without_skipping() {
 fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
     use ActiveModule::*;
     use WheelRegion::*;
-    let mut c = config::Config { enable_quota: true, ..Default::default() };
+    let mut c = config::Config { enable_quota: true, enable_shelf: false, ..Default::default() };
     let mut state = ListState::default();
     assert_eq!(page(&mut state, &c, Music, -120), Some(Quota));
     assert_eq!(page(&mut state, &c, Quota, -120), Some(Music));
@@ -67,7 +68,7 @@ fn quota_follows_enabled_pages_and_only_its_deep_viewport_scrolls() {
 fn notification_wheel_respects_enabled_order_and_deep_content_bounds() {
     use ActiveModule::*;
     use WheelRegion::*;
-    let mut c = config::Config { enable_notifications: true, ..Default::default() };
+    let mut c = config::Config { enable_notifications: true, enable_shelf: false, ..Default::default() };
     let mut state = ListState::default();
     assert_eq!(page(&mut state, &c, Music, -120), Some(Notifications));
     assert_eq!(page(&mut state, &c, Notifications, -120), Some(Music));
@@ -150,7 +151,7 @@ fn compact_pages_everywhere_but_deep_list_headers_only_page_over_tabs() {
     use WheelRegion::*;
     for module in [ActiveModule::Todo, ActiveModule::Clipboard] {
         let c = config::Config { enable_todo: module == ActiveModule::Todo,
-            enable_clipboard: module == ActiveModule::Clipboard, ..Default::default() };
+            enable_clipboard: module == ActiveModule::Clipboard, enable_shelf: false, ..Default::default() };
         for depth in [0.0, 1.0] {
             for s in [0.75, 1.0, 1.5] {
                 let card = plan(&c, module, s, depth, ModuleView::default());
@@ -227,7 +228,7 @@ fn inline_input_lives_only_on_a_stationary_deep_todo_card() {
 #[test]
 fn switching_enabled_modules_keeps_depth_and_disabling_restores_music() {
     use ActiveModule::*;
-    CONFIG.with(|slot| slot.borrow_mut().enable_clipboard = true);
+    CONFIG.set(config::Config { enable_clipboard: true, enable_shelf: false, ..Default::default() });
     for deep in [false, true] {
         DEEP.set(deep);
         for requested in [Clipboard, Music, Clipboard] {
@@ -302,6 +303,44 @@ fn find_hit(card: &CardManifest, hit: ModuleHit) -> Option<(i32, i32)> {
         }
     }
     None
+}
+
+#[test]
+fn shelf_actions_follow_manifest_identity_and_release_snapshots() {
+    use crate::shelf::{Item, Row, ROWS};
+    use ModuleHit::*;
+    let c = config::Config::default();
+    CONFIG.set(c.clone());
+    MODULE.set(ActiveModule::Shelf);
+    let rows: Vec<_> = (1..=30).map(|id| Row { id, item: Item::Text(format!("row {id}")) }).collect();
+    ROWS.set(rows.into());
+    let mut state = ListState::default();
+    assert_eq!(page(&mut state, &c, ActiveModule::Music, -120), Some(ActiveModule::Shelf));
+    for depth in [0., 1.] {
+        with_module_view(|view| {
+            let card = plan(&c, ActiveModule::Shelf, 1., depth, view);
+            assert!(card.scroll().1 > 0);
+            for hit in [ShelfCopy(0), ShelfDelete(0), ShelfClear] {
+                let Some((x, y)) = find_hit(&card, hit) else { panic!("{hit:?}") };
+                let Some(action) = card.action(x, y) else { panic!("action") };
+                assert!(action.live(view));
+                assert!(!action.live(ModuleView { shelf: &[], ..view }));
+                assert_eq!(action.object.map(|o| o.id), (hit != ShelfClear).then_some(1));
+                if hit == ShelfCopy(0) {
+                    assert_eq!(card.wheel(&c, x, y), Some(if depth == 0. { WheelRegion::Pages } else { WheelRegion::List }));
+                }
+            }
+        });
+    }
+    with_module_view(|v| {
+        assert!(apply_list_action(ShelfDelete(0)));
+        assert!(!crate::shelf::remove(v.shelf[0].id));
+        assert_eq!(v.shelf.len(), 30);
+        assert_eq!(with_module_view(|view| view.shelf[0].id), 2);
+    });
+    assert!(apply_list_action(ShelfClear));
+    assert!(!apply_list_action(ShelfClear));
+    assert!(with_module_view(|v| v.shelf.is_empty()));
 }
 
 #[test]

@@ -173,13 +173,14 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     if resize_strip { begin_switch(hwnd); }
     let (changed, closing, lyrics_changed, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
-        let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
+        let flags = |v: &config::Config| (v.enable_shelf, v.enable_todo, v.enable_clipboard, v.clipboard_limit,
             v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics);
         let notification_options = |v: &config::Config|
             (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
         let reset_notifications = notification_options(&shown) != notification_options(c);
         let changed = flags(&shown) != flags(c) || reset_notifications;
         let closing = (shown.enable_notifications && reset_notifications)
+            || (shown.enable_shelf && !c.enable_shelf)
             || (shown.enable_todo && !c.enable_todo)
             || (shown.enable_clipboard && !c.enable_clipboard)
             || (shown.enable_quota && !c.enable_quota)
@@ -190,6 +191,10 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         (changed, closing, lyrics_changed, reset_notifications)
     });
     interaction::release_disabled(c);
+    if !c.enable_shelf {
+        crate::shelf::ROWS.take();
+        interaction::DROP_HOVER.set(false);
+    }
     if !c.enable_todo { crate::inline_edit::hide(); }
     if reset_notifications || !c.enable_notifications { stop_notifications(); }
     if closing { try_update_renderer(render::Renderer::release_modules); }

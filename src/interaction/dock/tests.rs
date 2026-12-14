@@ -3,6 +3,41 @@ use super::super::placement::island_axis;
 use windows::Win32::Graphics::Gdi::MONITORINFO;
 
 #[test]
+fn shelf_drag_borrows_folded_docks_and_commits_only_on_drop() {
+    use super::super::MODULE;
+    for dock_mode in [DockMode::Island, DockMode::IslandTop, DockMode::Strip] {
+        let c = config::Config { dock_mode, enable_clipboard: true, ..Default::default() };
+        CONFIG.set(c.clone());
+        MODULE.set(ActiveModule::Clipboard);
+        MORPH.set(0.);
+        reset_dock();
+        assert!(shelf_hover(true, false));
+        assert!(!shelf_hover(true, false));
+        assert_eq!(shown_page(), (ActiveModule::Shelf, false));
+        assert_eq!(held_level(), Some(true));
+        assert!(shelf_hover(false, false));
+        assert_eq!(shown_page(), (ActiveModule::Clipboard, false));
+        assert_eq!(held_level(), None);
+        DOCK.with(|s| {
+            let mut dock = s.borrow_mut();
+            assert_eq!(dock.advance(&c, true, 1., Instant::now()), (false, None));
+            assert_eq!(dock.advance(&c, false, 0., Instant::now()), (false, None));
+        });
+        DEEP.set(true);
+        assert!(shelf_hover(true, false));
+        assert!(shelf_hover(false, false));
+        assert_eq!(held_level(), Some(true));
+        assert_eq!(MODULE.get(), ActiveModule::Clipboard);
+        DEEP.set(false);
+        assert!(shelf_hover(true, false));
+        assert!(shelf_hover(false, true));
+        assert!(!DROP_HOVER.get());
+        assert_eq!(MODULE.get(), ActiveModule::Shelf);
+        assert!(DOCK.with(|slot| slot.borrow_mut().advance(&c, true, 1., Instant::now()).0));
+    }
+}
+
+#[test]
 fn folded_body_capture_keeps_every_dock_until_release() {
     use DockMode::*;
     let work = RECT { left: 0, top: 0, right: 1920, bottom: 1000 };

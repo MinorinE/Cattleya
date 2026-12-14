@@ -677,9 +677,9 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let (locked, topmost, hide, todo, clipboard) = CONFIG.with(|slot| {
+    let (locked, topmost, hide, todo, clipboard, shelf) = CONFIG.with(|slot| {
         let c = slot.borrow();
-        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard)
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard, c.enable_shelf)
     });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
@@ -692,6 +692,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
         AppendMenuW(popup, state, 30, label)?;
         if todo { AppendMenuW(popup, MF_STRING, 8, w!("待办清单"))?; }
         if clipboard { AppendMenuW(popup, MF_STRING, 9, w!("剪贴板历史"))?; }
+        if shelf { AppendMenuW(popup, MF_STRING, 31, w!("暂存架 / Shelf"))?; }
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         let (mode, style) = CONFIG.with(|slot| {
             let c = slot.borrow();
@@ -731,6 +732,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
+        31 => open_module(hwnd, ActiveModule::Shelf)?,
         30 => crate::updater::check(hwnd),
         id @ (8 | 9) => {
             let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };
@@ -794,7 +796,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             settings::sync_external();
             sync_fullscreen(hwnd)?;
         }
-        3 if !crate::updater::installing() => DestroyWindow(hwnd)?,
+        3 if !crate::updater::installing() => crate::destroy_main(hwnd)?,
         _ => (),
     }
     Ok(())

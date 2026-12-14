@@ -243,7 +243,7 @@ pub(crate) unsafe fn ready(hwnd: HWND) {
             }
         }
         Ok(Outcome::Checked(None)) => { show(&format!("当前 {}，没有更新的稳定版。", TAG), MB_ICONINFORMATION); }
-        Ok(Outcome::Restart) => { let _ = DestroyWindow(hwnd); }
+        Ok(Outcome::Restart) => { let _ = crate::destroy_main(hwnd); }
         Err(err) => {
             show(&format!("更新未完成：{err}。\n请检查网络或目录写入权限，必要时保留原程序备份。"), MB_ICONWARNING);
         }

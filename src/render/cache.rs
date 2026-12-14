@@ -15,36 +15,56 @@ use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
-use crate::notifications::{icons, Entry, Target};
+use crate::notifications::{icons, Target};
+#[cfg(test)]
+use crate::notifications::Entry;
 use std::sync::{mpsc, Arc, Weak};
 use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, UI::WindowsAndMessaging::PostMessageW};
 
 const ICON_LIMIT: usize = 16;
-type AppIcon = (Target, Option<super::Image>);
+type Icon<K> = (K, Option<super::Image>);
 
-#[derive(Default)]
-pub(super) struct IconCache {
-    entries: Vec<AppIcon>, // None also caches an unsuccessful query.
-    pending: Option<mpsc::Receiver<AppIcon>>,
-    // Keep the busy flag across release: a Shell call cannot be interrupted.
-    worker: Option<Weak<mpsc::Sender<AppIcon>>>,
+pub(super) trait IconKey: Clone + Send + 'static {
+    const SAME: fn(&Self, &Self) -> bool;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image>;
 }
 
-impl IconCache {
-    pub(super) fn image(&self, target: &Target) -> Option<&super::Image> {
-        self.entries.iter().find(|(key, _)| key.same_app(target))?.1.as_ref()
+impl IconKey for Target {
+    const SAME: fn(&Self, &Self) -> bool = Self::same_app;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> = icons::extract;
+}
+
+impl IconKey for std::path::PathBuf {
+    const SAME: fn(&Self, &Self) -> bool = <Self as PartialEq>::eq;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> = icons::shelf_icon;
+}
+
+pub(super) struct IconCache<K> {
+    entries: Vec<Icon<K>>, // None also caches an unsuccessful query.
+    pending: Option<mpsc::Receiver<Icon<K>>>,
+    // Keep the busy flag across release: a Shell call cannot be interrupted.
+    worker: Option<Weak<mpsc::Sender<Icon<K>>>>,
+}
+
+impl<K> Default for IconCache<K> {
+    fn default() -> Self { Self { entries: Vec::new(), pending: None, worker: None } }
+}
+
+impl<K: IconKey> IconCache<K> {
+    pub(super) fn image(&self, target: &K) -> Option<&super::Image> {
+        self.entries.iter().find(|(key, _)| K::SAME(key, target))?.1.as_ref()
     }
 
     // Retain visible apps first. Reserve the missing slots before starting any
     // work, so even pixels waiting in the channel count toward the 64 KiB cap.
-    fn reserve(&mut self, visible: &[Entry]) -> Vec<Target> {
-        let mut jobs = Vec::<Target>::new();
-        for target in visible.iter().filter_map(|row| row.target.as_ref()).take(ICON_LIMIT) {
-            if let Some(i) = self.entries.iter().position(|(key, _)| key.same_app(target)) {
+    fn reserve<'a>(&mut self, visible: impl Iterator<Item = &'a K>) -> Vec<K> {
+        let mut jobs = Vec::<K>::new();
+        for target in visible.take(ICON_LIMIT) {
+            if let Some(i) = self.entries.iter().position(|(key, _)| K::SAME(key, target)) {
                 self.entries[i..].rotate_left(1);
-            } else if !jobs.iter().any(|key| key.same_app(target)) {
+            } else if !jobs.iter().any(|key| K::SAME(key, target)) {
                 jobs.push(target.clone());
             }
         }
@@ -52,7 +72,7 @@ impl IconCache {
         jobs
     }
 
-    fn begin(&mut self) -> Arc<mpsc::Sender<AppIcon>> {
+    fn begin(&mut self) -> Arc<mpsc::Sender<Icon<K>>> {
         let (tx, rx) = mpsc::channel();
         let tx = Arc::new(tx);
         self.worker = Some(Arc::downgrade(&tx));
@@ -74,7 +94,7 @@ impl IconCache {
         true
     }
 
-    pub(super) fn prepare(&mut self, visible: &[Entry]) {
+    pub(super) fn prepare<'a>(&mut self, visible: impl Iterator<Item = &'a K>) {
         if self.worker.is_some() { return; }
         let Some(hwnd) = crate::MAIN_HWND.get() else { return; };
         let jobs = self.reserve(visible);
@@ -87,7 +107,7 @@ impl IconCache {
             let wic: Option<IWICImagingFactory> = apartment.as_ref().and_then(|_|
                 CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok());
             for target in jobs {
-                let image = wic.as_ref().and_then(|wic| icons::extract(wic, &target));
+                let image = wic.as_ref().and_then(|wic| K::EXTRACT(wic, &target));
                 if tx.send((target, image)).is_err() { break; }
             }
             drop(wic);
@@ -124,6 +144,7 @@ struct AppearanceKey {
     progress_enabled: bool,
     enable_todo: bool,
     enable_clipboard: bool,
+    enable_shelf: bool,
     enable_quota: bool,
     enable_notifications: bool,
     notifications_wpn_db: bool,
@@ -157,6 +178,7 @@ impl AppearanceKey {
             progress_enabled: c.progress_enabled,
             enable_todo: c.enable_todo,
             enable_clipboard: c.enable_clipboard,
+            enable_shelf: c.enable_shelf,
             enable_quota: c.enable_quota,
             enable_notifications: c.enable_notifications,
             notifications_wpn_db: c.notifications_wpn_db,
@@ -183,6 +205,7 @@ pub(super) struct ListKey {
     save_failed: bool,
     hovered: Option<ModuleHit>,
     copied: Option<usize>,
+    drop_hover: bool,
 }
 
 impl ListKey {
@@ -191,6 +214,7 @@ impl ListKey {
             appearance: AppearanceKey::new(c, tokens),
             scale_bits: s.to_bits(), deep_bits: a.deep_t.to_bits(), module: a.module,
             revision: view.revision, scroll: view.scroll, hovered: view.hovered, copied: view.copied,
+            drop_hover: view.drop_hover,
             anchor: view.anchor, save_failed: view.save_failed,
             notification_revision: view.notifications.map_or(0, |n| n.revision),
             activity: view.activity.map(|(row, opened)| (row.id, opened)),
@@ -403,15 +427,29 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shelf_icons_are_bounded_and_reuse_only_matching_paths() {
+        use std::path::PathBuf;
+        let mut cache = IconCache::<PathBuf>::default();
+        let paths: Vec<_> = (0..30).map(|i| PathBuf::from(format!(r"C:\{i}\file.txt"))).collect();
+        let batch = cache.reserve(paths.iter());
+        assert_eq!(batch.len(), ICON_LIMIT);
+        cache.entries.extend(batch.into_iter().map(|path| (path, None)));
+        assert!(cache.reserve(paths[..ICON_LIMIT].iter()).is_empty());
+        assert_eq!(cache.reserve(paths[ICON_LIMIT..].iter()), paths[ICON_LIMIT..]);
+        assert_eq!(cache.entries.len(), 2 * ICON_LIMIT - paths.len());
+        cache.clear();
+        assert!(cache.entries.is_empty());
+    }
+
+    #[test]
     fn icons_share_misses_evict_oldest_and_disconnect_on_release() -> Result<()> {
         let mut r = unsafe { super::super::Renderer::new(1.)? };
         let key = |i| Target::App(format!("Editor{i}"));
-        let row = |target| Entry { target: Some(target), ..Default::default() };
         let cache = &mut r.cache.notification_icons;
         for i in 0..ICON_LIMIT { cache.entries.push((key(i), None)); }
-        let existing = row(Target::App("editor0".into()));
-        assert!(cache.reserve(&[existing.clone(), Entry::default()]).is_empty());
-        let jobs = cache.reserve(&[existing, row(key(16)), row(key(16))]);
+        let existing = Target::App("editor0".into());
+        assert!(cache.reserve(std::iter::once(&existing)).is_empty());
+        let jobs = cache.reserve([existing, key(16), key(16)].iter());
         assert_eq!(jobs, [key(16)]);
         assert_eq!(cache.entries.len(), ICON_LIMIT - 1);
         assert!(!cache.entries.iter().any(|(k, _)| *k == key(1)));
@@ -473,7 +511,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 27] = [
+        let edits: [fn(&mut Config); 28] = [
             |c| c.surface_style = crate::config::SurfaceStyle::Glass,
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
@@ -484,6 +522,7 @@ mod tests {
             |c| c.spectrum_style = crate::config::SpectrumStyle::Mirror,
             |c| c.strip_lyrics = true, |c| c.strip_spectrum = true,
             |c| c.progress_enabled = !c.progress_enabled,
+            |c| c.enable_shelf = !c.enable_shelf,
             |c| c.enable_todo = !c.enable_todo,
             |c| c.enable_clipboard = !c.enable_clipboard,
             |c| c.enable_quota = !c.enable_quota,
@@ -521,6 +560,7 @@ mod tests {
         let live = stamp(&a, view);
         assert!(stamp(&a, view) == live);
         for v in [
+            ModuleView { drop_hover: true, ..view },
             ModuleView { revision: 1, ..view },
             ModuleView { scroll: 1, ..view },
             ModuleView { hovered: Some(ModuleHit::ClipCopy(0)), ..view },

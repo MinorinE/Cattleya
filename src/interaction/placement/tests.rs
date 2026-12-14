@@ -121,7 +121,7 @@ fn snapping_from_l3_tracks_the_painted_edge_and_center_during_overlap() {
 #[test]
 fn temporary_deep_fit_returns_to_saved_l2_anchor() {
     let work = RECT { left: 0, top: 0, right: 1920, bottom: 1080 };
-    let c = config::Config { dock_mode: DockMode::Floating, x: 1584, y: 984, ..Default::default() };
+    let c = config::Config { dock_mode: DockMode::Floating, x: 1584, y: 954, ..Default::default() };
     let saved = saved_origin(&c, 96);
     for d in [0.0, 0.4, 1.0, 0.4, 0.0] {
         let p = dock_origin(&c, 1.0, work, saved, 1.0, d);

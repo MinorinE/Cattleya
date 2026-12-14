@@ -273,6 +273,8 @@ macro_rules! config_fields {
 
         "\n# 工具抽屉（剪贴板历史只保存在内存中，保留条数 10 至 100）\n"
         enable_todo: bool = false, value => (EnableTodo, "待办清单", 2, Switch, 22);
+        "# 暂存架 / Shelf：仅在内存中保留最近 30 条文件路径或文本\n"
+        enable_shelf: bool = true, value => (EnableShelf, "暂存架 / Shelf", 2, Switch, 62);
         enable_clipboard: bool = false, value => (EnableClipboard, "剪贴板历史", 2, Switch, 23);
         clipboard_limit: u32 = 30, (limit, MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT)
             => (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.), 24);
@@ -474,12 +476,13 @@ impl Config {
         self.dock_mode == DockMode::Strip && self.spectrum_enabled && self.strip_spectrum
     }
     pub(crate) fn toolbox_enabled(&self) -> bool {
-        self.enable_todo || self.enable_clipboard || self.enable_quota || self.enable_notifications
+        self.enable_todo || self.enable_clipboard || self.enable_shelf || self.enable_quota || self.enable_notifications
     }
 
     pub(crate) fn copy_modules_from(&mut self, other: &Self) {
         self.enable_todo = other.enable_todo;
         self.enable_clipboard = other.enable_clipboard;
+        self.enable_shelf = other.enable_shelf;
         self.clipboard_limit = other.clipboard_limit;
         self.enable_quota = other.enable_quota;
         self.enable_notifications = other.enable_notifications;
@@ -699,7 +702,9 @@ mod tests {
     fn ini_round_trips_defaults_modules_themes_and_modes() {
         for original in ["", Config::template().as_str(), "# legacy\r\nx=10"] {
             let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
-            assert!(!c.toolbox_enabled() && !c.enable_lyrics && c.netease_log_progress && c.netease_cdp_port == 0);
+            assert!(c.enable_shelf && c.toolbox_enabled() && !c.enable_lyrics && c.netease_log_progress && c.netease_cdp_port == 0);
+            c.enable_shelf = false;
+            assert!(!c.toolbox_enabled());
             c.enable_todo = true;
             c.enable_clipboard = true;
             c.clipboard_limit = 53;
@@ -776,7 +781,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 67);
+        assert_eq!(keys(&template).len(), 68);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

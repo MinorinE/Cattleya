@@ -129,6 +129,10 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             let frame = if let Some((a, snapshot, index)) = &notice {
                 renderer.paint(hwnd, &config, dpi, shown, None, show_main || a.until.is_none(),
                     false, render::ActiveModule::Notifications, a.view(snapshot, *index), None, None)
+            } else if interaction::DROP_HOVER.get() {
+                let rows = crate::shelf::ROWS.with(|slot| slot.borrow().clone());
+                let view = render::ModuleView { shelf: &rows, drop_hover: true, ..Default::default() };
+                renderer.paint(hwnd, &config, dpi, shown, caption, show_main, DEEP.get(), module, view, None, None)
             } else {
                 interaction::with_module_view(|view| renderer.paint(hwnd, &config, dpi, shown, caption,
                     show_main, DEEP.get(), module, render::ModuleView { peek, ..view },
@@ -513,7 +517,7 @@ mod tests {
     #[test]
     fn closing_notifications_drops_the_snapshot_badge_and_expanded_canvas_requirement() {
         use render::ActiveModule::{Music, Notifications};
-        let mut c = config::Config { enable_notifications: true, ..Default::default() };
+        let mut c = config::Config { enable_notifications: true, enable_shelf: false, ..Default::default() };
         for _ in 0..3 {
             c.enable_notifications = true;
             CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
@@ -539,7 +543,7 @@ mod tests {
     #[test]
     fn quota_snapshots_are_event_only_and_detach_when_disabled() {
         use render::ActiveModule::{Music, Quota};
-        let mut c = config::Config::default();
+        let mut c = config::Config { enable_shelf: false, ..Default::default() };
         CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
         crate::select_module(Quota);
         assert_eq!(MODULE.get(), Music);
@@ -587,7 +591,7 @@ mod tests {
     fn pure_position_samples_leave_unrelated_visible_cards_idle() {
         use render::ActiveModule::*;
         let mut c = config::Config { progress_enabled: true, enable_lyrics: true, ..Default::default() };
-        for module in [Todo, Clipboard, Quota, Notifications] {
+        for module in [Todo, Clipboard, Quota, Notifications, Shelf] {
             for depth in [0.0, 1.0] {
                 assert!(!timeline_visible(&c, 1.0, depth, module));
                 assert_eq!(lyric_target(&c, 1.0, depth, module), None);

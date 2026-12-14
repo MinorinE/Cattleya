@@ -1,4 +1,4 @@
-//! Read only existing application identities, never toast content or launch verbs.
+//! Shell icons only. Never read toast content or invoke launch verbs.
 use super::{activation::registered_app, image_path, open_process, Target, Window};
 use crate::render::Image;
 use std::{mem::size_of, os::windows::{fs::MetadataExt, io::AsRawHandle}, path::Path};
@@ -87,6 +87,18 @@ fn local_exe(path: &str) -> Option<Vec<u16>> {
 unsafe fn file_factory(path: &str) -> Option<IShellItemImageFactory> {
     let name = local_exe(path)?;
     SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).ok()
+}
+
+pub(crate) unsafe fn shelf_icon(wic: &IWICImagingFactory, path: &std::path::PathBuf) -> Option<Image> {
+    use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    let name = windows::core::HSTRING::from(path.as_os_str());
+    let mut info = SHFILEINFOW::default();
+    if SHGetFileInfoW(&name, Default::default(), Some(&mut info), size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON) == 0 { return None; }
+    let icon = info.hIcon;
+    let bitmap = wic.CreateBitmapFromHICON(icon);
+    let _ = DestroyIcon(icon);
+    pixels(wic, bitmap.ok()?)
 }
 
 pub(crate) unsafe fn extract(wic: &IWICImagingFactory, target: &Target) -> Option<Image> {

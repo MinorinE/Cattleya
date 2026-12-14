@@ -18,7 +18,7 @@ use super::placement::{drag_dock_origin, island_drag, monitor_info};
 use super::{
     clear_pointer, discard_pointer, dock_frame_origin, is_dragging, list_changed, monitor_bounds,
     on_card, save_position, seek_preview, CardPress, DragTarget, Release, CARD_PRESS, DEEP,
-    DEEP_T, DOCK, DRAGGING, HOVER, LANDING, MORPH, RESIZING, SEEK,
+    DEEP_T, DOCK, DRAGGING, DROP_HOVER, HOVER, LANDING, MORPH, RESIZING, SEEK,
 };
 
 #[derive(Default)]
@@ -126,7 +126,33 @@ impl Landing {
     }
 }
 
+// A drag borrows the presentation. Keep the resident page, depth, pin and
+// list anchor untouched until a real drop commits the selection.
+pub(crate) fn shelf_hover(hover: bool, dropped: bool) -> bool {
+    if DROP_HOVER.replace(hover) == hover && !dropped { return false; }
+    if hover || dropped { crate::notice::dismiss(); }
+    if dropped {
+        expand_on_click();
+        let mut list = super::LIST.get();
+        list.shelf = None;
+        super::LIST.set(list);
+        if super::MODULE.get() == ActiveModule::Shelf { list_changed(true); }
+        else { crate::select_module(ActiveModule::Shelf); }
+    } else if !hover {
+        DOCK.with(|slot| {
+            let mut dock = slot.borrow_mut();
+            if !dock.hover_expanded && !dock.pinned && !dock.peeking && !DEEP.get() {
+                dock.wait_for_leave = true;
+                dock.transition = None;
+            }
+        });
+    }
+    crate::sync_audio();
+    true
+}
+
 pub(crate) fn shown_page() -> (ActiveModule, bool) {
+    if DROP_HOVER.get() { return (ActiveModule::Shelf, false); }
     if DOCK.with(|slot| slot.borrow().peeking) {
         (ActiveModule::Music, true)
     } else {
@@ -203,7 +229,7 @@ fn toggle_depth() {
 }
 
 pub(crate) fn dismiss_deep() -> bool {
-    if inline_edit::is_open() { return false; }
+    if DROP_HOVER.get() || crate::shelf::OUTGOING.get() || inline_edit::is_open() { return false; }
     if crate::notice::dismiss() { return true; }
     if !DEEP.replace(false) { return false; }
     list_changed(true);
@@ -244,6 +270,7 @@ pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()>
 }
 
 fn held_level() -> Option<bool> {
+    if DROP_HOVER.get() { return Some(true); }
     if let Some(press) = CARD_PRESS.get() { return Some(press.expanded); }
     if let Some(drop) = LANDING.get() { return Some(drop.target.is_free()); }
     (DEEP.get() || DEEP_T.get() > render::FOLD_DEPTH).then_some(true)

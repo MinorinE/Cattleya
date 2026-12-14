@@ -319,8 +319,9 @@ mod tests {
 
     #[test]
     fn preview_isolates_system_and_module_switches_and_cancels_cleanly() {
-        let saved = Config::default();
+        let saved = Config { enable_shelf: false, ..Default::default() };
         let mut u = Ui::new(saved.clone());
+        u.set(EnableShelf, "true".into());
         u.set(Autostart, "true".into());
         u.set(EnableLyrics, "true".into());
         u.set(EnableTodo, "true".into());

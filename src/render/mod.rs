@@ -90,9 +90,10 @@ struct LabelMask {
 
 #[derive(Default)]
 struct Cache {
-    module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
+    module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len() + 2],
     quota_masks: quota::QuotaMasks,
-    notification_icons: cache::IconCache,
+    notification_icons: cache::IconCache<crate::notifications::Target>,
+    shelf_icons: cache::IconCache<std::path::PathBuf>,
     karaoke: karaoke::Karaoke,
     caption: Option<Caption>,
     caption_start: Option<Instant>,
@@ -326,6 +327,7 @@ impl Renderer {
     // fullscreen suppression will defer the next paint.
     pub(crate) fn release_modules(&mut self) {
         self.cache.notification_icons.clear();
+        self.cache.shelf_icons.clear();
         self.dib = None;
         self.last_shape = None;
         self.mini_stamp = None;
@@ -499,7 +501,8 @@ impl Renderer {
             hwnd, dpi, module: self.animation.module, peek: view.peek, revision: view.revision, epoch,
             morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
         };
-        if self.animation.module == ActiveModule::Notifications && self.cache.notification_icons.finish() {
+        if (self.animation.module == ActiveModule::Notifications && self.cache.notification_icons.finish())
+            || (self.animation.module == ActiveModule::Shelf && self.cache.shelf_icons.finish()) {
             self.cache.list_key = None;
         }
         if list_key.is_some() && list_key == self.cache.list_key
@@ -563,7 +566,7 @@ mod tests {
     #[test]
     fn folded_notification_uses_one_line_and_restores_media_on_the_same_canvas() -> Result<()> {
         let mut r = unsafe { Renderer::new(0.0)? };
-        let mut c = Config { enable_notifications: true, ..Default::default() };
+        let mut c = Config { enable_notifications: true, enable_shelf: false, ..Default::default() };
         let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
         let s = effective_scale(&c, 96);
         for dock in [DockMode::Island, DockMode::IslandTop] {
@@ -878,7 +881,8 @@ mod tests {
             }
             let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
             for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5),
-                (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0), (Music, 0.0)] {
+                (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0),
+                (Shelf, 0.0), (Shelf, 1.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
                 let view = ModuleView::default();

@@ -231,7 +231,7 @@ impl Cache {
         }
         let entries = view.notifications.map_or(&[][..], |n| n.rows.as_slice());
         let visible = &entries[g.first..g.first + g.rows.len()];
-        self.notification_icons.prepare(visible);
+        self.notification_icons.prepare(visible.iter().filter_map(|e| e.target.as_ref()));
         for (row, entry) in g.rows.iter().zip(visible) {
             let hover = row.activatable && hot(Activate(row.id));
             if hover {

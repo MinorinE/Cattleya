@@ -18,7 +18,7 @@ use crate::{inline_edit, log, settings, smtc, warn, CONFIG, WORKER};
 
 pub(crate) use dock::{
     advance_dock, arm_mini_peek, clear_dock_hover, dismiss_deep, dock_pinned, escape, frame_config,
-    folded, holding_card, landing_origin, open_module, reset_dock, settling, shown_page, toggle_card, toggle_dock_pin,
+    folded, holding_card, landing_origin, open_module, reset_dock, settling, shelf_hover, shown_page, toggle_card, toggle_dock_pin,
 };
 pub(crate) use hit::{finish_resize, on_card, over_favorite, rebase_resize, resize_frame_due, seek_preview};
 pub(crate) use list::{
@@ -47,6 +47,11 @@ struct CardPress {
     notice: Option<crate::notice::Hit>,
 }
 
+fn beyond_drag(origin: POINT, cursor: POINT, threshold: SIZE) -> bool {
+    cursor.x.abs_diff(origin.x) > threshold.cx.max(1) as u32
+        || cursor.y.abs_diff(origin.y) > threshold.cy.max(1) as u32
+}
+
 impl CardPress {
     fn new(c: &config::Config, dpi: u32, window: RECT, point: POINT, morph: f32, r: RECT) -> Self {
         let notice = crate::notice::hit(c, dpi, morph, point.x, point.y);
@@ -66,8 +71,7 @@ impl CardPress {
     }
 
     fn dragged(self, cursor: POINT, threshold: SIZE, was_dragging: bool) -> bool {
-        was_dragging || cursor.x.abs_diff(self.origin.x) > threshold.cx.max(1) as u32
-            || cursor.y.abs_diff(self.origin.y) > threshold.cy.max(1) as u32
+        was_dragging || beyond_drag(self.origin, cursor, threshold)
     }
 
     fn release(self, dragged: bool) -> Release {
@@ -86,6 +90,8 @@ thread_local! {
     static VOLUME_REMAINDER: Cell<i32> = const { Cell::new(0) };
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
     static LIST: Cell<ListState> = Cell::new(ListState::default());
+    static SHELF_DOWN: Cell<POINT> = const { Cell::new(POINT { x: 0, y: 0 }) };
+    pub(crate) static DROP_HOVER: Cell<bool> = const { Cell::new(false) };
     static TARGET: Cell<Option<CardTarget>> = const { Cell::new(None) };
     static RESIZING: Cell<Option<ResizeDrag>> = const { Cell::new(None) };
     static DOCK: RefCell<DockInteraction> = RefCell::new(DockInteraction::default());
@@ -101,7 +107,7 @@ thread_local! {
 
 pub(crate) fn pointer_busy() -> bool {
     holding_card() || is_dragging() || RESIZING.get().is_some() || SEEK.get().is_some()
-        || TARGET.get().is_some()
+        || TARGET.get().is_some() || DROP_HOVER.get() || crate::shelf::OUTGOING.get()
 }
 
 pub(crate) fn is_dragging() -> bool { DRAGGING.get() }
@@ -293,6 +299,24 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 }
                 return Some(LRESULT(0));
             }
+            if let Some(CardTarget::Row(action)) = TARGET.get() {
+                if let ModuleHit::ShelfCopy(i) = action.hit {
+                    let mut cursor = POINT::default();
+                    let threshold = SIZE { cx: GetSystemMetrics(SM_CXDRAG), cy: GetSystemMetrics(SM_CYDRAG) };
+                    if GetCursorPos(&mut cursor).is_ok() && beyond_drag(SHELF_DOWN.get(), cursor, threshold) {
+                        TARGET.take();
+                        hover_list(None);
+                        if GetCapture() == hwnd && ReleaseCapture().is_ok()
+                            && wparam.0 & windows::Win32::System::SystemServices::MK_LBUTTON.0 as usize != 0
+                            && list::presented(hwnd, |card| card.pose) == Some(action.pose) {
+                            let row = with_module_view(|view| action.live(view).then(|| view.shelf[i].clone()));
+                            if let Some(row) = row { crate::shelf::drag(hwnd, &row); }
+                        }
+                        if IsWindow(hwnd).as_bool() { warn("drag shelf item", redraw(hwnd)); }
+                        return Some(LRESULT(0));
+                    }
+                }
+            }
             track_mouse_leave(hwnd);
             let (x, y) = mouse_xy(lparam);
             let target = target_at(hwnd, x, y);
@@ -340,6 +364,13 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                     (card.pose, card.bounds, CardTarget::on_card(card, x, y), card.track_at(x, y)))
                 else { return Some(LRESULT(0)); };
                 if let Some(target) = target {
+                    if matches!(target, CardTarget::Row(a) if matches!(a.hit, ModuleHit::ShelfCopy(_))) {
+                        let mut origin = POINT { x, y };
+                        if !windows::Win32::Graphics::Gdi::ClientToScreen(hwnd, &mut origin).as_bool() {
+                            return Some(LRESULT(0));
+                        }
+                        SHELF_DOWN.set(origin);
+                    }
                     SetCapture(hwnd);
                     if GetCapture() == hwnd {
                         TARGET.set(Some(target));
