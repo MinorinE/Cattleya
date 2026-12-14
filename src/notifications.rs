@@ -1,5 +1,6 @@
 //! Taskbar and local reminders; a separately opted-in, current-user Toast mirror.
 mod activation;
+pub(crate) mod icons;
 mod pipe;
 mod wpn_db;
 

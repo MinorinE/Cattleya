@@ -15,6 +15,90 @@ use std::rc::Rc;
 use windows::core::Result;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
+use crate::notifications::{icons, Entry, Target};
+use std::{collections::VecDeque, sync::{mpsc, Arc, Weak}};
+use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
+    Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
+    System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, UI::WindowsAndMessaging::PostMessageW};
+
+const ICON_LIMIT: usize = 16;
+type AppIcon = (Target, Option<super::Image>);
+
+#[derive(Default)]
+pub(super) struct IconCache {
+    entries: VecDeque<AppIcon>, // None also caches an unsuccessful query.
+    pending: Option<mpsc::Receiver<AppIcon>>,
+    // Keep the busy flag across release: a Shell call cannot be interrupted.
+    worker: Option<Weak<mpsc::Sender<AppIcon>>>,
+}
+
+impl IconCache {
+    pub(super) fn image(&self, target: &Target) -> Option<&super::Image> {
+        self.entries.iter().find(|(key, _)| key.same_app(target))?.1.as_ref()
+    }
+
+    // Retain visible apps first. Reserve the missing slots before starting any
+    // work, so even pixels waiting in the channel count toward the 64 KiB cap.
+    fn reserve(&mut self, visible: &[Entry]) -> Vec<Target> {
+        let mut jobs = Vec::<Target>::new();
+        for target in visible.iter().filter_map(|row| row.target.as_ref()).take(ICON_LIMIT) {
+            if let Some(i) = self.entries.iter().position(|(key, _)| key.same_app(target)) {
+                self.entries.make_contiguous()[i..].rotate_left(1);
+            } else if !jobs.iter().any(|key| key.same_app(target)) {
+                jobs.push(target.clone());
+            }
+        }
+        self.entries.drain(..(self.entries.len() + jobs.len()).saturating_sub(ICON_LIMIT));
+        jobs
+    }
+
+    fn begin(&mut self) -> Arc<mpsc::Sender<AppIcon>> {
+        let (tx, rx) = mpsc::channel();
+        let tx = Arc::new(tx);
+        self.worker = Some(Arc::downgrade(&tx));
+        self.pending = Some(rx);
+        tx
+    }
+
+    pub(super) fn clear(&mut self) {
+        self.entries = VecDeque::new();
+        self.pending = None;
+    }
+
+    // Called before the settled-list shortcut, even if the wake arrived while
+    // the card was hidden. A cancelled batch releases its slot but no pixels.
+    pub(super) fn finish(&mut self) -> bool {
+        if self.worker.as_ref().is_none_or(|tx| tx.strong_count() != 0) { return false; }
+        self.worker = None;
+        if let Some(rx) = self.pending.take() { self.entries.extend(rx.try_iter()); }
+        true
+    }
+
+    pub(super) fn prepare(&mut self, visible: &[Entry]) {
+        if self.worker.is_some() { return; }
+        let Some(hwnd) = crate::MAIN_HWND.get() else { return; };
+        let jobs = self.reserve(visible);
+        if jobs.is_empty() { return; }
+        let hwnd = hwnd.0 as isize;
+        let tx = self.begin();
+        // One transient STA for visible misses. Only the pixels cross threads.
+        let _ = std::thread::Builder::new().spawn(move || unsafe {
+            let apartment = super::Apartment::enter().ok();
+            let wic: Option<IWICImagingFactory> = apartment.as_ref().and_then(|_|
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).ok());
+            for target in jobs {
+                let image = wic.as_ref().and_then(|wic| icons::extract(wic, &target));
+                if tx.send((target, image)).is_err() { break; }
+            }
+            drop(wic);
+            drop(apartment);
+            drop(tx);
+            let _ = PostMessageW(HWND(hwnd as _), icons::READY, WPARAM(0), LPARAM(0));
+        });
+        // If spawning fails, dropping the sender also leaves finish() ready.
+    }
+}
+
 // Key the base pixels on the effective appearance, including the animated palette.
 #[derive(Clone, Copy, PartialEq)]
 struct AppearanceKey {
@@ -354,6 +438,71 @@ impl Cache {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn icons_share_misses_evict_oldest_and_disconnect_on_release() -> Result<()> {
+        let mut r = unsafe { super::super::Renderer::new(1.)? };
+        let key = |i| Target::App(format!("Editor{i}"));
+        let row = |target| Entry { target: Some(target), ..Default::default() };
+        let cache = &mut r.cache.notification_icons;
+        for i in 0..ICON_LIMIT { cache.entries.push_back((key(i), None)); }
+        let existing = row(Target::App("editor0".into()));
+        assert!(cache.reserve(&[existing.clone(), Entry::default()]).is_empty());
+        let jobs = cache.reserve(&[existing, row(key(16)), row(key(16))]);
+        assert_eq!(jobs, [key(16)]);
+        assert_eq!(cache.entries.len(), ICON_LIMIT - 1);
+        assert!(!cache.entries.iter().any(|(k, _)| *k == key(1)));
+        let tx = cache.begin();
+        let image = super::super::Image { w: 32, h: 32, pixels: vec![u32::MAX; 1024] };
+        assert!(tx.send((key(16), Some(image))).is_ok());
+        drop(tx);
+        assert!(cache.finish());
+        assert_eq!(cache.entries.len(), ICON_LIMIT);
+        assert!(cache.image(&key(16)).is_some());
+        let tx = cache.begin();
+        r.release_modules();
+        let cache = &mut r.cache.notification_icons;
+        assert!(tx.send((key(17), None)).is_err());
+        assert!(cache.entries.is_empty() && !cache.finish());
+        drop(tx);
+        assert!(cache.finish() && cache.entries.is_empty() && !cache.finish());
+        Ok(())
+    }
+
+    #[test]
+    fn finished_icons_replace_the_fallback_on_a_settled_card() -> Result<()> {
+        use crate::{notifications::Snapshot, render::{Image, Renderer}};
+        use windows::core::w;
+        use windows::Win32::{Foundation::{E_FAIL, HINSTANCE}, System::LibraryLoader::GetModuleHandleW,
+            UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP}};
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+                -500, -500, 320, 200, None, None, HINSTANCE::from(GetModuleHandleW(None)?), None)?;
+            let c = Config { dock_mode: DockMode::Floating, enable_notifications: true, ..Default::default() };
+            let key = Target::App("Demo.Editor".into());
+            let row = Entry { app: "Editor".into(), target: Some(key.clone()), ..Default::default() };
+            let snapshot = Snapshot { rows: vec![row], ..Default::default() };
+            let view = ModuleView { notifications: Some(&snapshot), ..Default::default() };
+            let mut r = Renderer::new(1.)?;
+            let draw = |r: &mut Renderer| -> Result<Vec<u32>> {
+                r.paint(hwnd, &c, 96, None, None, true, false, ActiveModule::Notifications, view, None, None)?;
+                Ok(Surface::new(r.dib.as_mut().ok_or(E_FAIL)?).pixels().to_vec())
+            };
+            let fallback = draw(&mut r)?;
+            assert!(r.cache.list_key.is_some());
+            let tx = r.cache.notification_icons.begin();
+            let image = Image { w: 32, h: 32, pixels: vec![0xff12ed91; 1024] };
+            assert!(tx.send((key, Some(image))).is_ok());
+            assert!(fallback == draw(&mut r)?);
+            drop(tx);
+            let changed = draw(&mut r)?;
+            assert!(!fallback.contains(&0xff12ed91) && changed.contains(&0xff12ed91));
+            r.release_modules();
+            assert!(fallback == draw(&mut r)?);
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
 
     #[test]
     fn appearance_tracks_geometry_scales_and_visual_inputs() {

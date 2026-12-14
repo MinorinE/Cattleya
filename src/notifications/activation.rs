@@ -72,8 +72,15 @@ impl Target {
         }
     }
 
-    pub(crate) fn activate(&self) -> bool {
-        if let Self::Flash(window) = self { return window.activate(); }
+    pub(crate) fn same_app(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::App(a), Self::App(b)) | (Self::Image(a), Self::Image(b)) => a.eq_ignore_ascii_case(b),
+            (Self::Flash(a), Self::Flash(b)) => a.pid == b.pid && a.class == b.class,
+            _ => false,
+        }
+    }
+
+    pub(super) fn find_window(&self) -> windows::core::Result<Option<Window>> {
         struct Search<'a> { target: &'a Target, found: Option<Window> }
         unsafe extern "system" fn visit(hwnd: HWND, data: LPARAM) -> BOOL {
             // EnumWindows is synchronous and stops at the first matching top-level window.
@@ -83,23 +90,35 @@ impl Target {
         }
         let mut search = Search { target: self, found: None };
         let result = unsafe { EnumWindows(Some(visit), LPARAM(std::ptr::addr_of_mut!(search) as isize)) };
-        if let Some(window) = search.found { return window.activate(); }
+        if search.found.is_none() { result?; }
+        Ok(search.found)
+    }
+
+    pub(crate) fn activate(&self) -> bool {
+        if let Self::Flash(window) = self { return window.activate(); }
+        match self.find_window() {
+            Ok(Some(window)) => return window.activate(),
+            Ok(None) => {}
+            Err(_) => return false,
+        }
         let Self::App(id) = self else { return false };
-        result.is_ok() && unsafe { launch_registered(id) }
+        unsafe {
+            let Some((_, path)) = registered_app(id) else { return false };
+            (ShellExecuteW(HWND::default(), w!("open"), PCWSTR(path.as_ptr()),
+                PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize) > 32
+        }
     }
 }
 
 // Require the installed AppsFolder child to round-trip to the same parsing ID.
 // This is not a general ShellExecute bridge: no paths, URLs, arguments or verbs from WPN.
-unsafe fn launch_registered(id: &str) -> bool {
+pub(super) unsafe fn registered_app(id: &str) -> Option<(IShellItem, Vec<u16>)> {
     let path: Vec<_> = format!("shell:AppsFolder\\{id}").encode_utf16().chain(Some(0)).collect();
-    let path = PCWSTR(path.as_ptr());
-    let Ok(item) = SHCreateItemFromParsingName::<_, _, IShellItem>(path, None) else { return false };
-    let Ok(name) = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING) else { return false };
+    let item: IShellItem = SHCreateItemFromParsingName(PCWSTR(path.as_ptr()), None).ok()?;
+    let name = item.GetDisplayName(SIGDN_PARENTRELATIVEPARSING).ok()?;
     let registered = name.to_string().is_ok_and(|s| s.eq_ignore_ascii_case(id));
     CoTaskMemFree(Some(name.0.cast()));
-    registered && (ShellExecuteW(HWND::default(), w!("open"), path,
-        PCWSTR::null(), PCWSTR::null(), SW_SHOWNORMAL).0 as isize) > 32
+    registered.then_some((item, path))
 }
 
 #[cfg(test)]

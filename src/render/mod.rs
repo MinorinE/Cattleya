@@ -52,9 +52,9 @@ pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32)
     layout::content_rect(c, card_rect_at(c, morph, depth, scale), scale).top
 }
 
-struct Apartment(bool);
+pub(crate) struct Apartment(bool);
 impl Apartment {
-    unsafe fn enter() -> Result<Self> {
+    pub(crate) unsafe fn enter() -> Result<Self> {
         let hr = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
         if hr == RPC_E_CHANGED_MODE {
             return Ok(Self(false));
@@ -92,6 +92,7 @@ struct LabelMask {
 struct Cache {
     module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len()],
     quota_masks: quota::QuotaMasks,
+    notification_icons: cache::IconCache,
     karaoke: karaoke::Karaoke,
     caption: Option<Caption>,
     caption_start: Option<Instant>,
@@ -325,6 +326,7 @@ impl Renderer {
     // Drop the old DIB before allocating its compact replacement, even when
     // fullscreen suppression will defer the next paint.
     pub(crate) fn release_modules(&mut self) {
+        self.cache.notification_icons.clear();
         self.dib = None;
         self.last_shape = None;
         self.mini_stamp = None;
@@ -499,6 +501,9 @@ impl Renderer {
             hwnd, dpi, module: self.animation.module, peek: view.peek, revision: view.revision, epoch,
             morph: self.morph.value, depth: self.animation.deep_t, scale, size: (size.cx, size.cy),
         };
+        if self.animation.module == ActiveModule::Notifications && self.cache.notification_icons.finish() {
+            self.cache.list_key = None;
+        }
         if list_key.is_some() && list_key == self.cache.list_key
             && prior.as_ref().is_some_and(|card| card.pose == pose) {
             self.presented = prior;

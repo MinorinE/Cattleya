@@ -230,18 +230,24 @@ impl Cache {
             text(surf, "暂无新通知", g.list, 12.0, true, t.fg, 0.78)?;
         }
         let entries = view.notifications.map_or(&[][..], |n| n.rows.as_slice());
-        for (row, entry) in g.rows.iter().zip(&entries[g.first..]) {
+        let visible = &entries[g.first..g.first + g.rows.len()];
+        self.notification_icons.prepare(visible);
+        for (row, entry) in g.rows.iter().zip(visible) {
             let hover = row.activatable && hot(Activate(row.id));
             if hover {
                 surf.fill_rounded_rect(row.tile, 11.0 * s, t.ac, 0.12 * background);
             } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052 * background); }
-            let (initial, color) = app_mark(&entry.app);
             let mark = row.mark;
             let radius = (mark.right - mark.left) * 0.5;
-            let fill = lerp_rgb(t.card, color, 0.32);
-            surf.fill_circle(mark.left + radius, mark.top + radius, radius, fill, 1.);
-            text(surf, &initial.to_string(), mark, if g.deep { 13. } else { 11. }, true,
-                readable(t.fg, fill, 4.5), 1.)?;
+            if let Some(icon) = entry.target.as_ref().and_then(|key| self.notification_icons.image(key)) {
+                surf.blit_cover(icon, mark, radius * 0.4, 1.0);
+            } else {
+                let (initial, color) = app_mark(&entry.app);
+                let fill = lerp_rgb(t.card, color, 0.32);
+                surf.fill_circle(mark.left + radius, mark.top + radius, radius, fill, 1.);
+                text(surf, &initial.to_string(), mark, if g.deep { 13. } else { 11. }, true,
+                    readable(t.fg, fill, 4.5), 1.)?;
+            }
             let name = island_badge(entry);
             text(surf, &name, row.name, if g.deep { 13.5 } else { 12.5 }, false, t.fg, 1.)?;
             text(surf, &entry.time, row.time, 10., true, t.fg, 0.68)?;
@@ -468,6 +474,9 @@ mod tests {
         let mut n = sample(1);
         let hidden = draw(&mut r, &c, &n)?;
         assert!(hidden.iter().any(|&p| p != 0));
+        n.rows[0].target = Some(crate::notifications::Target::App("Unknown.App".into()));
+        assert!(hidden == draw(&mut r, &c, &n)?);
+        n.rows[0].target = None;
         n.rows[0].body = Some("Alternate preview".into());
         assert!(hidden == draw(&mut r, &c, &n)?);
         c.notifications_show_body = true;

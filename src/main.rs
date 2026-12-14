@@ -548,6 +548,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return LRESULT(0);
         }
+        notifications::icons::READY => {
+            if interaction::shown_page().0 == ActiveModule::Notifications && MORPH.get() > 0.0
+                && !FULLSCREEN_HIDDEN.get() && !notice::active() {
+                warn("notification icons", redraw(hwnd));
+            }
+            return LRESULT(0);
+        }
         notifications::WM_WPN_READY => {
             receive_notification(notifications::Event::Wpn(wparam.0));
             return LRESULT(0);
