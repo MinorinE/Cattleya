@@ -7,6 +7,16 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [v0.4.1] - 2026-12-14
+
+- Added three card surface materials (`Flat`, `Glass` with specular top rim, and `Luminous` diagonal sheen), decoupled background opacity from foreground text and icons, and introduced the `Taskbar` theme that follows Windows taskbar light/dark and accent colors in real time.
+- Replaced the default app icon with the transparent Cattleya orchid icon across the EXE resource, tray icon, window icon, and no-cover placeholder.
+- Upgraded Quota and Notifications visuals: provider accent marks, remaining-quota semantic bar colors, status pills, real Windows app icons (cached with bounded memory and initials fallback), three-tier notification typography, hover activation hints, and L1 side accent bar.
+- Added four zero-dependency spectrum styles (`Bars`, `Mirror`, `Dots`, `Curve`) and optional lyrics and spectrum toggles for the folded `Strip` mode with background-integrated progress.
+- Added smooth position, size, corner-radius, and cross-fade transitions when switching dock modes or card styles, aligned newly entered `Strip` mode with the current island anchor, trimmed Mini borders, and streamlined Mini-to-Portrait morph rendering.
+- Added configurable global hotkeys (toggle card, play/pause, open To-Do or Clipboard), hover quick controls (middle-click play/pause and `Shift` + wheel system volume), and bounded `CF_DIB` clipboard image capture with rounded thumbnail previews and standard bottom-up `CF_DIB` writeback.
+- Fixed external quota endpoints to honor Windows system proxy settings (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`) while keeping local Antigravity loopback direct, relaxed remote timeouts, and separated manual refresh cooldown from automatic tab-entry cooldown.
+
 ## [v0.4.0] - 2026-12-14
 
 - All modules now share a `CardManifest` for the displayed frame. Drawing, hit testing and scrolling use the same geometry. A single declaration supplies INI and settings metadata, removing duplicate code.
