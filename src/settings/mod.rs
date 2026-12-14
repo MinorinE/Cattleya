@@ -427,7 +427,8 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: instance,
-            hIcon: crate::desktop::window_icon(instance).unwrap_or_default(),
+            // WM_DESTROY unregisters this class before the main class icon is released.
+            hIcon: HICON(GetClassLongPtrW(main, GCLP_HICON) as *mut _),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()

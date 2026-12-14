@@ -449,9 +449,40 @@ unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, obje
 #[derive(Clone, Copy)]
 struct Tray { icon: HICON, owned: bool }
 
-// Shared class icon, owned by the module for the lifetime of both windows.
-pub(crate) unsafe fn window_icon(instance: HINSTANCE) -> Result<HICON> {
+// Both window classes borrow this handle until shutdown. LoadIconW returns a
+// shared resource, while CreateIconIndirect transfers ownership to us.
+pub(crate) struct WindowIcon {
+    pub(crate) handle: HICON,
+    owned: bool,
+}
+
+impl Drop for WindowIcon {
+    fn drop(&mut self) {
+        if self.owned {
+            unsafe { warn("destroy window icon", DestroyIcon(self.handle)); }
+        }
+    }
+}
+
+pub(crate) unsafe fn window_icon(instance: HINSTANCE) -> WindowIcon {
+    match badge() {
+        Ok(handle) => WindowIcon { handle, owned: true },
+        Err(err) => {
+            log(format_args!("WARN window PNG icon: {err}"));
+            WindowIcon { handle: resource_icon(instance).unwrap_or_default(), owned: false }
+        }
+    }
+}
+
+pub(crate) unsafe fn resource_icon(instance: HINSTANCE) -> Result<HICON> {
     LoadIconW(instance, PCWSTR(std::ptr::without_provenance(1)))
+}
+
+#[test]
+fn window_icon_uses_png_before_renderer_startup() {
+    // No renderer or prior COM initialization. A null instance cannot supply our ICO.
+    let icon = unsafe { window_icon(HINSTANCE::default()) };
+    assert!(icon.owned && !icon.handle.is_invalid());
 }
 
 unsafe fn badge() -> Result<HICON> {

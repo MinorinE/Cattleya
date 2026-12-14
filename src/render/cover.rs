@@ -82,6 +82,8 @@ impl CoverFade {
 const ICON_PNG: &[u8] = include_bytes!("../../assets/cattleya-icon.png");
 
 pub(crate) unsafe fn app_image(size: u32) -> Result<Image> {
+    // Class registration runs before Renderer::new establishes its apartment.
+    let _apartment = super::Apartment::enter()?;
     Cache::decode(ICON_PNG, size)
 }
 
@@ -211,7 +213,7 @@ mod tests {
                 assert!(img.pixels.iter().any(|&p| p >> 24 == 255));
             }
             let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
-            crate::desktop::window_icon(module.into())?;
+            crate::desktop::resource_icon(module.into())?;
         }
         Ok(())
     }

@@ -156,10 +156,11 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let config = with_system_autostart(config::Config::load());
     CONFIG.with(|slot| *slot.borrow_mut() = config.clone());
     let class_name = w!("CattleyaWindowClass");
+    let icon = desktop::window_icon(instance);
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
-        hIcon: desktop::window_icon(instance).unwrap_or_default(),
+        hIcon: icon.handle,
         hCursor: cursor,
         hbrBackground: HBRUSH::default(),
         lpszClassName: class_name,
