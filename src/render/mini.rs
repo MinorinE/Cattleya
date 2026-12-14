@@ -490,6 +490,22 @@ mod tests {
     use crate::render::layout::{card_rect, contains, physical_size};
 
     #[test]
+    fn material_or_opacity_changes_invalidate_the_whole_folded_plate() {
+        let frame = Motion::new(Instant::now()).frame();
+        let stamp = |c: &Config| Stamp::new(c, 1.25, ThemePalette::preset(c.theme), None, frame);
+        for mini_style in MiniStyle::ALL {
+            let mut c = Config { mini_style, dock_mode: DockMode::MiniLeft, ..Config::default() };
+            let old = stamp(&c);
+            assert!(stamp(&c).damage(&old, &c).is_some());
+            c.surface_style = crate::config::SurfaceStyle::Glass;
+            assert!(stamp(&c).damage(&old, &c).is_none());
+            let glass = stamp(&c);
+            c.bg_alpha = 0;
+            assert!(stamp(&c).damage(&glass, &c).is_none());
+        }
+    }
+
+    #[test]
     fn strip_follows_timeline_and_sleeps_when_not_advancing() {
         let now = Instant::now();
         let mut media = MediaSnapshot {

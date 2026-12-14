@@ -550,6 +550,11 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         return DefWindowProcW(hwnd, msg, w, l);
     };
     match msg {
+        WM_DWMCOLORIZATIONCOLORCHANGED | WM_SETTINGCHANGE => {
+            crate::render::refresh_taskbar();
+            p.request();
+            return DefWindowProcW(hwnd, msg, w, l);
+        }
         WM_CTLCOLOREDIT => {
             let dc = HDC(w.0 as *mut _);
             SetBkMode(dc, TRANSPARENT);

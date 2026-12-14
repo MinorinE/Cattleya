@@ -227,7 +227,7 @@ impl Cache {
             let Some(r) = button else { continue };
             let hot = view.hovered == Some(ModuleHit::Quota(hit));
             let radius = (r.bottom - r.top) * 0.5;
-            surf.fill_rounded_rect(r, radius, t.ac, if hot { 0.20 } else { 0.095 });
+            surf.fill_rounded_rect(r, radius, t.ac, background * if hot { 0.20 } else { 0.095 });
             let (label, area) = if hit == Configure {
                 ("配置", r)
             } else {
@@ -269,7 +269,6 @@ impl Cache {
             text(surf, &row.name, name, em, Style::Name, t.fg, 1.)?;
             let status = row_status(row, err);
             let badge = err.is_some() || row.cached;
-            let ink = if err.is_some() { warning } else { readable(t.mut_fg, tile_bg, 4.5) };
             let has_balance = !row.balance.is_empty();
             if badge || g.deep || (row.windows.is_empty() && !has_balance) {
                 let area = if g.deep && row.windows.is_empty() {
@@ -289,6 +288,7 @@ impl Cache {
                     text(surf, label, pill, 10., Style::Button, fg, 1.)?;
                     if !g.deep { value.right = pill.left - 3.*s; }
                 } else {
+                    let ink = readable(t.mut_fg, tile_bg, 4.5);
                     text(surf, &status, area, 10.5, Style::Value, ink, 1.)?;
                 }
             }
@@ -296,15 +296,10 @@ impl Cache {
                 text(surf, &row.balance, value, em, Style::Value, brand, 1.)?;
                 continue;
             }
-            if !g.deep {
-                let summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
-                    .collect::<Vec<_>>().join(" / ");
-                let lowest = row.windows.iter().map(|w| w.remaining).fold(100., f64::min);
-                let color = readable(remaining_color(lowest, brand), tile_bg, 4.5);
-                text(surf, &summary, value, if badge { 10. } else { em }, Style::Value, color, 1.)?;
-            }
+            let count = row.windows.len() as f32;
+            let value_width = ((value.right - value.left) / count).clamp(0., 38. * s);
             let gap = 10. * s;
-            let width = (right - left + gap) / row.windows.len() as f32 - gap;
+            let width = (right - left + gap) / count - gap;
             let bottom = r.bottom - if g.deep { 12. * s } else { 3. * s };
             let bar_height = if g.deep { 3.5 * s } else { 2. * s };
             for (j, w) in row.windows.iter().enumerate() {
@@ -324,6 +319,11 @@ impl Cache {
                     }
                     text(surf, &label, rect(x, bottom - 24.*s, x + width, bottom - 5.*s),
                         10.5, Style::Meta, color, 1.)?;
+                } else {
+                    let right = value.right - (count - 1. - j as f32) * value_width;
+                    let area = RectF { left: right - value_width, right, ..value };
+                    let size = if value_width < 36. * s { 10. } else { em };
+                    text(surf, &format!("{:.0}%", w.remaining), area, size, Style::Value, color, 1.)?;
                 }
                 let bar = rect(x, bottom - bar_height, x + width, bottom);
                 surf.fill_rounded_rect(bar, bar_height * 0.5, t.fg, 0.10);

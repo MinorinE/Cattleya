@@ -296,7 +296,7 @@ macro_rules! config_fields {
         "\n# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient | mist | sage | dusk | frost | taskbar）\n"
         theme: Theme = Theme::Graphite, choice => (ThemeKey, "配色主题", 0, Segments, 0);
         "# 表面材质 / Surface（surface_style: flat | glass | luminous）\n"
-        surface_style: SurfaceStyle = SurfaceStyle::Flat, choice => (Material, "表面材质 / Surface", 0, Segments, 54);
+        surface_style: SurfaceStyle = SurfaceStyle::Flat, choice => (Material, "材质 / Surface", 0, Segments, 54);
         bg_color: u32 = 0x18191B, rgb => (Bg, "背景色", 3, Color, 34);
         bg_alpha: u8 = Theme::Graphite.preset_alpha(), value => (Alpha, "背景不透明度", 0, Slider(0., 255., 1.), 6);
         title_color: u32 = 0xE6E6E3, rgb => (TitleColor, "歌名色", 3, Color, 35);
