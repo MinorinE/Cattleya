@@ -185,7 +185,7 @@ fn blend_premul_over(dst: &mut u32, sa: u32, pr: u32, pg: u32, pb: u32) {
 }
 
 #[inline(always)]
-fn blend_over(dst: &mut u32, sr: u32, sg: u32, sb: u32, a8: u32) {
+pub(super) fn blend_over(dst: &mut u32, sr: u32, sg: u32, sb: u32, a8: u32) {
     if a8 == 0 {
         return;
     }
@@ -352,6 +352,17 @@ impl<'a> Surface<'a> {
             top: r.top * self.scale + self.ty,
             right: r.right * self.scale + self.tx,
             bottom: r.bottom * self.scale + self.ty,
+        }
+    }
+
+    // Device-space spans for a cleared plate; set_clip already intersects the damage scissor.
+    pub(super) fn paint_rows(&mut self, mut paint: impl FnMut(i32, f32, &mut [u32])) {
+        let r = self.clip;
+        if r.left >= r.right { return; }
+        for y in r.top..r.bottom {
+            let start = y as usize * self.w as usize;
+            let row = &mut self.pixels[start + r.left as usize..start + r.right as usize];
+            paint(r.left, y as f32 + 0.5, row);
         }
     }
 

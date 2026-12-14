@@ -32,7 +32,8 @@ mod http;
 pub(crate) use local::local_status;
 
 pub(crate) const WM_QUOTA_READY: u32 = WM_APP + 9;
-const DEFAULT_COOLDOWN: Duration = Duration::from_secs(300);
+const AUTO_COOLDOWN: Duration = Duration::from_secs(300);
+const MANUAL_COOLDOWN: Duration = Duration::from_secs(5);
 const INI_ERROR: &str = "额度配置损坏";
 const STORE_ERROR: &str = "无法保存额度配置";
 const KEY_ERROR: &str = "请重新配置密钥";
@@ -234,19 +235,20 @@ impl Quota {
         self.snapshot = Rc::new(view);
     }
 
-    fn due(&self, now: Instant) -> [bool; 4] {
+    fn due(&self, now: Instant, manual: bool) -> [bool; 4] {
         let last = LAST_REQUEST.get();
         let mut due = [false; 4];
         for row in &self.snapshot.rows {
             let i = row.id as usize;
-            due[i] = last[i].is_none_or(|at| now.saturating_duration_since(at) >= DEFAULT_COOLDOWN);
+            let cooldown = if manual && i == DEEPSEEK { MANUAL_COOLDOWN } else { AUTO_COOLDOWN };
+            due[i] = last[i].is_none_or(|at| now.saturating_duration_since(at) >= cooldown);
         }
         due
     }
 
-    fn begin(&mut self, now: Instant) -> Option<(u64, mpsc::Sender<Reply>, [bool; 4])> {
+    fn begin(&mut self, now: Instant, manual: bool) -> Option<(u64, mpsc::Sender<Reply>, [bool; 4])> {
         if self.snapshot.loading { return None; }
-        let due = self.due(now);
+        let due = self.due(now, manual);
         if !due.contains(&true) { return None; }
         let mut last = LAST_REQUEST.get();
         for (i, refresh) in due.into_iter().enumerate() {
@@ -263,11 +265,11 @@ impl Quota {
         Some((id, tx, due))
     }
 
-    pub(crate) fn refresh(&mut self, hwnd: HWND) -> bool {
+    pub(crate) fn refresh(&mut self, hwnd: HWND, manual: bool) -> bool {
         if self.snapshot.rows.is_empty() { return false; }
         let Some(permit) = Permit::acquire() else { return false };
         let previous = LAST_REQUEST.get();
-        let Some((id, tx, due)) = self.begin(Instant::now()) else { return false };
+        let Some((id, tx, due)) = self.begin(Instant::now(), manual) else { return false };
         let generation = self.generation.clone();
         let target = hwnd.0 as isize;
         let cached = self.snapshot.rows.clone();
@@ -281,11 +283,8 @@ impl Quota {
                 if !current() { return; }
                 let i = row.id as usize;
                 if !due[i] { continue; }
-                let result = if unix_now() < BACKOFF[i].load(Ordering::Relaxed) {
-                    Err(LIMITED)
-                } else {
-                    http::fetch(i, &sealed, &current)
-                };
+                let retry_at = BACKOFF[i].load(Ordering::Relaxed);
+                let result = http::fetch(i, &sealed, retry_at, &current);
                 let name = std::mem::take(&mut row.name);
                 *row = QuotaRow { id: row.id, name, ..Default::default() };
                 merge_row(row, result, &cached);
@@ -507,7 +506,7 @@ mod tests {
         assert!(Settings::decode("[deepseek]\nenabled=true").is_err());
         let mut s = Settings::default();
         assert!(s.rows().is_empty());
-        assert_eq!(http::fetch(DEEPSEEK, &[], &|| true), Err("请配置密钥"));
+        assert_eq!(http::fetch(DEEPSEEK, &[], 0, &|| true), Err("请配置密钥"));
         s.enabled[DEEPSEEK] = true;
         assert!(s.bind_key(b"bad\r\nheader").is_err());
         s.bind_key(b"fixture-only")?;
@@ -544,7 +543,7 @@ mod tests {
         let mut q = Quota::default();
         let now = Instant::now();
         q.apply_profile(Ok(profile(false)));
-        let Some((id, tx, _)) = q.begin(now) else { panic!("first refresh") };
+        let Some((id, tx, _)) = q.begin(now, false) else { panic!("first refresh") };
         let mut rows = profile(false).rows();
         rows[0].windows.push(Window { label: "5h".into(), remaining: 82., reset_at: Some(777) });
         rows[0].updated = "04:30".into();
@@ -553,13 +552,32 @@ mod tests {
         assert!(q.take_ready());
         q.apply_profile(Ok(profile(true)));
         assert_eq!(q.snapshot.rows[0], codex);
-        assert_eq!(q.due(now), [false, false, true, false]);
-        let Some((id, late, _)) = q.begin(now) else { panic!("new source blocked") };
+        assert_eq!(q.due(now, false), [false, false, true, false]);
+        let Some((id, late, _)) = q.begin(now, false) else { panic!("new source blocked") };
         q.apply_profile(Ok(profile(false)));
         assert!(late.send((id, QuotaSnapshot::default())).is_err());
         assert_eq!(q.snapshot.rows, [codex]);
-        assert!(q.begin(now).is_none());
-        assert!(q.begin(now + DEFAULT_COOLDOWN).is_some());
+        assert!(q.begin(now, false).is_none());
+        assert!(q.begin(now + AUTO_COOLDOWN, false).is_some());
+    }
+
+    #[test]
+    fn manual_refresh_uses_five_seconds_without_rearming_other_sources() {
+        let mut q = Quota::default();
+        let now = Instant::now();
+        q.apply_profile(Ok(Settings { enabled: [true; 4], ..Default::default() }));
+        let Some((id, stale, _)) = q.begin(now, false) else { panic!("initial refresh") };
+        let next = now + Duration::from_secs(5);
+        assert!(q.begin(next, true).is_none()); // no overlapping worker
+        q.cancel_pending();
+        assert!(q.begin(next - Duration::from_millis(1), true).is_none());
+        assert!(q.begin(next, false).is_none());
+        let Some((_, _, due)) = q.begin(next, true) else { panic!("manual refresh blocked") };
+        assert_eq!(due, [false, false, false, true]);
+        assert!(stale.send((id, QuotaSnapshot::default())).is_err());
+        q.cancel_pending();
+        assert_eq!(q.due(now + Duration::from_secs(300), false), [true, true, true, false]);
+        assert!(q.due(next + Duration::from_secs(300), false)[DEEPSEEK]);
     }
 
     #[test]
@@ -580,8 +598,8 @@ mod tests {
         let now = Instant::now();
         let mut q = Quota::default();
         q.apply_profile(Ok(profile(false)));
-        let Some((id, old, _)) = q.begin(now) else { panic!("missing first request") };
-        assert!(q.begin(now).is_none());
+        let Some((id, old, _)) = q.begin(now, false) else { panic!("missing first request") };
+        assert!(q.begin(now, false).is_none());
         crate::CONFIG.with(|s| s.borrow_mut().enable_quota = true);
         crate::MODULE.set(Page);
         crate::QUOTA.set(Some(q));
@@ -590,14 +608,14 @@ mod tests {
         let Some(mut q) = crate::QUOTA.take() else { panic!("quota engine dropped") };
         assert!(!q.snapshot().loading && old.send((id, QuotaSnapshot::default())).is_err());
         q.apply_profile(Ok(profile(false)));
-        assert!(q.begin(now + DEFAULT_COOLDOWN - Duration::from_millis(1)).is_none());
-        let Some((current, tx, _)) = q.begin(now + DEFAULT_COOLDOWN) else { panic!("cooldown stuck") };
+        assert!(q.begin(now + AUTO_COOLDOWN - Duration::from_millis(1), false).is_none());
+        let Some((current, tx, _)) = q.begin(now + AUTO_COOLDOWN, false) else { panic!("cooldown stuck") };
         assert!(tx.send((id, QuotaSnapshot::default())).is_ok() && !q.take_ready());
         let result = QuotaSnapshot { rows: vec![QuotaRow { id: CODEX as u64, ..Default::default() }], ..Default::default() };
         assert!(tx.send((current, result)).is_ok() && q.take_ready());
         assert_eq!((q.snapshot().rows[0].id, q.epoch()), (CODEX as u64, current));
-        let later = now + DEFAULT_COOLDOWN * 2;
-        let Some((pending, late, _)) = q.begin(later) else { panic!("missing request before disable") };
+        let later = now + AUTO_COOLDOWN * 2;
+        let Some((pending, late, _)) = q.begin(later, false) else { panic!("missing request before disable") };
         let queued = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
         assert!(late.send((pending, queued)).is_ok());
         q.clear_and_shrink();
@@ -606,8 +624,8 @@ mod tests {
         assert!(late.send((pending, QuotaSnapshot::default())).is_err());
         let mut replacement = Quota::default();
         replacement.apply_profile(Ok(profile(false)));
-        assert!(replacement.begin(later).is_none());
-        assert!(replacement.begin(later + DEFAULT_COOLDOWN).is_some());
+        assert!(replacement.begin(later, false).is_none());
+        assert!(replacement.begin(later + AUTO_COOLDOWN, false).is_some());
         let mut bytes = *b"temporary";
         wipe(&mut bytes);
         assert!(bytes.iter().all(|b| *b == 0));

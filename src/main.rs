@@ -282,14 +282,14 @@ pub(crate) fn select_module(requested: ActiveModule) {
 // presentation restoration use select_module, which never starts a request.
 pub(crate) fn enter_module(requested: ActiveModule) {
     select_module(requested);
-    if requested == ActiveModule::Quota && MODULE.get() == requested && refresh_quota() {
+    if requested == ActiveModule::Quota && MODULE.get() == requested && refresh_quota(false) {
         interaction::list_changed(false);
     }
 }
 
-fn refresh_quota() -> bool {
+fn refresh_quota(manual: bool) -> bool {
     let Some(hwnd) = MAIN_HWND.get() else { return false };
-    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd)))
+    QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, manual)))
 }
 
 // Saving a profile replaces the entire request generation, even during a fetch.

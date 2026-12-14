@@ -305,7 +305,7 @@ impl Page {
                 if !self.ui.borrow().quota_actions_enabled() { return; }
                 if id == Hit::QuotaOpen {
                     self.navigate(QUOTA_PAGE);
-                } else if crate::refresh_quota() && crate::MODULE.get() == crate::ActiveModule::Quota {
+                } else if crate::refresh_quota(true) && crate::MODULE.get() == crate::ActiveModule::Quota {
                     crate::interaction::list_changed(false);
                     crate::warn("refresh quota", crate::redraw(self.main));
                 }

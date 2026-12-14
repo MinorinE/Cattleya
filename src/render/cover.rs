@@ -55,7 +55,12 @@ impl CoverFade {
         let q = 1.0 - p;
         let d = self.direction;
         let mut layer = |img: &Image, scale, angle, shift, alpha, reveal| {
-            surf.blit_cover_layer(img, tile, radius, scale, angle + rotation, shift, alpha, reveal);
+            let angle = angle + rotation;
+            if angle == 0.0 && scale == 1.0 && shift == 0.0 && reveal == 1.0 {
+                surf.blit_cover(img, tile, radius, alpha);
+            } else {
+                surf.blit_cover_layer(img, tile, radius, scale, angle, shift, alpha, reveal);
+            }
         };
         match self.style {
             CoverTransition::Lens => {

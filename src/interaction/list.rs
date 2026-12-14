@@ -285,7 +285,7 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
             if let Some(target) = target { target.activate(); }
             changed
         }
-        Quota(render::QuotaHit::Refresh) => crate::refresh_quota(),
+        Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
         // Native focus changes are handled after capture is released, outside model mutations.
         Quota(render::QuotaHit::Configure) | TodoInput => return false,
     };

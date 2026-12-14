@@ -1,4 +1,4 @@
-//! Fixed quota endpoints. No proxy, redirects or automatic authentication.
+//! Only DeepSeek follows Windows proxy settings. No redirects, cookies or automatic authentication.
 use super::*;
 
 type Raw = *mut c_void;
@@ -80,7 +80,7 @@ fn response_status(i: usize, status: u32, now: u64, deadline: &AtomicU64,
         401 | 403 => Err("认证失败"),
         408 | 504 => Err(TIMEOUT),
         429 => {
-            let wait = retry_after().unwrap_or(900).max(DEFAULT_COOLDOWN.as_secs());
+            let wait = retry_after().unwrap_or(900).max(AUTO_COOLDOWN.as_secs());
             deadline.fetch_max(now.saturating_add(wait), Ordering::Relaxed);
             Err(LIMITED)
         }
@@ -97,8 +97,9 @@ enum Endpoint<'a> {
     DeepSeek(&'a [u8]),
 }
 
-pub(super) fn fetch(i: usize, sealed: &[u8], current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
-    let until = Instant::now() + Duration::from_secs(9);
+pub(super) fn fetch(i: usize, sealed: &[u8], retry_at: u64, current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
+    if unix_now() < retry_at { return Err(LIMITED); }
+    let until = Instant::now() + Duration::from_secs(if i == DEEPSEEK { 15 } else { 9 });
     let active = || if current() && Instant::now() < until { Ok(()) } else { Err(TIMEOUT) };
     match i {
         CODEX => request(Endpoint::Codex, &active),
@@ -119,6 +120,17 @@ pub(super) fn fetch(i: usize, sealed: &[u8], current: &dyn Fn() -> bool) -> Chec
     }
 }
 
+// WinHTTP access type and resolve/connect/send/receive timeouts in milliseconds.
+fn transport(i: usize) -> (u32, [i32; 4]) {
+    const NO_PROXY: u32 = 1;
+    const AUTOMATIC_PROXY: u32 = 4;
+    match i {
+        DEEPSEEK => (AUTOMATIC_PROXY, [3000, 5000, 5000, 8000]),
+        AGY => (NO_PROXY, [300, 500, 800, 1200]),
+        _ => (NO_PROXY, [1500, 2000, 2000, 3500]),
+    }
+}
+
 fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>) -> Checked<QuotaRow> {
     let (i, host, port, tls, path) = match endpoint {
         Endpoint::Codex => (CODEX, "chatgpt.com", 443, true, "/backend-api/wham/usage"),
@@ -135,9 +147,9 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>) -> Checked<
     };
     active()?;
     unsafe {
-        let session = Http::open(WinHttpOpen(wide("Cattleya/0.4").as_ptr(), 1, null(), null(), 0))?;
-        if i == AGY { check(WinHttpSetTimeouts(session.0, 300, 500, 800, 1200))?; }
-        else { check(WinHttpSetTimeouts(session.0, 1500, 2000, 2000, 3500))?; }
+        let (access, [resolve, connect, send, receive]) = transport(i);
+        let session = Http::open(WinHttpOpen(wide("Cattleya/0.4").as_ptr(), access, null(), null(), 0))?;
+        check(WinHttpSetTimeouts(session.0, resolve, connect, send, receive))?;
         let conn = Http::open(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
         let req = Http::open(WinHttpOpenRequest(conn.0, wide(verb).as_ptr(), wide(path).as_ptr(),
             null(), null(), null(), if tls { 0x00800000 } else { 0 }))?;
@@ -188,6 +200,26 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>) -> Checked<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_deepseek_uses_system_proxy_and_longer_timeouts() {
+        assert_eq!(transport(DEEPSEEK), (4, [3000, 5000, 5000, 8000]));
+        assert_eq!(transport(AGY), (1, [300, 500, 800, 1200]));
+        for i in [CODEX, CLAUDE] {
+            assert_eq!(transport(i), (1, [1500, 2000, 2000, 3500]));
+        }
+    }
+
+    #[test]
+    fn manual_refresh_honors_server_backoff_before_fetch() {
+        let deadline = AtomicU64::new(0);
+        let now = unix_now();
+        assert_eq!(response_status(DEEPSEEK, 429, now, &deadline, || Some(5)), Err(LIMITED));
+        let retry_at = deadline.load(Ordering::Relaxed);
+        assert_eq!(retry_at - now, 300);
+        // Even a missing key is checked after backoff. No worker, network or shared test state.
+        assert_eq!(fetch(DEEPSEEK, &[], retry_at, &|| true), Err(LIMITED));
+    }
 
     #[test]
     fn claude_rate_limit_uses_server_delay_and_retains_only_its_own_data() {

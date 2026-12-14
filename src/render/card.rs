@@ -193,7 +193,7 @@ impl Cache {
         let mini_scale = s * mini_scale_ratio(c);
         let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, plate, mini_scale));
         if let Some(shape) = &mini_plate {
-            shape.plate(surf, c, tokens, radius, m);
+            shape.plate(surf, c, tokens, radius, m, ac);
         } else {
             surf.draw_card_plate(plate, (g.r_top * s, radius), c.bg_alpha, tokens, c.surface_style);
         }
@@ -313,9 +313,7 @@ impl Cache {
         surf.reset_transform();
         surf.set_opacity(1.0);
         surf.set_clip(plate);
-        if let Some(shape) = &mini_plate {
-            shape.outline(surf, tokens, radius, m);
-        } else if apply_mask && (ae > 0.001 || self.fade.is_some()) {
+        if mini_plate.is_none() && apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(plate, radius, island_top);
         }
         Ok(())

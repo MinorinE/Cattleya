@@ -28,7 +28,7 @@ impl Form {
         match loaded {
             Ok(data) => Self {
                 data,
-                notice: "保存后请手动刷新 · 冷却 5 分钟",
+                notice: "保存后手动刷新 · DeepSeek 冷却 5 秒，其余 5 分钟",
                 statuses,
                 ..Self::default()
             },

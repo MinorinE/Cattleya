@@ -543,7 +543,7 @@ mod tests {
         CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
         crate::select_module(Quota);
         assert_eq!(MODULE.get(), Music);
-        assert!(!crate::refresh_quota());
+        assert!(!crate::refresh_quota(false));
         assert!(crate::QUOTA.with(|slot| slot.borrow().is_none()));
 
         // Simulate an enabled engine without a window or provider I/O.

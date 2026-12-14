@@ -1,9 +1,9 @@
 use super::animation::{Animation, Pace};
 use super::CoverId;
 use super::layout::{lerp, smooth};
-use super::surface::{rect, RectF, Surface};
+use super::surface::{blend_over, lerp_rgb, rect, RectF, Surface};
 use super::theme::ThemePalette;
-use crate::config::{Config, DockMode, MiniStyle};
+use crate::config::{Config, DockMode, MiniStyle, SurfaceStyle};
 use crate::smtc::MediaSnapshot;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::{Duration, Instant};
@@ -365,10 +365,10 @@ impl Shape {
 
     pub(super) fn cover(&self) -> (RectF, f32) {
         let (x, y, d, r) = match self.style {
-            MiniStyle::Capsule => (8.0, 6.0, 16.0, 8.0),
-            MiniStyle::Tab => (6.0, 6.0, 52.0, 7.0),
-            MiniStyle::HalfDisc => (5.0, 5.0, 50.0, 25.0),
-            MiniStyle::Vinyl => (6.0, 8.0, 48.0, 24.0),
+            MiniStyle::Capsule => (6.0, 4.0, 20.0, 10.0),
+            MiniStyle::Tab => (3.0, 3.0, 58.0, 7.0),
+            MiniStyle::HalfDisc => (3.0, 3.0, 54.0, 27.0),
+            MiniStyle::Vinyl => (3.0, 5.0, 54.0, 27.0),
         };
         (self.tile(x, y, d), r * self.s)
     }
@@ -401,7 +401,7 @@ impl Shape {
         let side = |edge: f32, r: f32| {
             let dx = r - edge;
             let dy = v + r;
-            f32::hypot(f32::max(dx, 0.0), dy.max(0.0)) + f32::max(dx, dy).min(0.0) - r
+            if dx > 0.0 && dy > 0.0 { dx.hypot(dy) - r } else { v.max(-edge) }
         };
         side(u, radii.0).max(side(width - u, radii.1))
     }
@@ -410,38 +410,71 @@ impl Shape {
         self.distance(x, y, self.radii(radius, morph)) <= 0.0
     }
 
-    pub(super) fn plate(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, radius: f32, m: f32) {
+    pub(super) fn plate(
+        &self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, radius: f32, m: f32, ac: f32,
+    ) {
+        let b = self.bounds;
         let radii = self.radii(radius, m);
-        use crate::config::SurfaceStyle;
-        let coverage = |x, y| (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0);
+        let corner = radii.0.max(radii.1);
         let alpha = c.surface_style.background_alpha(c.bg_alpha);
         let color = if c.bg_alpha == 0 { 0 } else { tokens.card };
-        surf.shade(self.bounds, color, |x, y| coverage(x, y) * alpha.max(1.0 / 255.0));
-        if c.surface_style == SurfaceStyle::Luminous && alpha > 0.0 {
-            let b = self.bounds;
-            let span = (b.right - b.left + b.bottom - b.top).max(1.);
-            surf.shade(b, tokens.ac, |x, y| {
-                let t = ((x - b.left + y - b.top) / span).clamp(0., 1.);
-                coverage(x, y) * alpha * (1. - t) * 0.085
-            });
-        }
-        if c.surface_style == SurfaceStyle::Glass {
-            surf.shade(self.bounds, tokens.fg, |x, y| {
-                (1. - (self.distance(x, y, radii) + 1.5).abs()).max(0.) * 0.085
-            });
-            surf.card_highlight(self.bounds, c.surface_style, coverage);
-        } else if m > 0.0 {
-            surf.card_highlight(self.bounds, c.surface_style, |x, y| m * coverage(x, y));
-        }
-    }
-
-    pub(super) fn outline(&self, surf: &mut Surface<'_>, tokens: &ThemePalette, radius: f32, m: f32) {
-        let radii = self.radii(radius, m);
-        let stroke = |x, y| {
-            let d = self.distance(x, y, radii);
-            (0.5 - d).clamp(0.0, 1.0) - (-0.5 - d).clamp(0.0, 1.0)
+        let glass = c.surface_style == SurfaceStyle::Glass;
+        let glow = c.surface_style == SurfaceStyle::Luminous && alpha > 0.0;
+        let span = b.right - b.left + b.bottom - b.top;
+        let tab = self.style == MiniStyle::Tab && ac > 0.001;
+        let line = if glass { lerp(0.085, tokens.ln.alpha, m) } else { tokens.ln.alpha };
+        let accent = lerp_rgb(tokens.ln.rgb, tokens.ac, ac);
+        let blend = |dst: &mut u32, rgb: u32, a: f32| {
+            blend_over(dst, (rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255, (a * 255.0 + 0.5) as u32);
         };
-        surf.shade(self.bounds, tokens.ln.rgb, |x, y| stroke(x, y) * tokens.ln.alpha);
+
+        surf.paint_rows(|left, y, row| {
+            let depth = (y - b.top).min(b.bottom - y);
+            let highlight = (1.0 - (y - b.top) / ((b.bottom - b.top) * 0.40)).max(0.0) * 0.045;
+            let pixel = |x: f32, d: f32| {
+                let cov = (0.5 - d).clamp(0.0, 1.0);
+                let mut dst = 0;
+                blend(&mut dst, color, cov * alpha.max(1.0 / 255.0));
+                if glow {
+                    let t = (x - b.left + y - b.top) / span;
+                    blend(&mut dst, tokens.ac, cov * alpha * (1.0 - t) * 0.085);
+                }
+                if glass {
+                    if y < b.top + 1.0 { blend(&mut dst, 0xffffff, cov * lerp(0.16, 0.33, m)); }
+                    // Restore the second glass line only as we approach the full card.
+                    blend(&mut dst, tokens.fg, (1.0 - (d + 1.5).abs()).max(0.0) * 0.085 * m);
+                }
+                blend(&mut dst, 0xffffff, highlight * if glass { cov } else { m * cov });
+                let edge = cov - (-0.5 - d).clamp(0.0, 1.0);
+                if tab && self.outer_x(x) < radii.0 {
+                    blend(&mut dst, accent, edge * lerp(line, 0.80, ac));
+                } else {
+                    blend(&mut dst, tokens.ln.rgb, edge * line);
+                }
+                dst
+            };
+
+            // At integer plate bounds only corners and the two rim pixels need the SDF.
+            let inset = if depth < corner { (corner.ceil() as i32).max(2) } else { 2 };
+            let start = (b.left as i32 + inset - left).clamp(0, row.len() as i32) as usize;
+            let end = (b.right as i32 - inset - left).clamp(start as i32, row.len() as i32) as usize;
+            let at = |i: usize| (left as f32 + i as f32) + 0.5;
+            let edges = |i: usize, pixels: &mut [u32]| {
+                for (j, dst) in pixels.iter_mut().enumerate() {
+                    let x = at(i + j);
+                    *dst = pixel(x, self.distance(x, y, radii));
+                }
+            };
+            edges(0, &mut row[..start]);
+            if glow {
+                for (i, dst) in row[start..end].iter_mut().enumerate() {
+                    *dst = pixel(at(start + i), -depth);
+                }
+            } else {
+                row[start..end].fill(pixel(at(start), -depth));
+            }
+            edges(end, &mut row[end..]);
+        });
     }
 
     pub(super) fn details(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, frame: Frame, alpha: f32) {
@@ -457,14 +490,7 @@ impl Shape {
                 self.hole(surf, tokens, 30.0, 32.0, alpha);
                 self.arm(surf, tokens.ac, frame.arm, alpha);
             }
-            MiniStyle::Tab => {
-                let radii = self.radii(0.0, 0.0);
-                surf.shade(self.bounds, tokens.ac, |x, y| {
-                    let d = self.distance(x, y, radii);
-                    let edge = (0.5 - d).clamp(0.0, 1.0) - (-0.5 - d).clamp(0.0, 1.0);
-                    alpha * edge * (radii.0 + 0.5 - self.outer_x(x)).clamp(0.0, 1.0)
-                });
-            }
+            MiniStyle::Tab => {}
         }
     }
 
@@ -627,6 +653,14 @@ mod tests {
                 let left = Config { dock_mode: DockMode::MiniLeft, ..right.clone() };
                 let r = card_rect(&right, 0.0, scale);
                 let l = card_rect(&left, 0.0, scale);
+                let bounds = rect(0., 0., width * scale, height * scale);
+                let (a, _) = Shape::new(&right, bounds, scale).cover();
+                let (b, _) = Shape::new(&left, bounds, scale).cover();
+                let gap = if style == MiniStyle::Capsule { 6. } else { 3. };
+                assert!((a.left - gap * scale).abs() < 0.001);
+                assert!((bounds.right - b.right - a.left).abs() < 0.001);
+                assert!((b.left + a.right - bounds.right).abs() < 0.001);
+                assert!(a.top > 0. && a.bottom < bounds.bottom);
                 let canvas = physical_size(&right, scale);
                 assert_eq!(r.right, canvas.cx);
                 assert_eq!(l.left, 0);
@@ -643,6 +677,73 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn mini_scanlines_match_full_sdf_layers() -> windows::core::Result<()> {
+        let mut dib = unsafe { crate::render::Dib::new(windows::Win32::Foundation::SIZE { cx: 112, cy: 140 })? };
+        let mut surf = unsafe { Surface::new(&mut dib) };
+        let mut c = Config { mini_style: MiniStyle::HalfDisc, ..Config::default() };
+        let tokens = ThemePalette::preset(c.theme);
+        for (dock, style, opacity, m) in [
+            (DockMode::MiniLeft, SurfaceStyle::Flat, 0, 0.0),
+            (DockMode::MiniRight, SurfaceStyle::Luminous, 177, 0.47),
+            (DockMode::MiniLeft, SurfaceStyle::Flat, 255, 0.93),
+        ] {
+            c.dock_mode = dock;
+            c.surface_style = style;
+            c.bg_alpha = opacity;
+            let b = if m == 0.0 { rect(3., 7., 41., 82.) } else { rect(3., 7., 105., 132.) };
+            let shape = Shape::new(&c, b, 1.25);
+            surf.clear();
+            surf.set_clip(b);
+            shape.plate(&mut surf, &c, &tokens, 16., m, 0.);
+            let fast = surf.pixels().to_vec();
+
+            surf.clear();
+            let radii = shape.radii(16., m);
+            // Independent reference: original two-sided SDF evaluated at every pixel.
+            let distance = |x, y: f32| {
+                let u = shape.outer_x(x);
+                let v = (y - b.top - (b.bottom - b.top) * 0.5).abs() - (b.bottom - b.top) * 0.5;
+                let side = |edge: f32, r: f32| {
+                    let (dx, dy) = (r - edge, v + r);
+                    dx.max(0.).hypot(dy.max(0.)) + dx.max(dy).min(0.) - r
+                };
+                side(u, radii.0).max(side(b.right - b.left - u, radii.1))
+            };
+            let cov = |x, y| (0.5 - distance(x, y)).clamp(0., 1.);
+            let alpha = style.background_alpha(opacity);
+            let color = if opacity == 0 { 0 } else { tokens.card };
+            surf.shade(b, color, |x, y| cov(x, y) * alpha.max(1.0 / 255.0));
+            if style == SurfaceStyle::Luminous {
+                let span = b.right - b.left + b.bottom - b.top;
+                surf.shade(b, tokens.ac, |x, y| cov(x, y) * alpha * (1. - (x - b.left + y - b.top) / span) * 0.085);
+            }
+            surf.card_highlight(b, style, |x, y| m * cov(x, y));
+            surf.shade(b, tokens.ln.rgb, |x, y| (cov(x, y) - (-0.5 - distance(x, y)).clamp(0., 1.)) * tokens.ln.alpha);
+            assert!(fast == surf.pixels(), "plate mismatch at m={m}");
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn folded_glass_has_one_rim_and_respects_damage() -> windows::core::Result<()> {
+        let c = Config { dock_mode: DockMode::MiniRight, mini_style: MiniStyle::Tab,
+            surface_style: SurfaceStyle::Glass, bg_alpha: 0, ..Config::default() };
+        let b = rect(0., 0., 40., 64.);
+        let shape = Shape::new(&c, b, 1.);
+        let mut dib = unsafe { crate::render::Dib::new(windows::Win32::Foundation::SIZE { cx: 40, cy: 64 })? };
+        let mut surf = unsafe { Surface::new(&mut dib) };
+        surf.clear();
+        surf.restrict_to(rect(0., 32., 4., 33.));
+        surf.set_clip(b);
+        shape.plate(&mut surf, &c, &ThemePalette::preset(c.theme), 16., 0., 1.);
+        let row = &surf.pixels()[32 * 40..33 * 40];
+        assert!(row[0] >> 24 > 1);
+        assert_eq!(&row[1..4], &[0x0100_0000; 3]);
+        assert_eq!(row[4], 0);
+        Ok(())
     }
 
     #[test]
