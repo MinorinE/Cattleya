@@ -159,6 +159,7 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let class = WNDCLASSW {
         lpfnWndProc: Some(window_proc),
         hInstance: instance,
+        hIcon: desktop::window_icon(instance).unwrap_or_default(),
         hCursor: cursor,
         hbrBackground: HBRUSH::default(),
         lpszClassName: class_name,
@@ -509,7 +510,13 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             if frame::dismiss_notification() { warn("notification session", redraw(hwnd)); }
             return LRESULT(0);
         }
+        WM_DWMCOLORIZATIONCOLORCHANGED => {
+            render::refresh_taskbar();
+            warn("taskbar colors", redraw(hwnd));
+            return LRESULT(0);
+        }
         WM_DISPLAYCHANGE | WM_SETTINGCHANGE => {
+            render::refresh_taskbar();
             runtime::try_update_renderer(render::Renderer::clear_static_cache);
             REFRESH_HZ.set(refresh_hz(hwnd));
             warn("display position",reposition_dock(hwnd));return LRESULT(0);

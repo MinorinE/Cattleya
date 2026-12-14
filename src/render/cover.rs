@@ -79,8 +79,14 @@ impl CoverFade {
     }
 }
 
+const ICON_PNG: &[u8] = include_bytes!("../../assets/cattleya-icon.png");
+
+pub(crate) unsafe fn app_image(size: u32) -> Result<Image> {
+    Cache::decode(ICON_PNG, size)
+}
+
 impl Cache {
-    pub(super) unsafe fn decode(bytes: &[u8]) -> Result<Image> {
+    unsafe fn decode(bytes: &[u8], limit: u32) -> Result<Image> {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
         let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
@@ -93,9 +99,9 @@ impl Cache {
             return Err(Error::new(E_INVALIDARG, "Empty cover dimensions"));
         }
         let converter = wic.CreateFormatConverter()?;
-        if fw > 256 || fh > 256 {
+        if fw > limit || fh > limit {
             let longest = u64::from(fw.max(fh));
-            let scaled = |n: u32| ((u64::from(n) * 256 + longest / 2) / longest).max(1) as u32;
+            let scaled = |n: u32| ((u64::from(n) * u64::from(limit) + longest / 2) / longest).max(1) as u32;
             let scaler = wic.CreateBitmapScaler()?;
             scaler.Initialize(
                 &frame,
@@ -148,7 +154,7 @@ impl Cache {
         if self.attempted_cover == id { return; }
         self.attempted_cover = id;
         if self.cover_id == id { return; }
-        match Self::decode(&m.cover_bytes) {
+        match Self::decode(&m.cover_bytes, 256) {
             Ok(decoded) => {
                 let previous = self.previous_click.take().is_some_and(|click|
                     now.saturating_duration_since(click).as_millis() < 2500);
@@ -170,6 +176,9 @@ impl Cache {
     }
 
     pub(super) fn target_theme(&self, c: &Config) -> ThemePalette {
+        if c.theme == Theme::Taskbar {
+            return super::taskbar_palette();
+        }
         if c.theme == Theme::Ambient {
             return self.ambient.unwrap_or(ThemePalette::preset(Theme::Graphite));
         }
@@ -189,6 +198,22 @@ mod tests {
             title: String::new(), artist: String::new(), album: String::new(),
             cover_hash: hash, cover_bytes: bytes.into(),
         }
+    }
+
+    #[test]
+    fn embedded_icon_decodes_and_group_resource_loads() -> Result<()> {
+        unsafe {
+            let _apartment = Apartment::enter()?;
+            for size in [32, 256] {
+                let img = app_image(size)?;
+                assert_eq!((img.w, img.h), (size, size));
+                assert!(img.pixels.iter().any(|&p| p == 0));
+                assert!(img.pixels.iter().any(|&p| p >> 24 == 255));
+            }
+            let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;
+            crate::desktop::window_icon(module.into())?;
+        }
+        Ok(())
     }
 
     #[test]

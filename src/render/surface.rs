@@ -2,6 +2,7 @@ use super::text::GlyphMask;
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::*;
 use windows::Win32::Graphics::Gdi::*;
+use crate::config::SurfaceStyle;
 use windows::Win32::UI::WindowsAndMessaging::{UpdateLayeredWindow, ULW_ALPHA};
 
 pub(crate) const MAX_DIB_EDGE: i32 = 4096;
@@ -85,10 +86,15 @@ impl Dib {
     }
 
     pub(crate) unsafe fn present_alpha(&self, hwnd: HWND, alpha: u8) -> Result<()> {
-        self.present_at(hwnd, alpha, None)
+        self.publish(hwnd, alpha, None)
     }
 
-    pub(super) unsafe fn present_at(&self, hwnd: HWND, alpha: u8, at: Option<&POINT>) -> Result<()> {
+    pub(super) unsafe fn present_at(&self, hwnd: HWND, at: Option<&POINT>) -> Result<()> {
+        self.publish(hwnd, 255, at)
+    }
+
+    // Only window visibility transitions can fade the complete premultiplied frame.
+    unsafe fn publish(&self, hwnd: HWND, fade: u8, at: Option<&POINT>) -> Result<()> {
         let screen = GetDC(None);
         if screen.is_invalid() {
             return Err(Error::from_win32());
@@ -96,7 +102,7 @@ impl Dib {
         let blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
-            SourceConstantAlpha: alpha,
+            SourceConstantAlpha: fade,
             AlphaFormat: AC_SRC_ALPHA as u8,
         };
         let result = UpdateLayeredWindow(
@@ -375,24 +381,29 @@ impl<'a> Surface<'a> {
         (top_radius, bottom_radius): (f32, f32),
         opacity: u8,
         tokens: &super::ThemePalette,
-        stroke_width: f32,
+        style: SurfaceStyle,
     ) {
         // A one-byte black fill keeps the layered window hit-testable inside the shape.
-        let (rgb, alpha) = if opacity == 0 { (0, 1) } else { (tokens.card, opacity) };
-        let alpha = f32::from(alpha) / 255.0;
-        if top_radius == bottom_radius {
+        let rgb = if opacity == 0 { 0 } else { tokens.card };
+        let alpha = style.background_alpha(opacity).max(1.0 / 255.0);
+        if style == SurfaceStyle::Luminous && opacity > 0 {
+            let glow = lerp_rgb(rgb, tokens.ac, 0.085);
+            // IslandTop is square at the top. Extend the gradient up by one radius
+            // inside the existing plate clip, preserving its rounded lower corners.
+            let top = bounds.top - (bottom_radius - top_radius).max(0.0);
+            self.fill_linear_gradient(RectF { top, ..bounds }, bottom_radius,
+                (bounds.left, bounds.top), (bounds.right, bounds.bottom),
+                &[(glow, 1.0), (rgb, 1.0), (lerp_rgb(rgb, tokens.fg, 0.025), 1.0)], alpha);
+        } else if top_radius == bottom_radius {
             self.fill_rounded_rect(bounds, bottom_radius, rgb, alpha);
         } else {
             self.fill_rounded_rect_tb(bounds, top_radius, bottom_radius, rgb, alpha);
-        }
-        if opacity == 0 {
-            return;
         }
 
         let q = self.xform_rect(bounds);
         let (hw, hh) = ((q.right - q.left) * 0.5, (q.bottom - q.top) * 0.5);
         let rad = (top_radius * self.scale).min(hw.min(hh));
-        self.card_highlight(q, |x, y| {
+        self.card_highlight(q, style, |x, y| {
             if rad == 0.0 || (q.left + rad..=q.right - rad).contains(&x) || y >= q.top + rad {
                 1.0
             } else {
@@ -400,14 +411,22 @@ impl<'a> Surface<'a> {
                 (0.5 - d).clamp(0.0, 1.0)
             }
         });
+        if style == SurfaceStyle::Glass {
+            let inner = rect(bounds.left + 1., bounds.top + 1., bounds.right - 1., bounds.bottom - 1.);
+            self.stroke_rounded_rect_tb(inner, (top_radius - 1.).max(0.), (bottom_radius - 1.).max(0.),
+                tokens.fg, 0.085);
+        }
         if top_radius == bottom_radius {
-            self.stroke_rounded_rect_width(bounds, bottom_radius, tokens.ln.rgb, tokens.ln.alpha, stroke_width);
+            self.stroke_rounded_rect_width(bounds, bottom_radius, tokens.ln.rgb, tokens.ln.alpha, 1.0);
         } else {
             self.stroke_rounded_rect_tb(bounds, top_radius, bottom_radius, tokens.ln.rgb, tokens.ln.alpha);
         }
     }
 
-    pub(super) fn card_highlight(&mut self, bounds: RectF, coverage: impl Fn(f32, f32) -> f32) {
+    pub(super) fn card_highlight(&mut self, bounds: RectF, style: SurfaceStyle, coverage: impl Fn(f32, f32) -> f32) {
+        if style == SurfaceStyle::Glass {
+            self.shade(RectF { bottom: bounds.top + 1., ..bounds }, 0xffffff, |x, y| coverage(x, y) * 0.33);
+        }
         let height = (bounds.bottom - bounds.top) * 0.40;
         if height > 0.0 {
             let top = rect(bounds.left, bounds.top, bounds.right, bounds.top + height);
@@ -1140,7 +1159,7 @@ mod tests {
             for alpha in [0, 1, 255] {
                 let mut base = image(0);
                 let mut s = Surface::from_image(&mut base);
-                s.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                s.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, SurfaceStyle::Flat);
                 let mut hit = image(0xdeadbeef);
                 let mut cached = Surface::from_image(&mut hit);
                 assert!(cached.copy_from(s.pixels()));
@@ -1149,7 +1168,7 @@ mod tests {
 
                 let mut full = image(0);
                 let mut fresh = Surface::from_image(&mut full);
-                fresh.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, 1.);
+                fresh.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, SurfaceStyle::Flat);
                 fresh.blit_cover(&cover, tile, 3. * k, 1.);
                 fresh.mask_card_corners(bounds, 6. * k, true);
                 assert_ne!(fresh.pixels(), s.pixels(), "cover must change the plate");
@@ -1159,27 +1178,31 @@ mod tests {
     }
 
     #[test]
-    fn frameless_plate_keeps_only_one_alpha_byte_inside_its_shape() {
+    fn transparent_plate_preserves_hit_area_rim_and_foreground() {
         let tokens = ThemePalette::preset(Theme::Graphite);
         let bounds = rect(2.0, 2.0, 46.0, 30.0);
         for top_radius in [0.0, 8.0] {
             let mut image = Image { w: 48, h: 32, pixels: vec![0; 48 * 32] };
             let mut surface = Surface::from_image(&mut image);
             surface.set_clip(bounds);
-            surface.draw_card_plate(bounds, (top_radius, 8.0), 0, &tokens, 1.0);
+            surface.draw_card_plate(bounds, (top_radius, 8.0), 0, &tokens, SurfaceStyle::Flat);
             let pixel = |x: usize, y: usize| surface.pixels()[y * 48 + x];
             assert_eq!(pixel(24, 14), 0x01000000, "center hit area");
-            assert_eq!(pixel(24, 5), 0x01000000, "no top highlight");
-            assert_eq!(pixel(24, 29), 0x01000000, "no outline at bottom edge");
-            assert_eq!(pixel(2, 2), if top_radius == 0.0 { 0x01000000 } else { 0 });
+            assert!(pixel(24, 5) >> 24 > 1, "top highlight");
+            assert!(pixel(24, 29) >> 24 > 1, "bottom outline");
+            assert_eq!(pixel(2, 2) == 0, top_radius != 0.);
             assert_eq!(pixel(2, 29), 0, "rounded bottom corner");
             assert_eq!(pixel(24, 30), 0, "outside plate");
-            assert!(surface.pixels().iter().all(|&p| p == 0 || p == 0x01000000));
-
-            surface.clear();
-            surface.draw_card_plate(bounds, (top_radius, 8.0), 1, &tokens, 1.0);
-            assert!(surface.pixels()[5 * 48 + 24] >> 24 > 1, "visible top highlight");
-            assert!(surface.pixels()[29 * 48 + 24] >> 24 > 1, "visible bottom outline");
+            for style in SurfaceStyle::ALL {
+                for opacity in [0, 80, 255] {
+                    surface.clear();
+                    surface.draw_card_plate(bounds, (top_radius, 8.0), opacity, &tokens, style);
+                    let expected = (style.background_alpha(opacity) * 255.).round() as u32;
+                    assert_eq!(surface.pixels()[16 * 48 + 24] >> 24, expected.max(1));
+                    surface.fill_circle(24., 16., 4., 0x1188aa, 1.);
+                    assert_eq!(surface.pixels()[16 * 48 + 24], 0xff1188aa);
+                }
+            }
         }
     }
 }

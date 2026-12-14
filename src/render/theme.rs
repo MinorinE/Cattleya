@@ -1,4 +1,7 @@
-use super::surface::Image;
+use super::surface::{lerp_rgb, Image};
+use std::cell::Cell;
+use windows::core::{w, PCWSTR};
+use windows::Win32::System::Registry::{RegGetValueW, HKEY_CURRENT_USER, RRF_RT_REG_DWORD};
 use crate::config::Theme;
 use std::time::Instant;
 
@@ -45,7 +48,7 @@ pub(super) struct ThemePair {
 impl ThemePalette {
     pub(crate) const fn preset(theme: Theme) -> Self {
         match theme {
-            Theme::Graphite | Theme::Ambient => Self {
+            Theme::Graphite | Theme::Ambient | Theme::Taskbar => Self {
                 card: 0x18191B,
                 fg: 0xE6E6E3,
                 mut_fg: 0x7D7F83,
@@ -306,9 +309,77 @@ fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
     color
 }
 
+pub(super) fn readable(rgb: u32, bg: u32, ratio: f32) -> u32 {
+    if contrast_ratio(rgb, bg) >= ratio { return rgb; }
+    hsl_to_rgb(ensure_contrast(rgb_u32_to_hsl(rgb), rgb_u32_to_hsl(bg), ratio))
+}
+
+fn taskbar_colors(light: bool, prevalence: bool, abgr: u32) -> ThemePalette {
+    let accent = (abgr & 0xff00) | ((abgr & 0xff) << 16) | ((abgr >> 16) & 0xff);
+    let neutral = if light { 0xf3f3f3 } else { 0x202020 };
+    let card = if prevalence { lerp_rgb(neutral, accent, 0.24) } else { neutral };
+    let fg = if light { 0x161719 } else { 0xf9fafb };
+    ThemePalette {
+        card,
+        fg: readable(fg, card, 7.0),
+        mut_fg: readable(lerp_rgb(card, fg, 0.72), card, 5.5),
+        ac: readable(accent, card, 5.0),
+        ln: ThemeLine { rgb: if light { 0 } else { 0xffffff }, alpha: 0.12 },
+    }
+}
+
+fn registry_dword(path: PCWSTR, name: PCWSTR) -> Option<u32> {
+    let mut value = 0u32;
+    let mut size = size_of::<u32>() as u32;
+    let result = unsafe {
+        RegGetValueW(HKEY_CURRENT_USER, path, name, RRF_RT_REG_DWORD, None,
+            Some(std::ptr::from_mut(&mut value).cast()), Some(&mut size))
+    };
+    (result.is_ok() && size == 4).then_some(value)
+}
+
+thread_local! {
+    static TASKBAR: Cell<Option<ThemePalette>> = const { Cell::new(None) };
+}
+
+pub(crate) fn refresh_taskbar() {
+    TASKBAR.set(None);
+}
+
+pub(crate) fn taskbar_palette() -> ThemePalette {
+    if let Some(palette) = TASKBAR.get() { return palette; }
+    let personalize = w!(r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize");
+    let dwm = w!(r"Software\Microsoft\Windows\DWM");
+    let palette = taskbar_colors(
+        registry_dword(personalize, w!("SystemUsesLightTheme")) == Some(1),
+        registry_dword(personalize, w!("ColorPrevalence")) == Some(1),
+        registry_dword(dwm, w!("AccentColor")).unwrap_or(0xffd77800),
+    );
+    TASKBAR.set(Some(palette));
+    palette
+}
+
 #[cfg(test)]
 mod contrast_tests {
     use super::*;
+
+    #[test]
+    fn taskbar_reads_abgr_and_keeps_both_modes_readable() {
+        for light in [true, false] {
+            let a = taskbar_colors(light, false, 0xff0000ff);
+            assert_eq!(a.card, taskbar_colors(light, false, 0xffff0000).card);
+            let red = taskbar_colors(light, true, 0xff0000ff).card;
+            assert!(red >> 16 > red & 255);
+            for prevalence in [true, false] {
+                for accent in [0, 0xffffffff, 0xff0000ff, 0xff808080, 0xffd77800, 0xff00ffff] {
+                    let t = taskbar_colors(light, prevalence, accent);
+                    for (ink, ratio) in [(t.fg, 7.), (t.mut_fg, 4.5), (t.ac, 4.5)] {
+                        assert!(contrast_ratio(ink, t.card) >= ratio, "{t:?}");
+                    }
+                }
+            }
+        }
+    }
 
     #[test]
     fn glass_text_passes_on_the_least_favorable_desktop() {

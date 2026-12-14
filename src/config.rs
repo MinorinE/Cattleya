@@ -122,6 +122,29 @@ impl CoverTransition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SurfaceStyle { Flat, Glass, Luminous }
+
+impl SurfaceStyle {
+    pub(crate) const ALL: [Self; 3] = [Self::Flat, Self::Glass, Self::Luminous];
+    pub(crate) const LABELS: [&'static str; 3] = [
+        "纯色 / Flat", "通透玻璃 / Glass", "柔光渐变 / Luminous",
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Flat => "flat",
+            Self::Glass => "glass",
+            Self::Luminous => "luminous",
+        }
+    }
+
+    pub(crate) fn background_alpha(self, opacity: u8) -> f32 {
+        let alpha = f32::from(opacity) / 255.0;
+        if self == Self::Glass { alpha * 0.88 } else { alpha }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Theme {
     Graphite,
     Vinyl,
@@ -133,10 +156,11 @@ pub(crate) enum Theme {
     Sage,
     Dusk,
     Frost,
+    Taskbar,
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 10] = [
+    pub(crate) const ALL: [Self; 11] = [
         Self::Graphite,
         Self::Vinyl,
         Self::Studio,
@@ -147,6 +171,7 @@ impl Theme {
         Self::Sage,
         Self::Dusk,
         Self::Frost,
+        Self::Taskbar,
     ];
 
     pub(crate) fn as_str(self) -> &'static str {
@@ -161,10 +186,11 @@ impl Theme {
             Self::Sage => "sage",
             Self::Dusk => "dusk",
             Self::Frost => "frost",
+            Self::Taskbar => "taskbar",
         }
     }
 
-    pub(crate) const LABELS: [&'static str; 10] = [
+    pub(crate) const LABELS: [&'static str; 11] = [
         "深邃石墨",
         "黑胶炭",
         "监听室",
@@ -175,6 +201,7 @@ impl Theme {
         "鼠尾草",
         "暮色紫",
         "霜白",
+        "跟随任务栏 / Taskbar",
     ];
 
     pub(crate) const fn preset_alpha(self) -> u8 {
@@ -266,10 +293,12 @@ macro_rules! config_fields {
         corner_radius: f32 = 18.0, (scale, MIN_CORNER_RADIUS, MAX_CORNER_RADIUS)
             => (Radius, "圆角", 0, Slider(MIN_CORNER_RADIUS, MAX_CORNER_RADIUS, 1.), 5);
 
-        "\n# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient | mist | sage | dusk | frost）\n"
+        "\n# 外观配色（theme: graphite | vinyl | studio | paper | amber | ambient | mist | sage | dusk | frost | taskbar）\n"
         theme: Theme = Theme::Graphite, choice => (ThemeKey, "配色主题", 0, Segments, 0);
+        "# 表面材质 / Surface（surface_style: flat | glass | luminous）\n"
+        surface_style: SurfaceStyle = SurfaceStyle::Flat, choice => (Material, "表面材质 / Surface", 0, Segments, 54);
         bg_color: u32 = 0x18191B, rgb => (Bg, "背景色", 3, Color, 34);
-        bg_alpha: u8 = Theme::Graphite.preset_alpha(), value => (Alpha, "不透明度", 0, Slider(0., 255., 1.), 6);
+        bg_alpha: u8 = Theme::Graphite.preset_alpha(), value => (Alpha, "背景不透明度", 0, Slider(0., 255., 1.), 6);
         title_color: u32 = 0xE6E6E3, rgb => (TitleColor, "歌名色", 3, Color, 35);
         artist_color: u32 = 0x7D7F83, rgb => (ArtistColor, "歌手色", 3, Color, 36);
         accent_color: u32 = 0xD8D8D4, rgb => (Accent, "强调色", 3, Color, 37);
@@ -758,6 +787,13 @@ mod tests {
             assert!(!migrate && saved == c);
             assert_eq!(saved.serialize(&text), text);
         }
+        assert_eq!(Config::parse("theme=graphite", |_| {}).0.surface_style, SurfaceStyle::Flat);
+        for surface_style in SurfaceStyle::ALL {
+            let mut c = Config { surface_style, bg_alpha: 81, ..Config::default() };
+            c.apply_theme_preset(Theme::Taskbar);
+            let saved = Config::parse(&c.serialize(""), |w| panic!("{w}")).0;
+            assert_eq!((saved.surface_style, saved.theme, saved.bg_alpha), (surface_style, Theme::Taskbar, 81));
+        }
         for theme in Theme::ALL {
             let (c, _) = Config::parse(&format!("theme={}", theme.as_str()), |w| panic!("{w}"));
             assert_eq!((c.theme, c.bg_alpha), (theme, theme.preset_alpha()));
@@ -773,7 +809,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 59);
+        assert_eq!(keys(&template).len(), 60);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

@@ -312,7 +312,13 @@ fn theme_swatch(surf: &mut Surface<'_>, center: (f32, f32), scale: f32, opacity:
     let (cx, cy) = (center.0 * scale, center.1 * scale);
     let radius = 9. * scale;
     let outer = 12. * scale;
-    let (bg, _, _, accent) = theme.preset_colors();
+    let (bg, accent) = if theme == Theme::Taskbar {
+        let t = crate::render::taskbar_palette();
+        (t.card, t.ac)
+    } else {
+        let (bg, _, _, accent) = theme.preset_colors();
+        (bg, accent)
+    };
     let extent = if ring > 0. { outer } else { radius } + 0.5;
     for y in (cy - extent).floor() as i32..(cy + extent).ceil() as i32 {
         for x in (cx - extent).floor() as i32..(cx + extent).ceil() as i32 {
@@ -420,7 +426,7 @@ pub(super) unsafe fn row_draw(
             let read = match k {
                 DurationSec => format!("{val} ms"),
                 ClipboardLimit => format!("{val} 条"),
-                Alpha if val == 0. => "0 · 无框".into(),
+                Alpha if val == 0. => "0 · 透明".into(),
                 Alpha => format!("{}% ({val})", (val * 100. / 255.).round()),
                 CardScale | IslandScale | MiniScale => format!("{}%", (val * 100.).round()),
                 _ => v,

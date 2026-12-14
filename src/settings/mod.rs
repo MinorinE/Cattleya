@@ -16,7 +16,7 @@ pub(crate) use state::media_for_card;
 
 use crate::{
     config::{
-        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, Theme,
+        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, SurfaceStyle, Theme,
         MAX_ARTIST_SIZE, MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
         MAX_CARD_SCALE, MAX_ISLAND_SCALE, MAX_MINI_SCALE, MAX_TITLE_SIZE, MAX_WIDTH,
         MIN_ARTIST_SIZE, MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_ISLAND_WIDTH,
@@ -137,7 +137,7 @@ impl Key {
                 None => "有逐字时间时高亮，否则显示整句。",
             }),
             ClipboardLimit => Some("应用后仅记录新复制的文本，置顶不占条数。关闭或退出即清空。"),
-            Alpha if c.bg_alpha == 0 => Some("外框与高光已隐藏，文字带轻阴影，仍可悬停和点击。"),
+            Alpha if c.bg_alpha == 0 => Some("背景透明，文字带轻阴影，高光和描边保留。"),
             _ => None,
         }
     }
@@ -145,6 +145,7 @@ impl Key {
     fn segment_names(self) -> &'static [&'static str] {
         match self {
             ThemeKey => &Theme::LABELS,
+            Material => &SurfaceStyle::LABELS,
             FontKey => &FontPreset::LABELS,
             Dock => &DOCK_NAMES,
             Mini => &MiniStyle::LABELS,
@@ -426,6 +427,7 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             style: CS_DBLCLKS,
             lpfnWndProc: Some(proc),
             hInstance: instance,
+            hIcon: crate::desktop::window_icon(instance).unwrap_or_default(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
             ..Default::default()

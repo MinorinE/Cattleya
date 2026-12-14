@@ -25,6 +25,7 @@ use windows::Win32::System::Com::{CoInitializeEx, CoUninitialize, COINIT_APARTME
 
 use self::animation::Animation;
 use self::cache::{ListKey, StaticBase};
+pub(crate) use self::cover::app_image;
 use self::cover::{CoverFade, CoverId};
 use self::surface::MAX_CARD_DIB_BYTES;
 use self::text::{ensure_fonts_for, FontCatalog, Fonts};
@@ -42,7 +43,7 @@ pub(crate) use self::layout::{
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
-pub(crate) use self::theme::{contrast_ratio, ThemePalette};
+pub(crate) use self::theme::{contrast_ratio, refresh_taskbar, taskbar_palette, ThemePalette};
 
 #[cfg(test)]
 pub(crate) fn module_content_top(c: &Config, morph: f32, depth: f32, scale: f32) -> f32 {
@@ -102,6 +103,7 @@ struct Cache {
     cover_id: Option<CoverId>,
     attempted_cover: Option<CoverId>,
     cover: Option<Image>,
+    placeholder: Option<Image>,
     fade: Option<CoverFade>,
     previous_click: Option<Instant>,
     ambient: Option<ThemePalette>,
@@ -190,7 +192,7 @@ impl Renderer {
             morph: Spring::fixed(initial, Instant::now()),
             depth: Spring::fixed(0.0, Instant::now()),
             theme: ThemeAnimator::new(),
-            cache: Cache::default(),
+            cache: Cache { placeholder: app_image(256).ok(), ..Cache::default() },
             presented: None,
             dib: None,
             fonts: None,
@@ -518,7 +520,7 @@ impl Renderer {
             Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.value)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
-        dib.present_at(hwnd, 255, origin.as_ref())?;
+        dib.present_at(hwnd, origin.as_ref())?;
         self.presented = (pose.morph >= 0.90 && view.activity.is_none()).then_some(plan);
         self.cache.list_key = list_key;
         self.mini_stamp = stamp;

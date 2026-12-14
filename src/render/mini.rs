@@ -235,6 +235,7 @@ struct Appearance {
     scale: f32,
     palette: ThemePalette,
     bg_alpha: u8,
+    surface_style: crate::config::SurfaceStyle,
     spectrum: bool,
     progress: bool,
     cover: Option<CoverId>,
@@ -251,7 +252,7 @@ impl Stamp {
         let appearance = Appearance {
             style: c.mini_style, dock: c.dock_mode, bounds: (r.left, r.top, r.right, r.bottom),
             scale: s * super::layout::mini_scale_ratio(c), palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
-            progress: c.progress_enabled, cover,
+            progress: c.progress_enabled, cover, surface_style: c.surface_style,
         };
         Self { appearance, frame }
     }
@@ -368,17 +369,26 @@ impl Shape {
 
     pub(super) fn plate(&self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, radius: f32, m: f32) {
         let radii = self.radii(radius, m);
-        if c.bg_alpha == 0 {
-            surf.shade(self.bounds, 0, |x, y| {
-                if self.distance(x, y, radii) <= 0.0 { 1.0 / 255.0 } else { 0.0 }
+        use crate::config::SurfaceStyle;
+        let coverage = |x, y| (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0);
+        let alpha = c.surface_style.background_alpha(c.bg_alpha);
+        let color = if c.bg_alpha == 0 { 0 } else { tokens.card };
+        surf.shade(self.bounds, color, |x, y| coverage(x, y) * alpha.max(1.0 / 255.0));
+        if c.surface_style == SurfaceStyle::Luminous && alpha > 0.0 {
+            let b = self.bounds;
+            let span = (b.right - b.left + b.bottom - b.top).max(1.);
+            surf.shade(b, tokens.ac, |x, y| {
+                let t = ((x - b.left + y - b.top) / span).clamp(0., 1.);
+                coverage(x, y) * alpha * (1. - t) * 0.085
             });
-        } else {
-            let coverage = |x, y| (0.5 - self.distance(x, y, radii)).clamp(0.0, 1.0);
-            let alpha = f32::from(c.bg_alpha) / 255.0;
-            surf.shade(self.bounds, tokens.card, |x, y| coverage(x, y) * alpha);
-            if m > 0.0 {
-                surf.card_highlight(self.bounds, |x, y| m * coverage(x, y));
-            }
+        }
+        if c.surface_style == SurfaceStyle::Glass {
+            surf.shade(self.bounds, tokens.fg, |x, y| {
+                (1. - (self.distance(x, y, radii) + 1.5).abs()).max(0.) * 0.085
+            });
+            surf.card_highlight(self.bounds, c.surface_style, coverage);
+        } else if m > 0.0 {
+            surf.card_highlight(self.bounds, c.surface_style, |x, y| m * coverage(x, y));
         }
     }
 

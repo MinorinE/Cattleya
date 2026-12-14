@@ -251,6 +251,7 @@ pub(super) unsafe fn draw_list(
 ) -> Result<()> {
     use ModuleHit::*;
     let shadow = c.bg_alpha == 0;
+    let background = c.surface_style.background_alpha(c.bg_alpha);
     let hot = |hit| view.hovered == Some(hit);
     let label = |surf: &mut Surface<'_>, text: &str, r: RectF, em: f32, centered, rgb, alpha| -> Result<f32> {
         let glyph = mask(write, &fonts.artist, text, r, em * s, centered)?;
@@ -261,7 +262,7 @@ pub(super) unsafe fn draw_list(
     surf.set_opacity(opacity * detail_alpha(a.deep_t));
     if let (Some(r), Some(field)) = (g.input, g.input_rect()) {
         let (bg, fg) = ModuleLayout::input_colors(tokens);
-        surf.fill_rounded_rect(r, 10.0 * s, bg, 1.0);
+        surf.fill_rounded_rect(r, 10.0 * s, bg, background);
         surf.stroke_rounded_rect_width(r, 10.0 * s, tokens.ac, if hot(TodoInput) { 0.52 } else { 0.12 }, s);
         let (x, y) = (r.left + 16.0 * s, center(r).1);
         for (dx, dy) in [(5.0 * s, 0.0), (0.0, 5.0 * s)] {
@@ -317,7 +318,7 @@ pub(super) unsafe fn draw_list(
             let item = &view.clips[i];
             let copied = view.copied == Some(i);
             if copied || hot(ClipCopy(i)) {
-                surf.fill_rounded_rect(row.primary, 8.0 * s, tokens.ac, if copied { 0.14 } else { 0.075 });
+                surf.fill_rounded_rect(row.primary, 8.0 * s, tokens.ac, background * if copied { 0.14 } else { 0.075 });
             }
             let right = if copied {
                 let feedback = RectF { left: text.right - 46.0 * s, ..text };
@@ -484,7 +485,7 @@ impl Cache {
         let radius = c.corner_radius.clamp(4.0, 18.0) * s;
         surf.reset_transform();
         surf.set_clip(g.body);
-        if let Some(image) = &self.cover {
+        if let Some(image) = self.cover.as_ref().or(self.placeholder.as_ref()) {
             if let Some(fade) = &self.fade {
                 fade.draw(surf, image, art, radius, 0.0);
             } else {

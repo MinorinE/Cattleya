@@ -449,7 +449,16 @@ unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, obje
 #[derive(Clone, Copy)]
 struct Tray { icon: HICON, owned: bool }
 
+// Shared class icon, owned by the module for the lifetime of both windows.
+pub(crate) unsafe fn window_icon(instance: HINSTANCE) -> Result<HICON> {
+    LoadIconW(instance, PCWSTR(1usize as *const u16))
+}
+
 unsafe fn badge() -> Result<HICON> {
+    let image = render::app_image(32)?;
+    if (image.w, image.h) != (32, 32) {
+        return Err(Error::new(windows::Win32::Foundation::E_FAIL, "Invalid tray image size"));
+    }
     let info = BITMAPINFO {
         bmiHeader: BITMAPINFOHEADER {
             biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32, biWidth: 32, biHeight: -32,
@@ -463,17 +472,7 @@ unsafe fn badge() -> Result<HICON> {
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "Null tray DIB"));
     }
     let pixels = std::slice::from_raw_parts_mut(pixels.cast::<u32>(), 32*32);
-    for (i, pixel) in pixels.iter_mut().enumerate() {
-        let x = (i % 32) as f32 + 0.5;
-        let y = (i / 32) as f32 + 0.5;
-        let dx = ((x-16.0).abs()-8.0).max(0.0);
-        let dy = ((y-16.0).abs()-8.0).max(0.0);
-        let alpha = (7.5-dx.hypot(dy)).clamp(0.0, 1.0);
-        let play = x >= 12.0 && x + 1.6*(y-16.0).abs() <= 23.0;
-        let (r,g,b) = if play { (255.0,255.0,255.0) } else { (244.0,93.0,98.0) };
-        *pixel = ((255.0*alpha) as u32) << 24 | ((r*alpha) as u32) << 16
-            | ((g*alpha) as u32) << 8 | (b*alpha) as u32;
-    }
+    pixels.copy_from_slice(&image.pixels);
     let mask_bits = [0u8; 128];
     let mask = CreateBitmap(32, 32, 1, 1, Some(mask_bits.as_ptr().cast()));
     let result = if mask.is_invalid() { Err(Error::from_win32()) } else {

@@ -143,7 +143,7 @@ impl Key {
             ClipboardLimit => !c.enable_clipboard,
             NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
-            Bg | TitleColor | ArtistColor | Accent => c.theme == Theme::Ambient,
+            Bg | TitleColor | ArtistColor | Accent => matches!(c.theme, Theme::Ambient | Theme::Taskbar),
             _ => false,
         }
     }
@@ -160,7 +160,7 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 54);
+        assert_eq!(ROWS.len(), 55);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();

@@ -159,7 +159,7 @@ impl Cache {
         surf.set_clip(plate);
         if strip && m == 0.0 {
             let r = (plate.bottom - plate.top) * 0.5;
-            surf.draw_card_plate(plate, (r, r), c.bg_alpha, tokens, 1.0);
+            surf.draw_card_plate(plate, (r, r), c.bg_alpha, tokens, c.surface_style);
             mini::draw_strip(surf, plate, tokens, a.progress, 1.0);
             surf.reset_transform();
             return Ok(());
@@ -197,20 +197,19 @@ impl Cache {
             }
         }
 
-        let transparent = c.bg_alpha == 0;
         let mini_scale = s * mini_scale_ratio(c);
         let mini_plate = (c.dock_mode.is_mini() && m < 1.0).then(|| mini::Shape::new(c, plate, mini_scale));
         if let Some(shape) = &mini_plate {
             shape.plate(surf, c, tokens, radius, m);
         } else {
-            surf.draw_card_plate(plate, (g.r_top * s, radius), c.bg_alpha, tokens, 1.0);
+            surf.draw_card_plate(plate, (g.r_top * s, radius), c.bg_alpha, tokens, c.surface_style);
         }
 
         // Keep the glass shadow inside the lower rim: no extra hit area or
         // pixels outside the single plate when the card shrinks at an edge.
         if c.bg_alpha != 0 && ae > 0.001 {
             let span = 6.0 * s;
-            let alpha = 0.07 * ae * f32::from(c.bg_alpha) / 255.0;
+            let alpha = 0.07 * ae * c.surface_style.background_alpha(c.bg_alpha);
             let band = rect(plate.left, plate.bottom - span, plate.right, plate.bottom);
             surf.shade(band, 0, |x, y| {
                 let depth = plate.bottom - y;
@@ -294,9 +293,7 @@ impl Cache {
         surf.set_opacity(1.0);
         surf.set_clip(plate);
         if let Some(shape) = &mini_plate {
-            if !transparent {
-                shape.outline(surf, tokens, radius, m);
-            }
+            shape.outline(surf, tokens, radius, m);
         } else if apply_mask && (ae > 0.001 || self.fade.is_some()) {
             surf.mask_card_corners(plate, radius, island_top);
         }
@@ -333,8 +330,9 @@ impl Cache {
         let stroke_width = if !portrait { 1.0 } else if island { lerp(island_s, expanded_s, q) } else { expanded_s };
         let cover_line_alpha = (tokens.ln.alpha * 0.85).clamp(0.05, 0.12);
         let rotation = mini_cover.zip(a.mini)
+            .filter(|_| self.cover.is_some())
             .map_or(0.0, |(shape, frame)| shape.cover_angle(frame, m));
-        if let Some(cover) = &self.cover {
+        if let Some(cover) = self.cover.as_ref().or(self.placeholder.as_ref()) {
             if let Some(fade) = &self.fade {
                 fade.draw(surf, cover, tile, r, rotation);
             } else if rotation != 0.0 {

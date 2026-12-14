@@ -30,6 +30,7 @@ struct AppearanceKey {
     corner_radius_bits: u32,
     palette: ThemePalette,
     bg_alpha: u8,
+    surface_style: crate::config::SurfaceStyle,
     title_size_bits: u32,
     artist_size_bits: u32,
     spectrum_enabled: bool,
@@ -59,6 +60,7 @@ impl AppearanceKey {
             corner_radius_bits: c.corner_radius.to_bits(),
             palette,
             bg_alpha: c.bg_alpha,
+            surface_style: c.surface_style,
             title_size_bits: c.title_size.to_bits(),
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
@@ -353,7 +355,8 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 23] = [
+        let edits: [fn(&mut Config); 24] = [
+            |c| c.surface_style = crate::config::SurfaceStyle::Glass,
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
             |c| c.mini_style = MiniStyle::Vinyl, |c| c.mini_scale += 0.1,
