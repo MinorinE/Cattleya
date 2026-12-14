@@ -255,7 +255,9 @@ fn list_anchors_follow_objects_across_reorder_deletion_and_resize_then_drop_on_d
     use crate::{clipboard::Clip, todo::TodoItem};
     let mut c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
     let mut todos: Vec<_> = (1..=40).map(|id| TodoItem { id, text: "same".into(), done: false }).collect();
-    let mut clips: Vec<_> = (101..=140).map(|id| Clip { id, text: id.to_string(), pinned: false }).collect();
+    let mut clips: Vec<_> = (101..=140).map(|id| Clip {
+        id, payload: crate::clipboard::Payload::Text(id.to_string()), pinned: false,
+    }).collect();
     let mut state = ListState::default();
     state.remember(Todo, Some(RowAnchor { id: 6, index: 5 }));
     state.remember(Clipboard, Some(RowAnchor { id: 110, index: 9 }));
@@ -307,7 +309,7 @@ fn action_tokens_reject_invisible_changed_and_replaced_rows_even_with_identical_
     use crate::{clipboard::Clip, todo::TodoItem};
     let c = config::Config { enable_todo: true, enable_clipboard: true, ..Default::default() };
     let todos = [TodoItem { id: 14, text: "abc".into(), done: false }];
-    let clips = [Clip { id: 25, text: "abc".into(), pinned: false }];
+    let clips = [Clip { id: 25, payload: crate::clipboard::Payload::Text("abc".into()), pinned: false }];
     let view = ModuleView { todos: &todos, clips: &clips, revision: 3, ..Default::default() };
     for (module, hit, id) in [(ActiveModule::Todo, ModuleHit::TodoToggle(0), 14),
         (ActiveModule::Clipboard, ModuleHit::ClipPin(0), 25)] {
@@ -365,7 +367,7 @@ fn presented_layered_card_reuses_the_map_then_invalidates_it_on_error_and_close(
         let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
             -30000, -30000, 400, 400, None, None, instance, None)?;
         let c = config::Config { dock_mode: DockMode::Floating, enable_clipboard: true, ..Default::default() };
-        let clips = [crate::clipboard::Clip { id: 221, text: "abc".into(), pinned: false }];
+        let clips = [crate::clipboard::Clip { id: 221, payload: crate::clipboard::Payload::Text("abc".into()), pinned: false }];
         let view = ModuleView { clips: &clips, revision: 1, ..Default::default() };
         let mut renderer = render::Renderer::new(1.0)?;
         let draw = |r: &mut render::Renderer, host| r.paint(host, &c, 96, None, None,

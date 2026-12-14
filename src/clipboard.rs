@@ -1,8 +1,11 @@
-//! Opt-in, in-memory Unicode clipboard history on the window thread.
+//! Opt-in, in-memory clipboard history on the window thread.
+mod image;
+
+use image::{ClipImage, Dib};
 
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::mem::{forget, size_of, size_of_val};
+use std::mem::{forget, size_of};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{GlobalFree, BOOL, HGLOBAL, HWND};
@@ -10,7 +13,9 @@ use windows::Win32::Foundation::{GlobalFree, BOOL, HGLOBAL, HWND};
 use crate::config::{MAX_CLIPBOARD_LIMIT, MIN_CLIPBOARD_LIMIT};
 
 // DataExchange and Memory are not enabled in the project's windows feature set.
+const CF_DIB: u32 = 8;
 const CF_UNICODETEXT: u32 = 13;
+const MAX_IMAGE_ENTRIES: usize = 5;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const GMEM_ZEROINIT: u32 = 0x0040;
 const MAX_TEXT_UNITS: usize = 64 * 1024;
@@ -37,9 +42,15 @@ extern "system" {
 }
 
 #[derive(Clone)]
+pub(crate) enum Payload {
+    Text(String),
+    Image(Rc<ClipImage>),
+}
+
+#[derive(Clone)]
 pub(crate) struct Clip {
     pub(crate) id: u64,
-    pub(crate) text: String,
+    pub(crate) payload: Payload,
     pub(crate) pinned: bool,
 }
 
@@ -92,22 +103,33 @@ impl Clipboard {
         };
         // Delayed rendering can re-enter the window procedure. Keep no RefCell
         // borrow during clipboard I/O and discard a superseded read.
-        let Some((sequence, text)) = read_text(hwnd, seen) else { return false };
+        let Some((sequence, payload)) = read_clipboard(hwnd, seen) else { return false };
+        if unsafe { GetClipboardSequenceNumber() } != sequence { return false; }
         let mut history = state.borrow_mut();
         if history.active() != Some(hwnd) || history.last_seen != seen { return false; }
         history.last_seen = sequence;
-        history.record(text)
+        history.record(payload)
     }
 
     pub(crate) fn copy(state: &RefCell<Self>, index: usize) -> bool {
-        let (hwnd, units) = {
+        let (hwnd, seen, payload) = {
             let history = state.borrow();
             let Some(hwnd) = history.active() else { return false };
             let Some(entry) = history.items().get(index) else { return false };
-            let units: Vec<u16> = entry.text.encode_utf16().chain([0]).collect();
-            (hwnd, units)
+            (hwnd, history.last_seen, entry.payload.clone())
         };
-        write_text(hwnd, &units).is_some()
+        let (format, bytes) = match payload {
+            Payload::Text(text) => (CF_UNICODETEXT, text.encode_utf16().chain([0])
+                .flat_map(u16::to_le_bytes).collect()),
+            Payload::Image(image) => {
+                let Ok(dib) = image.to_dib() else { return false };
+                (CF_DIB, dib)
+            }
+        };
+        let Some(sequence) = write_clipboard(hwnd, format, &bytes) else { return false };
+        if unsafe { GetClipboardSequenceNumber() } != sequence { return false; }
+        let history = state.borrow();
+        history.active() == Some(hwnd) && history.last_seen == seen
     }
 
     // Most writes are uniquely owned. Copy only if Win32 re-enters while
@@ -125,22 +147,38 @@ impl Clipboard {
     }
 
     fn trim(&mut self) {
-        // Pins form a stable prefix and do not consume the recent-history quota.
+        // Pins come first. Enforce the image cap before the general quota so
+        // replacing the oldest image cannot also evict an unrelated text row.
         let keep = self.pinned_count() + self.limit;
-        Rc::make_mut(&mut self.entries).truncate(keep);
+        let entries = Rc::make_mut(&mut self.entries);
+        let mut images = 0;
+        entries.retain(|entry| {
+            if matches!(entry.payload, Payload::Text(_)) { return true; }
+            images += 1;
+            images <= MAX_IMAGE_ENTRIES
+        });
+        entries.truncate(keep);
     }
 
-    fn record(&mut self, text: String) -> bool {
-        if text.trim().is_empty() { return false; }
+    fn record(&mut self, payload: Payload) -> bool {
+        use Payload::*;
+        if matches!(&payload, Text(text) if text.trim().is_empty()) { return false; }
         let first = self.pinned_count();
-        if let Some(index) = self.entries.iter().position(|entry| entry.text == text) {
-            if index <= first { return false; }
-            Rc::make_mut(&mut self.entries)[first..=index].rotate_right(1);
-        } else {
-            Rc::make_mut(&mut self.entries).insert(first, Clip { id: crate::next_row_id(), text, pinned: false });
-            self.trim();
+        if let Some(index) = self.entries.iter().position(|entry| match (&entry.payload, &payload) {
+            (Text(a), Text(b)) => a == b,
+            (Image(a), Image(b)) => (a.width, a.height, a.hash) == (b.width, b.height, b.hash),
+            _ => false,
+        }) {
+            let front = if index < first && matches!(payload, Image(_)) { 0 } else { first };
+            if index <= front { return false; }
+            Rc::make_mut(&mut self.entries)[front..=index].rotate_right(1);
+            return true;
         }
-        true
+        let id = crate::next_row_id();
+        Rc::make_mut(&mut self.entries).insert(first, Clip { id, payload, pinned: false });
+        self.trim();
+        // Five pinned images leave no slot for the incoming image.
+        self.entries.get(first).is_some_and(|entry| entry.id == id)
     }
 
     pub(crate) fn toggle_pin(&mut self, index: usize) -> bool {
@@ -222,22 +260,35 @@ fn new_external(hwnd: HWND, owner: HWND, seen: u32, sequence: u32) -> bool {
     owner != hwnd && (sequence == 0 || sequence != seen)
 }
 
-fn read_text(hwnd: HWND, seen: u32) -> Option<(u32, String)> {
-    let _open = Open::acquire(hwnd)?;
+fn read_clipboard(hwnd: HWND, seen: u32) -> Option<(u32, Payload)> {
+    let open = Open::acquire(hwnd)?;
     let owner = unsafe { GetClipboardOwner() };
     if !new_external(hwnd, owner, seen, unsafe { GetClipboardSequenceNumber() }) {
         return None;
     }
     let data = unsafe { GetClipboardData(CF_UNICODETEXT) };
+    if !data.is_invalid() {
+        let units = unsafe { GlobalSize(data) } / size_of::<u16>();
+        let locked = Locked::acquire(data)?;
+        // GlobalSize can include padding after the terminator.
+        let words = (0..units).map(|i| unsafe { *locked.ptr.add(i) });
+        let text = decode_text(words)?;
+        if !text.is_empty() {
+            return Some((unsafe { GetClipboardSequenceNumber() }, Payload::Text(text)));
+        }
+    }
+    let data = unsafe { GetClipboardData(CF_DIB) };
     if data.is_invalid() { return None; }
-    let units = unsafe { GlobalSize(data) } / size_of::<u16>();
-    let locked = Locked::acquire(data)?;
-    // GlobalSize may include padding after the NUL. Read only complete units
-    // up to the terminator, while the allocation is locked.
-    let words = (0..units).map(|i| unsafe { *locked.ptr.add(i) });
-    let text = decode_text(words)?;
-    // GetClipboardData may have rendered a delayed format and changed the sequence.
-    Some((unsafe { GetClipboardSequenceNumber() }, text))
+    let size = unsafe { GlobalSize(data) };
+    if size > isize::MAX as usize { return None; }
+    let dib = {
+        let locked = Locked::acquire(data)?;
+        Dib::parse(unsafe { std::slice::from_raw_parts(locked.ptr.cast(), size) })?
+    };
+    // Delayed rendering can change the sequence inside GetClipboardData.
+    let sequence = unsafe { GetClipboardSequenceNumber() };
+    drop(open);
+    Some((sequence, Payload::Image(Rc::new(dib.encode().ok()?))))
 }
 
 fn decode_text(words: impl IntoIterator<Item = u16>) -> Option<String> {
@@ -250,35 +301,112 @@ fn decode_text(words: impl IntoIterator<Item = u16>) -> Option<String> {
     None // Missing terminator or oversized text: never save a partial copy.
 }
 
-fn write_text(hwnd: HWND, units: &[u16]) -> Option<()> {
+fn write_clipboard(hwnd: HWND, format: u32, bytes: &[u8]) -> Option<u32> {
     // Allocate and fill first: an allocation/lock failure must not empty the clipboard.
-    let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, size_of_val(units)) };
+    let data = unsafe { GlobalAlloc(GMEM_MOVEABLE | GMEM_ZEROINIT, bytes.len()) };
     if data.is_invalid() { return None; }
     let owned = Allocation(data);
     {
         let locked = Locked::acquire(data)?;
-        unsafe { std::ptr::copy_nonoverlapping(units.as_ptr(), locked.ptr, units.len()); }
+        unsafe { std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.ptr.cast(), bytes.len()); }
     }
     let _open = Open::acquire(hwnd)?;
     if !unsafe { EmptyClipboard() }.as_bool() { return None; }
-    if unsafe { SetClipboardData(CF_UNICODETEXT, data) }.is_invalid() { return None; }
+    if unsafe { SetClipboardData(format, data) }.is_invalid() { return None; }
     forget(owned); // Only a successful SetClipboardData transfers the HGLOBAL.
-    Some(())
+    Some(unsafe { GetClipboardSequenceNumber() })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use Payload::{Image, Text};
 
     fn history(limit: usize, words: &[&str]) -> Clipboard {
         let mut history = Clipboard::default();
         history.limit = limit;
-        for word in words { history.record((*word).to_owned()); }
+        for word in words { history.record(Text((*word).to_owned())); }
         history
     }
 
     fn texts(history: &Clipboard) -> Vec<&str> {
-        history.items().iter().map(|entry| entry.text.as_str()).collect()
+        history.items().iter().filter_map(|entry| match &entry.payload {
+            Text(text) => Some(text.as_str()), Image(_) => None,
+        }).collect()
+    }
+
+    fn picture(hash: u64) -> Rc<ClipImage> {
+        Rc::new(ClipImage {
+            width: 1, height: 1, hash, png: Box::new([hash as u8]),
+            thumbnail: crate::render::Image { w: 1, h: 1, pixels: vec![0xff000000] },
+        })
+    }
+
+    fn hashes(h: &Clipboard) -> Vec<u64> {
+        h.items().iter().filter_map(|entry| match &entry.payload {
+            Image(image) => Some(image.hash), Text(_) => None,
+        }).collect()
+    }
+
+    #[test]
+    fn sixth_image_evicts_oldest_unpinned_image_before_general_limit() {
+        let mut h = history(6, &["oldest text"]);
+        for hash in 1..=6 { assert!(h.record(Image(picture(hash)))); }
+        assert_eq!(hashes(&h), [6, 5, 4, 3, 2]);
+        assert_eq!(texts(&h), ["oldest text"]);
+        assert!(h.toggle_pin(4));
+        assert!(h.record(Image(picture(7))));
+        assert_eq!(hashes(&h), [2, 7, 6, 5, 4]);
+        assert_eq!(texts(&h), ["oldest text"]);
+        h.limit = 2;
+        h.trim();
+        assert_eq!(hashes(&h), [2, 7, 6]);
+    }
+
+    #[test]
+    fn five_pinned_images_refuse_new_images_but_accept_text() {
+        let mut h = history(2, &["keep"]);
+        for i in 0..5 {
+            assert!(h.record(Image(picture(i as u64))));
+            assert!(h.toggle_pin(i));
+        }
+        assert!(!h.record(Image(picture(99))));
+        assert!(h.record(Text("new".into())));
+        assert_eq!(hashes(&h), [0, 1, 2, 3, 4]);
+        assert_eq!(texts(&h), ["new", "keep"]);
+    }
+
+    #[test]
+    fn image_hash_promotes_existing_payload_and_preserves_pin_and_id() {
+        let mut h = history(3, &[]);
+        let original = picture(1);
+        assert!(h.record(Image(original.clone())));
+        let id = h.items()[0].id;
+        assert!(h.record(Image(picture(2))));
+        assert!(h.record(Image(picture(1))));
+        assert_eq!(hashes(&h), [1, 2]);
+        assert!(h.toggle_pin(1));
+        assert!(h.toggle_pin(1));
+        assert!(h.record(Image(picture(1))));
+        assert!(!h.record(Image(picture(1))));
+        assert_eq!(hashes(&h), [1, 2]);
+        assert_eq!(h.pinned_count(), 2);
+        assert_eq!(h.items()[0].id, id);
+        assert!(matches!(&h.items()[0].payload, Image(p) if Rc::ptr_eq(p, &original)));
+    }
+
+    #[test]
+    fn disabling_drops_pinned_and_recent_image_buffers() -> Result<()> {
+        let mut h = history(3, &[]);
+        let (a, b) = (picture(1), picture(2));
+        let weak = [Rc::downgrade(&a), Rc::downgrade(&b)];
+        h.record(Image(a));
+        h.toggle_pin(0);
+        h.record(Image(b));
+        h.configure(HWND::default(), false, 30)?;
+        assert_eq!(h.entries.capacity(), 0);
+        assert!(weak.iter().all(|p| p.upgrade().is_none()));
+        Ok(())
     }
 
     #[test]
@@ -289,10 +417,10 @@ mod tests {
         crate::CLIPBOARD.set(history(3, &["keep", "delete", "clear"]));
         with_module_view(|before| {
             assert!(apply_list_action(ClipPin(2)));
-            assert_eq!(before.clips[2].text, "keep");
+            assert!(matches!(&before.clips[2].payload, Text(t) if t == "keep"));
             with_module_view(|after| {
                 assert_ne!(before.revision, after.revision);
-                assert_eq!(after.clips[0].text, "keep");
+                assert!(matches!(&after.clips[0].payload, Text(t) if t == "keep"));
                 assert!(after.clips[0].pinned);
             });
         });
@@ -302,7 +430,7 @@ mod tests {
         assert!(!apply_list_action(ClipCopy(0))); // No listener in this fixture.
         with_module_view(|view| {
             assert_eq!(view.clips.len(), 1);
-            assert_eq!(view.clips[0].text, "keep");
+            assert!(matches!(&view.clips[0].payload, Text(t) if t == "keep"));
             assert!(view.copied.is_none());
         });
         crate::CLIPBOARD.take();
@@ -314,10 +442,10 @@ mod tests {
         let mut h = history(4, &["one", "two", "three", "four"]);
         assert!(h.toggle_pin(1));
         assert!(h.toggle_pin(2));
-        assert!(h.record("one".into()));
+        assert!(h.record(Text("one".into())));
         assert_eq!(texts(&h), ["three", "two", "one", "four"]);
-        assert!(!h.record("two".into()));
-        assert!(!h.record("one".into()));
+        assert!(!h.record(Text("two".into())));
+        assert!(!h.record(Text("one".into())));
         assert_eq!(texts(&h), ["three", "two", "one", "four"]);
     }
 
@@ -325,10 +453,10 @@ mod tests {
     fn pins_survive_eviction_and_unpin_returns_to_recents() {
         let mut h = history(1, &["A"]);
         assert!(h.toggle_pin(0));
-        h.record("B".into());
+        h.record(Text("B".into()));
         assert!(h.toggle_pin(1));
-        h.record("C".into());
-        h.record("D".into());
+        h.record(Text("C".into()));
+        h.record(Text("D".into()));
         assert_eq!(texts(&h), ["A", "B", "D"]);
         assert!(h.toggle_pin(0));
         assert_eq!(texts(&h), ["B", "A"]);
@@ -340,16 +468,15 @@ mod tests {
     fn lowering_limit_trims_oldest_recents_immediately() {
         let mut h = history(30, &["keep"]);
         h.toggle_pin(0);
-        for i in 0..20 { h.record(i.to_string()); }
+        for i in 0..20 { h.record(Text(i.to_string())); }
         h.set_limit(0);
         assert_eq!(h.items().len(), 11);
-        assert_eq!(h.items()[0].text, "keep");
-        assert_eq!(h.items()[1].text, "19");
-        assert_eq!(h.items()[10].text, "10");
+        let rows = texts(&h);
+        assert_eq!((rows[0], rows[1], rows[10]), ("keep", "19", "10"));
         h.set_limit(u32::MAX);
-        for i in 20..130 { h.record(i.to_string()); }
+        for i in 20..130 { h.record(Text(i.to_string())); }
         assert_eq!(h.items().len(), 101);
-        assert_eq!(h.items()[100].text, "30");
+        assert_eq!(texts(&h)[100], "30");
     }
 
     #[test]
@@ -382,9 +509,9 @@ mod tests {
     #[test]
     fn whitespace_only_is_ignored_without_trimming_real_content() {
         let mut h = history(2, &[]);
-        assert!(!h.record(String::new()));
-        assert!(!h.record(" \t\r\n\u{3000}".into()));
-        assert!(h.record(" 多行\r\n入力 \t".into()));
+        assert!(!h.record(Text(String::new())));
+        assert!(!h.record(Text(" \t\r\n\u{3000}".into())));
+        assert!(h.record(Text(" 多行\r\n入力 \t".into())));
         assert_eq!(texts(&h), [" 多行\r\n入力 \t"]);
     }
 

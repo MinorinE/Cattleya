@@ -8,7 +8,7 @@ use super::layout::{content_rect, deep_content_size, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
 use super::{Cache, Caption, LabelMask, ThemePalette};
-use crate::{clipboard::Clip, config::Config, smtc::MediaSnapshot, todo::TodoItem};
+use crate::{clipboard::{Clip, Payload}, config::Config, smtc::MediaSnapshot, todo::TodoItem};
 use windows::core::Result;
 use windows::Win32::Foundation::RECT;
 use windows::Win32::Graphics::DirectWrite::{
@@ -344,7 +344,17 @@ pub(super) unsafe fn draw_list(
                 label(surf, "已复制", feedback, 11.0, true, tokens.ac, 1.0)?;
                 feedback.left - 3.0 * s
             } else { text.right };
-            label(surf, &preview(&item.text), RectF { right, ..text }, 13.0, false, tokens.fg, 1.0)?;
+            let (title, left) = match &item.payload {
+                Payload::Text(value) => (preview(value), text.left),
+                Payload::Image(image) => {
+                    let h = (text.bottom - text.top - 6.0 * s).min(32.0 * s);
+                    let w = (1.5 * h).min((right - text.left).max(0.0));
+                    let tile = rect(text.left, y - h * 0.5, text.left + w, y + h * 0.5);
+                    surf.blit_cover(&image.thumbnail, tile, 4.0 * s, 1.0);
+                    (format!("图片 {}×{}", image.width, image.height), tile.right + 7.0 * s)
+                }
+            };
+            label(surf, &title, RectF { left, right, ..text }, 13.0, false, tokens.fg, 1.0)?;
             if let Some(r) = row.pin {
                 let (x, y) = center(r);
                 let ink = if item.pinned { tokens.ac } else { tokens.mut_fg };
@@ -598,7 +608,9 @@ mod tests {
     fn list_layouts_map_hits_scroll_and_empty_states() {
         use ModuleHit::*;
         let todos: Vec<_> = (0..58).map(|i| TodoItem { id: i as u64 + 1, text: i.to_string(), done: i >= 2 }).collect();
-        let clips: Vec<_> = (0..58).map(|i| Clip { id: i as u64 + 1, text: i.to_string(), pinned: i == 0 }).collect();
+        let clips: Vec<_> = (0..58).map(|i| Clip {
+            id: i as u64 + 1, payload: Payload::Text(i.to_string()), pinned: i == 0,
+        }).collect();
         let c = sample();
         let quick = ModuleLayout::new(&c, 1.0, 1.0, 0.0, ActiveModule::Todo, ModuleView { todos: &todos, ..Default::default() });
         assert!(quick.input_rect().is_none() && quick.rows.len() == 2 && at(&quick, quick.footer).is_none());
