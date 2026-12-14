@@ -18,7 +18,7 @@ use crate::{inline_edit, log, settings, smtc, warn, CONFIG, WORKER};
 
 pub(crate) use dock::{
     advance_dock, arm_mini_peek, clear_dock_hover, dismiss_deep, dock_pinned, escape, frame_config,
-    folded, holding_card, landing_origin, open_module, reset_dock, settling, shown_page, toggle_dock_pin,
+    folded, holding_card, landing_origin, open_module, reset_dock, settling, shown_page, toggle_card, toggle_dock_pin,
 };
 pub(crate) use hit::{finish_resize, on_card, over_favorite, rebase_resize, resize_frame_due, seek_preview};
 pub(crate) use list::{
@@ -82,6 +82,8 @@ impl CardPress {
 enum Release { Drop, Expand, ToggleDepth, Notice(crate::notice::Hit) }
 
 thread_local! {
+    static SKIP_MIDDLE_UP: Cell<bool> = const { Cell::new(false) };
+    static VOLUME_REMAINDER: Cell<i32> = const { Cell::new(0) };
     static SEEK: Cell<Option<SeekDrag>> = const { Cell::new(None) };
     static LIST: Cell<ListState> = Cell::new(ListState::default());
     static TARGET: Cell<Option<CardTarget>> = const { Cell::new(None) };
@@ -139,7 +141,25 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
 }
 
+fn media_pointer_ready() -> bool {
+    !inline_edit::is_open() && !pointer_busy() && !crate::FULLSCREEN_HIDDEN.get()
+        && !CONFIG.with(|c| c.borrow().click_through) && !crate::runtime::switching()
+}
+
+// Some(0) still consumes a fractional Shift detent. Never pass it to a list.
+fn volume_steps(w: WPARAM) -> Option<i32> {
+    if w.0 & 0x0004 == 0 { // MK_SHIFT
+        VOLUME_REMAINDER.set(0);
+        return None;
+    }
+    let sum = VOLUME_REMAINDER.get() + i32::from((w.0 >> 16) as i16);
+    VOLUME_REMAINDER.set(sum % WHEEL_DELTA as i32);
+    Some(sum / WHEEL_DELTA as i32)
+}
+
 pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    // Down can cancel a drag or commit an inline edit before the matching up.
+    if message == WM_MBUTTONDOWN { SKIP_MIDDLE_UP.set(!media_pointer_ready()); }
     // The transition canvas has no live targets; its coordinates are not
     // those of either endpoint.
     if matches!(message, WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_RBUTTONUP) && crate::runtime::switching() {
@@ -171,12 +191,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 // Clear before ReleaseCapture can synchronously re-enter the window.
                 clear_pointer(hwnd);
                 if let (WM_LBUTTONUP, Some(target)) = (message, next) {
-                    WORKER.with(|slot| {
-                        if let Some(worker) = slot.borrow().as_ref() {
-                            worker.command(smtc::MediaCommand::Seek {
-                                track_id: drag.track_id, progress: target.progress,
-                            });
-                        }
+                    send_media(smtc::MediaCommand::Seek {
+                        track_id: drag.track_id, progress: target.progress,
                     });
                 }
                 warn("finish seek", redraw(hwnd));
@@ -200,8 +216,27 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         warn("cancel target", redraw(hwnd));
     }
     match message {
+        WM_MBUTTONUP => {
+            if !SKIP_MIDDLE_UP.take() && media_pointer_ready() && IsWindowVisible(hwnd).as_bool()
+                && on_card(hwnd, lparam) {
+                send_media(smtc::MediaCommand::PlayPause);
+            }
+            Some(LRESULT(0))
+        }
         WM_MOUSEWHEEL => {
-            route_wheel(hwnd, wparam, lparam);
+            if let Some(steps) = volume_steps(wparam) {
+                reset_wheel();
+                let (x, y) = mouse_xy(lparam);
+                let mut p = POINT { x, y };
+                if media_pointer_ready() && IsWindowVisible(hwnd).as_bool()
+                    && ScreenToClient(hwnd, &mut p).as_bool() && hit::on_card_at(hwnd, p.x, p.y) {
+                    if steps != 0 { warn("adjust endpoint volume", crate::audio::adjust_volume(steps)); }
+                } else {
+                    VOLUME_REMAINDER.set(0);
+                }
+            } else {
+                route_wheel(hwnd, wparam, lparam);
+            }
             Some(LRESULT(0))
         }
         WM_SETCURSOR if lparam.0 as u16 == HTCLIENT as u16 => {
@@ -269,6 +304,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             Some(LRESULT(0))
         }
         WM_MOUSELEAVE_MSG => {
+            VOLUME_REMAINDER.set(0);
             reset_wheel();
             let changed = hover_list(None);
             if HOVER.take().is_some() || changed || CONFIG.with(|c| !c.borrow().dock_mode.is_free()) {
@@ -417,7 +453,28 @@ fn run_control(hit: ControlHit, track_id: u64) {
             }
         },
     };
+    send_media(command);
+}
+
+pub(crate) fn send_media(command: smtc::MediaCommand) {
     WORKER.with(|slot| {
         if let Some(worker) = slot.borrow().as_ref() { worker.command(command); }
     });
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn shift_wheel_owns_partial_and_coalesced_ticks_only_while_shift_is_set() {
+        let wheel = |delta: i16, keys: usize| WPARAM(((delta as u16 as usize) << 16) | keys);
+        assert_eq!(volume_steps(wheel(120, 0)), None);
+        assert_eq!(volume_steps(wheel(60, 4)), Some(0));
+        assert_eq!(volume_steps(wheel(60, 4)), Some(1));
+        assert_eq!(volume_steps(wheel(-240, 12)), Some(-2));
+        assert_eq!(volume_steps(wheel(-60, 4)), Some(0));
+        assert_eq!(volume_steps(wheel(-120, 8)), None);
+        assert_eq!(volume_steps(wheel(-60, 4)), Some(0));
+    }
 }

@@ -86,7 +86,7 @@ impl DockInteraction {
         self.counting=self.peek>0.0 && m>=0.95 && !inside;
         let peek_end = self.counting.then(|| now + Duration::from_secs_f32(self.peek));
         let deadline = self.transition.into_iter().chain(peek_end).min();
-        (self.hover_expanded || self.peek > 0.0, deadline)
+        (self.pinned || self.hover_expanded || self.peek > 0.0, deadline)
     }
 }
 
@@ -214,10 +214,22 @@ pub(crate) fn dismiss_deep() -> bool {
 pub(crate) fn escape() -> bool {
     if dismiss_deep() { return true; }
     if DEEP_T.get() > 0.0 || CONFIG.with(|slot| slot.borrow().dock_mode.is_free()) { return false; }
+    fold_dock();
+    true
+}
+
+fn fold_dock() {
     clear_dock_hover();
     // A stationary cursor must leave before the card can open again.
     DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
-    true
+}
+
+pub(crate) fn toggle_card() {
+    if dismiss_deep() || dock_pinned() || MORPH.get() >= 0.5 {
+        fold_dock();
+    } else {
+        toggle_dock_pin();
+    }
 }
 
 pub(crate) unsafe fn open_module(hwnd: HWND, module: ActiveModule) -> Result<()> {

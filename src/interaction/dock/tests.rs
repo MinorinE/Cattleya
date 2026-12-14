@@ -180,6 +180,21 @@ fn frozen_press_never_retargets_and_capture_loss_or_drag_cancels_the_open() {
 }
 
 #[test]
+fn toggle_opens_each_dock_without_hover_and_folds_from_details() {
+    for dock_mode in DockMode::ALL.into_iter().filter(|mode| !mode.is_free()) {
+        let c = config::Config { dock_mode, ..Default::default() };
+        MORPH.set(0.0);
+        toggle_card();
+        DOCK.with(|slot| assert!(slot.borrow_mut().advance(&c, false, 0.0, Instant::now()).0));
+        MORPH.set(1.0);
+        DEEP.set(true);
+        toggle_card();
+        assert!(!DEEP.get() && !dock_pinned());
+        DOCK.with(|slot| assert!(!slot.borrow_mut().advance(&c, true, 1.0, Instant::now()).0));
+    }
+}
+
+#[test]
 fn escape_cancels_hover_until_the_cursor_leaves() {
     let c = config::Config { dock_mode: DockMode::IslandTop, ..Default::default() };
     CONFIG.with(|slot| *slot.borrow_mut() = c.clone());

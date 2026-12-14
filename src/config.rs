@@ -293,6 +293,12 @@ macro_rules! config_fields {
         lyrics_translation: bool = true, value => (LyricsTranslation, "歌词译文", 2, Switch, 31);
         karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 52);
 
+        "\n# 全局快捷键 / Global hotkeys (Ctrl/Alt/Shift/Win + A-Z/0-9/F1-F12/Space, e.g. Alt+Shift+C). 留空禁用 / Blank disables.\n"
+        hotkey_toggle: String = String::new(), hotkey => (HotkeyToggle, "主卡键 / Toggle", 2, Text, 58);
+        hotkey_play_pause: String = String::new(), hotkey => (HotkeyPlayPause, "播放键 / Play-Pause", 2, Text, 59);
+        hotkey_todo: String = String::new(), hotkey => (HotkeyTodo, "待办键 / Todo", 2, Text, 60);
+        hotkey_clipboard: String = String::new(), hotkey => (HotkeyClipboard, "剪贴板键 / Clips", 2, Text, 61);
+
         "\n# 设置窗界面状态（坐标留空表示居中）\n"
         settings_w: i32 = 760, (limit, MIN_SETTINGS_WIDTH, 3840);
         settings_h: i32 = 500, (limit, MIN_SETTINGS_HEIGHT, 2160);
@@ -320,6 +326,9 @@ macro_rules! read_ini {
     ($v:expr, $t:ty, family) => { (!$v.is_empty() && !$v.contains('\0')).then(|| $v.to_owned()) };
     ($v:expr, $t:ty, cjk) => { (!$v.contains('\0')).then(|| $v.to_owned()) };
     ($v:expr, $t:ty, position) => { if $v.is_empty() { Some(None) } else { $v.parse().ok().map(Some) } };
+    ($v:expr, $t:ty, hotkey) => {
+        ($v.is_empty() || crate::desktop::parse_hotkey($v).is_some()).then(|| $v.to_owned())
+    };
     ($v:expr, $t:ty, port) => { parse_netease_cdp_port($v) };
     ($v:expr, $t:ty, (range, $lo:expr, $hi:expr)) => {
         $v.parse::<$t>().ok().filter(|n| ($lo..=$hi).contains(n))
@@ -728,6 +737,22 @@ mod tests {
     }
 
     #[test]
+    fn global_hotkeys_default_off_and_round_trip_independently() {
+        let legacy = "favorite_hotkey=Ctrl+Alt+L\r\n";
+        let old = Config::parse(legacy, |w| panic!("{w}")).0;
+        assert!(old.hotkey_toggle.is_empty() && old.hotkey_play_pause.is_empty()
+            && old.hotkey_todo.is_empty() && old.hotkey_clipboard.is_empty());
+        let c = Config { hotkey_toggle: "Alt+Shift+C".into(), hotkey_play_pause: "Ctrl+Alt+P".into(),
+            hotkey_todo: "Win+Alt+T".into(), hotkey_clipboard: "ctrl + f12".into(), ..old };
+        let ini = c.serialize(legacy);
+        assert!(ini.starts_with(legacy));
+        assert!(Config::parse(&ini, |w| panic!("{w}")).0 == c);
+        let edited = Config::parse(&(ini + "hotkey_toggle=Alt++C\nhotkey_todo=\n"), |_| {}).0;
+        assert!(edited.hotkey_toggle.is_empty() && edited.hotkey_todo.is_empty());
+        assert_eq!(edited.hotkey_clipboard, c.hotkey_clipboard);
+    }
+
+    #[test]
     fn spectrum_and_strip_round_trip() {
         let old = Config::parse("dock_mode=strip", |w| panic!("{w}")).0;
         assert_eq!((old.spectrum_style, old.strip_lyrics, old.strip_spectrum), (SpectrumStyle::Bars, false, false));
@@ -751,7 +776,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 63);
+        assert_eq!(keys(&template).len(), 67);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

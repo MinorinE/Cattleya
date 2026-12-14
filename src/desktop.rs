@@ -24,7 +24,8 @@ use windows::{
         UI::{
             HiDpi::GetDpiForWindow,
             Input::KeyboardAndMouse::{
-                GetAsyncKeyState, SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
+                GetAsyncKeyState, RegisterHotKey, SendInput, UnregisterHotKey, HOT_KEY_MODIFIERS,
+                MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT,
                 KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, VIRTUAL_KEY, VK_CONTROL, VK_F1,
                 VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT, VK_SPACE,
             },
@@ -69,6 +70,84 @@ pub(crate) fn parse_hotkey(spec: &str) -> Option<Hotkey> {
     // Never type a bare character into whichever app happens to have focus.
     if modifiers.is_empty() { return None; }
     Some(Hotkey { modifiers, key })
+}
+
+#[derive(Clone, Copy)]
+enum Shortcut { Toggle, PlayPause, Open(ActiveModule) }
+
+thread_local! {
+    // Store only successful registrations, including the chord for queued WM_HOTKEYs.
+    static REGISTERED: Cell<[Option<(Shortcut, u32)>; 4]> = const { Cell::new([None; 4]) };
+    static HIDDEN_BY_TOGGLE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+    let chord = parse_hotkey(spec)?;
+    let mut flags = HOT_KEY_MODIFIERS::default();
+    for vk in chord.modifiers {
+        flags |= match vk {
+            VK_CONTROL => MOD_CONTROL,
+            VK_MENU => MOD_ALT,
+            VK_SHIFT => MOD_SHIFT,
+            VK_LWIN => MOD_WIN,
+            _ => return None,
+        };
+    }
+    Some((flags, u32::from(chord.key.0)))
+}
+
+pub(crate) unsafe fn sync_hotkeys(hwnd: HWND, config: Option<&config::Config>) {
+    // Release the entire old set first so two actions can exchange shortcuts.
+    for (id, binding) in REGISTERED.take().into_iter().enumerate() {
+        if binding.is_some() { warn("unregister hotkey", UnregisterHotKey(hwnd, id as i32)); }
+    }
+    let Some(c) = config else { return };
+    let bindings = [
+        (Shortcut::Toggle, &c.hotkey_toggle),
+        (Shortcut::PlayPause, &c.hotkey_play_pause),
+        (Shortcut::Open(ActiveModule::Todo), &c.hotkey_todo),
+        (Shortcut::Open(ActiveModule::Clipboard), &c.hotkey_clipboard),
+    ];
+    let mut registered = [None; 4];
+    for (id, (action, spec)) in bindings.into_iter().enumerate() {
+        if matches!(action, Shortcut::Open(module) if !module.enabled(c)) { continue; }
+        let Some((flags, key)) = global_chord(spec) else { continue };
+        if RegisterHotKey(hwnd, id as i32, flags | MOD_NOREPEAT, key).is_ok() {
+            registered[id] = Some((action, (key << 16) | flags.0));
+        }
+    }
+    REGISTERED.set(registered);
+    // A cleared or conflicting toggle must not strand a hidden floating card.
+    if registered[0].is_none() && HIDDEN_BY_TOGGLE.replace(false) {
+        warn("restore card", sync_fullscreen(hwnd));
+    }
+}
+
+pub(crate) unsafe fn on_hotkey(hwnd: HWND, id: usize, chord: LPARAM) -> Result<()> {
+    let Some(Some((action, expected))) = REGISTERED.get().get(id).copied() else { return Ok(()) };
+    if (chord.0 as u32 & !MOD_NOREPEAT.0) != expected { return Ok(()); }
+    if matches!(action, Shortcut::PlayPause) {
+        crate::interaction::send_media(smtc::MediaCommand::PlayPause);
+        return Ok(());
+    }
+    let (locked, floating, hide_fullscreen) = CONFIG.with(|slot| {
+        let c = slot.borrow();
+        (c.click_through, c.dock_mode.is_free(), c.hide_on_fullscreen)
+    });
+    if locked || crate::inline_edit::is_open() || crate::interaction::pointer_busy()
+        || crate::runtime::switching() || (hide_fullscreen && foreground_fullscreen(hwnd)) {
+        return Ok(());
+    }
+    let hide = matches!(action, Shortcut::Toggle) && floating && !HIDDEN_BY_TOGGLE.get();
+    HIDDEN_BY_TOGGLE.set(hide);
+    sync_fullscreen(hwnd)?;
+    if FULLSCREEN_HIDDEN.get() { return Ok(()); }
+    crate::notice::dismiss();
+    if let Shortcut::Open(module) = action { return open_module(hwnd, module); }
+    let _ = SetForegroundWindow(hwnd);
+    if floating { return Ok(()); }
+    crate::interaction::toggle_card();
+    redraw(hwnd)
 }
 
 fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -122,6 +201,19 @@ mod hotkey_tests {
             assert_eq!(chord.map(|v| v.key), Some(VIRTUAL_KEY(VK_F1.0 + n - 1)));
         }
         assert_eq!(parse_hotkey("ALT+Space").map(|v| v.key), Some(VK_SPACE));
+    }
+
+    #[test]
+    fn global_chords_map_modifiers_and_virtual_keys() {
+        assert_eq!(global_chord("Alt+Shift+C"), Some((MOD_ALT | MOD_SHIFT, 0x43)));
+        assert_eq!(global_chord("ctrl + ALT + p"), Some((MOD_CONTROL | MOD_ALT, 0x50)));
+        assert_eq!(global_chord("Win+Alt+T"), Some((MOD_WIN | MOD_ALT, 0x54)));
+        assert_eq!(global_chord("ctrl+0"), Some((MOD_CONTROL, 0x30)));
+        assert_eq!(global_chord("shift+Space"), Some((MOD_SHIFT, 0x20)));
+        assert_eq!(global_chord("Win+F12"), Some((MOD_WIN, 0x7B)));
+        for bad in ["", "X", "Alt+Alt+C", "Win+F13", "Ctrl++P"] {
+            assert_eq!(global_chord(bad), None);
+        }
     }
 
     #[test]
@@ -408,11 +500,13 @@ unsafe fn foreground_fullscreen(main: HWND) -> bool {
 }
 
 pub(crate) unsafe fn sync_fullscreen(hwnd: HWND) -> Result<()> {
-    let (enabled, topmost) = CONFIG.with(|slot| {
+    let (enabled, topmost, can_hide) = CONFIG.with(|slot| {
         let c = slot.borrow();
-        (c.hide_on_fullscreen, c.always_on_top)
+        (c.hide_on_fullscreen, c.always_on_top, c.dock_mode.is_free() && !c.click_through)
     });
-    let hidden = enabled && foreground_fullscreen(hwnd);
+    // Both hide reasons use the same paint, audio, timer and SWP_SHOWWINDOW gate.
+    if !can_hide { HIDDEN_BY_TOGGLE.set(false); }
+    let hidden = HIDDEN_BY_TOGGLE.get() || (enabled && foreground_fullscreen(hwnd));
     if FULLSCREEN_HIDDEN.replace(hidden) == hidden { return Ok(()); }
     sync_audio();
     if hidden {
@@ -683,6 +777,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             clear_pointer(hwnd);
             set_click_through(hwnd, locked)?;
             CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
+            sync_fullscreen(hwnd)?;
             config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
             settings::sync_external();
             redraw(hwnd)?;

@@ -418,7 +418,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
             if GetDpiForWindow(hwnd) == dpi { break; }
         }
     }
-    if c.hide_on_fullscreen != old.hide_on_fullscreen || geometry {
+    if c.hide_on_fullscreen != old.hide_on_fullscreen || c.click_through != old.click_through || geometry {
         sync_fullscreen(hwnd)?;
     }
     if player_changed {
@@ -493,6 +493,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         inline_edit::WM_TODO_REDRAW => {
             warn("refresh todo", redraw(hwnd));
+            return LRESULT(0);
+        }
+        WM_HOTKEY => {
+            warn("global hotkey", desktop::on_hotkey(hwnd, wparam.0, lparam));
             return LRESULT(0);
         }
         WM_APP_TRAY => {
@@ -623,6 +627,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_CLOSE => (),
         WM_DESTROY => {
+            desktop::sync_hotkeys(hwnd, None);
             stop_notifications();
             inline_edit::shutdown();
             stop_lyrics();

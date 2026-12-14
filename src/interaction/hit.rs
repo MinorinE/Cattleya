@@ -54,6 +54,10 @@ pub(super) fn contains(c:&config::Config,s:f32,x:i32,y:i32)->bool {
 
 pub(crate) unsafe fn on_card(hwnd:HWND,l:LPARAM)->bool {
     let (x, y) = mouse_xy(l);
+    on_card_at(hwnd, x, y)
+}
+
+pub(super) unsafe fn on_card_at(hwnd: HWND, x: i32, y: i32) -> bool {
     if MORPH.get() >= 0.90 && !crate::notice::active() {
         return presented(hwnd, |card| CONFIG.with(|s| card.contains(&s.borrow(), x, y))) == Some(true);
     }

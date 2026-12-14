@@ -49,9 +49,12 @@ macro_rules! edit {
         $c.$field = $v.parse::<f32>().ok().filter(|n| (600.0..=6000.0).contains(n))
             .ok_or_else(|| "停留时长必须在 600 到 6000 之间。".to_owned())? / 1000.
     };
-    ($c:ident, $v:ident, FavoriteHotkey, $field:ident, $ty:ty, $codec:tt, $bad:ident) => {{
+    ($c:ident, $v:ident, FavoriteHotkey, $field:ident, $ty:ty, value, $bad:ident) => {
+        edit!($c, $v, FavoriteHotkey, $field, $ty, hotkey, $bad)
+    };
+    ($c:ident, $v:ident, $k:ident, $field:ident, $ty:ty, hotkey, $bad:ident) => {{
         if !$v.is_empty() && ($v.contains(['\r', '\n']) || crate::desktop::parse_hotkey($v).is_none()) {
-            return Err("请输入有效的快捷键（如 Ctrl+Alt+L），留空禁用。".into());
+            return Err("快捷键如 Ctrl+Alt+P，留空禁用。Use Ctrl+Alt+P or leave blank.".into());
         }
         $c.$field = $v.to_owned();
     }};
@@ -163,7 +166,7 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 58);
+        assert_eq!(ROWS.len(), 62);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
@@ -178,6 +181,21 @@ mod tests {
         }
         assert!(!NotificationsShowBody.dim(&draft) && !LyricsInIsland.dim(&draft) && !ClipboardLimit.dim(&draft));
         assert_eq!(advanced_custom_count(&saved, &Config::default()), 3);
+    }
+
+    #[test]
+    fn global_hotkey_fields_validate_copy_and_clear() {
+        let mut draft = Config::default();
+        let mut saved = draft.clone();
+        for key in [HotkeyToggle, HotkeyPlayPause, HotkeyTodo, HotkeyClipboard] {
+            assert!(key.assign(&mut draft, " Shift + SPACE ").is_ok());
+            assert!(key.assign(&mut draft, "Ctrl+Ctrl+X").is_err());
+            assert!(key.assign(&mut draft, "Alt+\nX").is_err());
+            copy_field(&mut saved, &draft, key);
+            assert_eq!(key.value(&saved), "Shift + SPACE");
+            assert!(key.assign(&mut draft, "").is_ok());
+            assert!(key.value(&draft).is_empty());
+        }
     }
 
     #[test]

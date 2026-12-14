@@ -18,6 +18,25 @@ static CONSUMED: AtomicBool = AtomicBool::new(true);
 static AUDIBLE: AtomicBool = AtomicBool::new(false);
 static LEVELS: [AtomicU32; BANDS] = [const { AtomicU32::new(0) }; BANDS];
 
+fn volume_level(current: f32, steps: i32) -> f32 {
+    (current + steps as f32 * 0.04).clamp(0.0, 1.0)
+}
+
+pub(crate) unsafe fn adjust_volume(steps: i32) -> Result<()> {
+    // The UI renderer owns the COM apartment. Resolve the current endpoint per
+    // gesture so device switches and disconnected devices need no cached state.
+    let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+    let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
+    let volume: Endpoints::IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+    let current = volume.GetMasterVolumeLevelScalar()?;
+    if !current.is_finite() { return Err(E_INVALIDARG.into()); }
+    volume.SetMasterVolumeLevelScalar(volume_level(current, steps), std::ptr::null())?;
+    if steps > 0 && volume.GetMute()?.as_bool() {
+        volume.SetMute(false, std::ptr::null())?;
+    }
+    Ok(())
+}
+
 pub(crate) fn has_signal() -> bool {
     AUDIBLE.load(Ordering::Acquire)
 }
@@ -334,6 +353,16 @@ impl Spectrum {
 mod tests {
     use super::*;
     use windows::Win32::UI::WindowsAndMessaging::{MSG, PeekMessageW, PM_REMOVE};
+
+    #[test]
+    fn volume_steps_four_percent_and_clamps_at_both_ends() {
+        for (level, steps, expected) in [(0.5, 1, 0.54), (0.5, -2, 0.42), (0.5, 0, 0.5),
+            (0.99, 1, 1.0), (0.03, -1, 0.0), (1.0, 12, 1.0), (0.0, -12, 0.0)] {
+            let next = volume_level(level, steps);
+            assert!((0.0..=1.0).contains(&next));
+            assert!((next - expected).abs() < f32::EPSILON);
+        }
+    }
 
     #[test]
     fn silence_discards_partial_window_and_wakes_once_on_fresh_audio() {
