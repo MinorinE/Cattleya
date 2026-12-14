@@ -207,7 +207,7 @@ mod tests {
             for size in [32, 256] {
                 let img = app_image(size)?;
                 assert_eq!((img.w, img.h), (size, size));
-                assert!(img.pixels.iter().any(|&p| p == 0));
+                assert!(img.pixels.contains(&0));
                 assert!(img.pixels.iter().any(|&p| p >> 24 == 255));
             }
             let module = windows::Win32::System::LibraryLoader::GetModuleHandleW(None)?;

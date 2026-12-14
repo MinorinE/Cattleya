@@ -40,7 +40,7 @@ fn main() -> Result<(), Box<dyn Error>> {
     let mut group = header.to_vec();
     let mut res = Vec::new();
     record(&mut res, 0, 0, &[]); // required null resource
-    for (id, entry) in (1..=count).zip(entries.chunks_exact(16)) {
+    for (id, entry) in (1..=count).zip(entries.as_chunks::<16>().0) {
         let len = u32::from_le_bytes(entry[8..12].try_into()?) as usize;
         let start = u32::from_le_bytes(entry[12..16].try_into()?) as usize;
         let image = ico.get(start..).and_then(|data| data.get(..len))

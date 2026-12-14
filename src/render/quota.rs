@@ -7,6 +7,7 @@ use super::layout::card_rect_at;
 use super::modules::{detail_alpha, ModuleHit, ModuleView};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask};
+use super::theme::readable;
 use super::{Cache, ThemePalette};
 use crate::config::Config;
 use crate::quota::QuotaRow;
@@ -164,10 +165,29 @@ fn countdown(end: u64, now: u64) -> String {
     }
 }
 
+const AMBER: u32 = 0xffb74d;
+const SOFT_RED: u32 = 0xf57982;
+
+fn brand_color(id: u64, fallback: u32) -> u32 {
+    use crate::quota::{AGY, CLAUDE, CODEX, DEEPSEEK};
+    match usize::try_from(id).ok() {
+        Some(CODEX) => 0x10b58b,
+        Some(CLAUDE) => 0xe18058,
+        Some(AGY) => 0xab88ff,
+        Some(DEEPSEEK) => 0x4d78ff,
+        _ => fallback,
+    }
+}
+
+fn remaining_color(percent: f64, brand: u32) -> u32 {
+    if percent > 50. { brand } else if percent >= 20. { AMBER } else { SOFT_RED }
+}
+
 fn row_status(row: &QuotaRow, error: Option<&str>) -> String {
     match error {
         Some(msg) if row.cached => format!("{msg} · 缓存 {}", row.updated),
         Some(msg) => msg.to_owned(),
+        None if row.cached => format!("缓存 {}", row.updated),
         None if row.updated.is_empty() => "待刷新".to_owned(),
         None => format!("更新 {}", row.updated),
     }
@@ -195,7 +215,8 @@ impl Cache {
         };
         surf.set_clip(g.body);
         surf.set_opacity(opacity * detail_alpha(a.deep_t));
-        let warning = lerp_rgb(t.fg, 0xf49445, 0.72);
+        let background = c.surface_style.background_alpha(c.bg_alpha);
+        let warning = readable(AMBER, t.card, 4.5);
         let dot = if loading { t.ac } else if error.is_some()
             || q.is_some_and(|q| q.rows.iter().any(|row| row.error.is_some())) {
             warning
@@ -233,45 +254,61 @@ impl Cache {
             let left = r.left + if g.deep { 12.0 * s } else { 3.0 * s };
             let cy = (r.top + r.bottom) * 0.5;
             let y = if g.deep { r.top + 15.0 * s } else { cy - 3.0 * s };
-            if g.deep {
+            let tile_bg = if g.deep {
                 let tile = RectF { bottom: r.bottom - 5.0 * s, ..r };
-                surf.fill_rounded_rect(tile, 12.0 * s, t.fg, 0.052);
-            }
-            let mid = left + (right - left) * if g.deep { 0.41 } else { 0.36 };
-            let name = rect(left, y - 10.0 * s, mid, y + 10.0 * s);
-            let value = RectF { left: mid, right, ..name };
+                surf.fill_rounded_rect(tile, 12.0 * s, t.fg, 0.052 * background);
+                lerp_rgb(t.card, t.fg, 0.052 * background)
+            } else { t.card };
+            let brand = readable(brand_color(row.id, t.ac), tile_bg, 4.5);
+            surf.fill_circle(left + 3. * s, y, 2.8 * s, brand, 1.);
+            let mid = left + (right - left) * if g.deep { 0.41 } else { 0.40 };
+            let name = rect(left + 10. * s, y - 10.0 * s, mid, y + 10.0 * s);
+            let mut value = RectF { left: mid, right, ..name };
             let err = row.error.or(error);
             let em = if g.deep { 13.0 } else { 11.5 };
             text(surf, &row.name, name, em, Style::Name, t.fg, 1.)?;
             let status = row_status(row, err);
-            let ink = if err.is_some() { warning } else { t.mut_fg };
+            let badge = err.is_some() || row.cached;
+            let ink = if err.is_some() { warning } else { readable(t.mut_fg, tile_bg, 4.5) };
+            let has_balance = !row.balance.is_empty();
+            if badge || g.deep || (row.windows.is_empty() && !has_balance) {
+                let area = if g.deep && row.windows.is_empty() {
+                    rect(left, y + 11.*s, right, y + 29.*s)
+                } else { value };
+                if badge {
+                    let label = if !g.deep && row.cached { "缓存" } else { &status };
+                    let reserve = if g.deep { 0. } else if has_balance { 48. * s }
+                        else { row.windows.len() as f32 * 32. * s };
+                    let width = ((label.chars().count() as f32 * 10. + 12.) * s)
+                        .min((area.right - area.left - reserve).max(32. * s));
+                    let cy = (area.top + area.bottom) * 0.5;
+                    let pill = rect((area.right - width).max(area.left), cy - 8.*s, area.right, cy + 8.*s);
+                    let tint = if err.is_some() { AMBER } else { brand };
+                    surf.fill_rounded_rect(pill, 8.*s, tint, 0.13 * background);
+                    let fg = readable(tint, lerp_rgb(tile_bg, tint, 0.13 * background), 4.5);
+                    text(surf, label, pill, 10., Style::Button, fg, 1.)?;
+                    if !g.deep { value.right = pill.left - 3.*s; }
+                } else {
+                    text(surf, &status, area, 10.5, Style::Value, ink, 1.)?;
+                }
+            }
             if row.windows.is_empty() {
-                if !row.balance.is_empty() {
-                    text(surf, &row.balance, value, em, Style::Value, t.fg, 1.)?;
-                }
-                if g.deep {
-                    text(surf, &status, rect(left, y + 10.*s, right, y + 31.*s), 11., Style::Meta, ink, 1.)?;
-                } else if row.balance.is_empty() || err.is_some() {
-                    let area = if row.balance.is_empty() { value } else { rect(left, cy + 4.*s, right, r.bottom) };
-                    text(surf, &status, area, 10., Style::Value, ink, 1.)?;
-                }
+                text(surf, &row.balance, value, em, Style::Value, brand, 1.)?;
                 continue;
             }
-
-            if g.deep {
-                text(surf, &status, value, 11., Style::Value, ink, 1.)?;
-            } else {
-                let mut summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
+            if !g.deep {
+                let summary = row.windows.iter().map(|w| format!("{:.0}%", w.remaining))
                     .collect::<Vec<_>>().join(" / ");
-                if let Some(msg) = err { summary = format!("{msg} · {summary}"); }
-                text(surf, &summary, value, if err.is_some() { 10. } else { em }, Style::Value,
-                    if err.is_some() { warning } else { t.fg }, 1.)?;
+                let lowest = row.windows.iter().map(|w| w.remaining).fold(100., f64::min);
+                let color = readable(remaining_color(lowest, brand), tile_bg, 4.5);
+                text(surf, &summary, value, if badge { 10. } else { em }, Style::Value, color, 1.)?;
             }
             let gap = 10. * s;
             let width = (right - left + gap) / row.windows.len() as f32 - gap;
             let bottom = r.bottom - if g.deep { 12. * s } else { 3. * s };
             let bar_height = if g.deep { 3.5 * s } else { 2. * s };
             for (j, w) in row.windows.iter().enumerate() {
+                let color = readable(remaining_color(w.remaining, brand), tile_bg, 4.5);
                 let x = left + (width + gap) * j as f32;
                 if g.deep {
                     let mut label = format!("{} {:.0}%", w.label, w.remaining);
@@ -286,12 +323,12 @@ impl Cache {
                         }
                     }
                     text(surf, &label, rect(x, bottom - 24.*s, x + width, bottom - 5.*s),
-                        10.5, Style::Meta, t.fg, 0.9)?;
+                        10.5, Style::Meta, color, 1.)?;
                 }
                 let bar = rect(x, bottom - bar_height, x + width, bottom);
                 surf.fill_rounded_rect(bar, bar_height * 0.5, t.fg, 0.10);
-                let fill = RectF { right: x + width * w.remaining as f32 / 100., ..bar };
-                if fill.right > x { surf.fill_rounded_rect(fill, bar_height * 0.5, t.ac, 0.95); }
+                let fill = RectF { right: x + width * w.remaining.clamp(0., 100.) as f32 / 100., ..bar };
+                if fill.right > x { surf.fill_rounded_rect(fill, bar_height * 0.5, color, 1.); }
             }
         }
         self.quota_masks.0.truncate(index);
@@ -313,6 +350,21 @@ mod tests {
     use super::*;
     use crate::config::{CardStyle, DockMode, MIN_HEIGHT, MIN_WIDTH};
     use crate::quota::QuotaSnapshot;
+
+    #[test]
+    fn remaining_thresholds_are_inclusive_and_brand_colors_distinct() {
+        let mut colors = std::collections::BTreeSet::new();
+        for id in 0..4 {
+            let brand = brand_color(id, 0);
+            assert!(colors.insert(brand));
+            for (percent, color) in [(19.99, SOFT_RED), (20., AMBER), (50., AMBER), (50.01, brand)] {
+                assert_eq!(remaining_color(percent, brand), color);
+                for bg in [0x18191b, 0xf4f1e9] {
+                    assert!(super::super::contrast_ratio(readable(color, bg, 4.5), bg) >= 4.5);
+                }
+            }
+        }
+    }
 
     #[test]
     fn a_blocked_window_is_not_a_cached_response() {

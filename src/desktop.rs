@@ -451,7 +451,7 @@ struct Tray { icon: HICON, owned: bool }
 
 // Shared class icon, owned by the module for the lifetime of both windows.
 pub(crate) unsafe fn window_icon(instance: HINSTANCE) -> Result<HICON> {
-    LoadIconW(instance, PCWSTR(1usize as *const u16))
+    LoadIconW(instance, PCWSTR(std::ptr::without_provenance(1)))
 }
 
 unsafe fn badge() -> Result<HICON> {
