@@ -175,10 +175,11 @@ pub(super) fn island_axis(c: &config::Config, monitor: &MONITORINFO, s: f32, m: 
     (base, lo, (work.right - r.right).max(lo))
 }
 
-pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
-    if c.dock_mode.is_free() && !move_floating {return Ok(());}
-    let dpi=GetDpiForWindow(hwnd);
-    if dpi==0 {return Err(Error::from_win32());}
+// One placement calculation for immediate moves, the switch destination and
+// the island's folded anchor. An expanded island may be pushed away from an edge.
+pub(crate) unsafe fn configured_origin(
+    hwnd: HWND, c: &config::Config, dpi: u32, morph: f32, depth: f32,
+) -> Result<POINT> {
     let px = |v| physical(v, dpi);
     let size = || render::physical_size(c, render::effective_scale(c, dpi));
     let mi=monitor_bounds(hwnd)?;
@@ -211,14 +212,48 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
                 let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
                 tb.top + margin + pill_h - size().cy
             };
-            let (base, lo, hi) = island_axis(c, &monitor, render::effective_scale(c, dpi), MORPH.get(), DEEP_T.get());
+            let (base, lo, hi) = island_axis(c, &monitor, render::effective_scale(c, dpi), morph, depth);
             (base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y)
         }
         DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight | DockMode::Strip => {
-            let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), MORPH.get(), DEEP_T.get());
+            let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), morph, depth);
             (p.x, p.y)
         }
     };
+    Ok(POINT { x, y })
+}
+
+fn align_strip(c: &mut config::Config, island: &config::Config, p: POINT, work: RECT, dpi: u32) {
+    let old = render::card_rect(island, 0.0, render::effective_scale(island, dpi));
+    let s = render::effective_scale(c, dpi);
+    let r = render::card_rect(c, 0.0, s);
+    let delta = render::anchor_delta(c, s);
+    let at = fit_visible(POINT {
+        x: p.x + (old.left + old.right - r.left - r.right) / 2,
+        y: p.y + (old.top + old.bottom - r.top - r.bottom) / 2,
+    }, r, work);
+    // Unlike a drag, switching does not snap a nearby center to an edge or
+    // overwrite the original island_offset_x.
+    c.x = saved_axis(at.x - delta.x, work.left - r.left - delta.x, work.right - r.right - delta.x, dpi);
+    c.y = saved_axis(at.y - delta.y, work.top - r.top - delta.y, work.bottom - r.bottom - delta.y, dpi);
+}
+
+pub(crate) unsafe fn align_new_strip(hwnd: HWND, c: &mut config::Config) -> Result<()> {
+    if c.dock_mode != DockMode::Strip { return Ok(()); }
+    let old = CONFIG.with(|slot| slot.borrow().clone());
+    if !matches!(old.dock_mode, DockMode::Island | DockMode::IslandTop) { return Ok(()); }
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    let origin = configured_origin(hwnd, &old, dpi, 0.0, 0.0)?;
+    align_strip(c, &old, origin, monitor_bounds(hwnd)?.rcWork, dpi);
+    Ok(())
+}
+
+pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->Result<()> {
+    if c.dock_mode.is_free() && !move_floating {return Ok(());}
+    let dpi=GetDpiForWindow(hwnd);
+    if dpi==0 {return Err(Error::from_win32());}
+    let POINT { x, y } = configured_origin(hwnd, c, dpi, MORPH.get(), DEEP_T.get())?;
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
     REFRESH_HZ.set(refresh_hz(hwnd));
     Ok(())
@@ -301,7 +336,10 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
             ("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string()),
             ("island_offset_x", &offset.to_string()),
         ]),
-        DockMode::Island | DockMode::IslandTop | DockMode::Strip => config::update_keys(&[("dock_mode", mode.as_str())]),
+        DockMode::Strip => config::update_keys(&[
+            ("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string()),
+        ]),
+        DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
         DockMode::MiniLeft | DockMode::MiniRight =>
             config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
         DockMode::Floating =>

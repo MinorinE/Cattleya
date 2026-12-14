@@ -25,7 +25,7 @@ pub(crate) use list::{
     apply_list_action, list_changed, list_deadline, release_disabled, submit_todo, sync_inline, with_module_view,
 };
 pub(crate) use placement::{
-    card_screen_rect, dock_frame_origin, float_from_strip, monitor_bounds, position, save_position, settings_origin,
+    align_new_strip, card_screen_rect, configured_origin, dock_frame_origin, float_from_strip, monitor_bounds, position, save_position, settings_origin,
 };
 
 use dock::{move_press, press_card, release_card, DockInteraction, Landing};
@@ -140,6 +140,11 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
 }
 
 pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    // The transition canvas has no live targets; its coordinates are not
+    // those of either endpoint.
+    if matches!(message, WM_MOUSEWHEEL | WM_LBUTTONDOWN | WM_MOUSEMOVE | WM_RBUTTONUP) && crate::runtime::switching() {
+        return Some(LRESULT(0));
+    }
     if let Some(press) = CARD_PRESS.get() {
         let lost = matches!(message, WM_CAPTURECHANGED | WM_CANCELMODE | WM_KILLFOCUS
             | WM_RBUTTONDOWN | WM_MBUTTONDOWN | WM_XBUTTONDOWN)

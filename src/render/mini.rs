@@ -49,12 +49,35 @@ pub(super) fn draw_strip(
 ) -> Option<RectF> {
     let (lyrics, spectrum) = strip_content(c);
     let h = bounds.bottom - bounds.top;
-    let track = if lyrics || spectrum {
-        rect(bounds.left + h * 0.5, bounds.bottom - 3.5 * s, bounds.right - h * 0.5, bounds.bottom - 2.0 * s)
-    } else {
-        let inset = h * 0.25;
-        rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset)
-    };
+    if lyrics || spectrum {
+        // The fill is part of the capsule, not an extra miniature track.
+        let w = bounds.right - bounds.left;
+        let cx = bounds.left + w * 0.5;
+        let cy = bounds.top + h * 0.5;
+        let r = h * 0.5;
+        let edge = bounds.left + w * a.progress.clamp(0.0, 1.0);
+        if edge > bounds.left {
+            surf.shade(RectF { right: edge, ..bounds }, tokens.ac, |x, y| {
+                let d = super::surface::rrect_sdf(x, y, cx, cy, w * 0.5 - r, 0., r);
+                (0.5 - d).min(edge + 0.5 - x).clamp(0., 1.) * 0.18 * alpha
+            });
+        }
+        let mut left = bounds.left + r;
+        if spectrum {
+            let (meter, style) = if lyrics {
+                // Four groups of three bands, just like the island's small icon.
+                let mark = rect(left, cy - 8.5 * s, left + 24. * s, cy + 8.5 * s);
+                left = mark.right + 8. * s;
+                (mark, crate::config::SpectrumStyle::Mirror)
+            } else {
+                (rect(cx - 38. * s, cy - 6. * s, cx + 38. * s, cy + 6. * s), c.spectrum_style)
+            };
+            super::spectrum::draw(surf, style, a, meter, tokens.ac, 0.94 * alpha);
+        }
+        return lyrics.then(|| rect(left, bounds.top + 2. * s, bounds.right - r, bounds.bottom - 2. * s));
+    }
+    let inset = h * 0.25;
+    let track = rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
     let radius = (track.bottom - track.top) * 0.5;
     surf.fill_rounded_rect(track, radius, tokens.ac, 0.18 * alpha);
     let width = (track.right - track.left) * a.progress.clamp(0.0, 1.0);
@@ -64,14 +87,7 @@ pub(super) fn draw_strip(
         let played = rect(track.left, cy - r, track.left + width, cy + r);
         surf.fill_rounded_rect(played, r, tokens.ac, 0.94 * alpha);
     }
-    let mut right = track.right;
-    if spectrum {
-        let left = if lyrics { right - 54.0 * s } else { track.left };
-        let meter = rect(left, bounds.top + 3.0 * s, right, track.top - 2.0 * s);
-        super::spectrum::draw(surf, c.spectrum_style, a, meter, tokens.ac, 0.86 * alpha);
-        right = left - 8.0 * s;
-    }
-    lyrics.then(|| rect(track.left, bounds.top + 2.0 * s, right, track.top - 1.0 * s))
+    None
 }
 
 #[derive(Clone, Copy)]
@@ -366,7 +382,7 @@ impl Shape {
         }
     }
 
-    fn radii(&self, expanded_radius: f32, morph: f32) -> (f32, f32) {
+    pub(super) fn radii(&self, expanded_radius: f32, morph: f32) -> (f32, f32) {
         let folded = match self.style {
             MiniStyle::Capsule => 16.0,
             MiniStyle::Tab => 10.0,
@@ -533,6 +549,33 @@ mod tests {
             c.bg_alpha = 0;
             assert!(stamp(&c).damage(&glass, &c).is_none());
         }
+    }
+
+    #[test]
+    fn enhanced_strip_fill_and_meter_are_inside_the_capsule() -> windows::core::Result<()> {
+        let mut a = Animation::new();
+        a.progress = 0.5;
+        let mut c = Config { dock_mode: DockMode::Strip, strip_spectrum: true, enable_lyrics: true, ..Default::default() };
+        let mut dib = unsafe { crate::render::Dib::new(windows::Win32::Foundation::SIZE { cx: 264, cy: 26 })? };
+        let mut surf = unsafe { Surface::new(&mut dib) };
+        let tokens = ThemePalette::preset(c.theme);
+        for style in crate::config::SpectrumStyle::ALL {
+            c.spectrum_style = style;
+            surf.clear();
+            assert!(draw_strip(&mut surf, rect(0., 0., 136., 18.), &tokens, &c, &a, 1., 1.).is_none());
+            let pixels = surf.pixels();
+            assert_eq!(pixels[0], 0);
+            assert!(pixels[264 * 9 + 17] != 0);
+            assert_eq!(pixels[264 * 9 + 119], 0);
+            assert!(pixels.chunks_exact(264).all(|row| row[107..].iter().all(|&p| p == 0)));
+            assert!(pixels.chunks_exact(264).any(|row| row[68..106].iter().any(|&p| p != 0)));
+        }
+        c.strip_lyrics = true;
+        surf.clear();
+        let band = draw_strip(&mut surf, rect(0., 0., 264., 26.), &tokens, &c, &a, 1., 1.);
+        assert_eq!(band.map(|b| (b.left, b.right)), Some((45., 251.)));
+        assert!(surf.pixels().chunks_exact(264).any(|row| row[13..37].iter().any(|&p| p >> 24 > 50)));
+        Ok(())
     }
 
     #[test]

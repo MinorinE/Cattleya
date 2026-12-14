@@ -78,7 +78,7 @@ pub(crate) fn karaoke_time(caption: &Option<crate::lyrics::Caption>,
 pub(crate) unsafe fn redraw(hwnd: HWND) -> Result<()> {
     let result = redraw_inner(hwnd);
     if result.is_err() {
-        crate::runtime::try_update_renderer(render::Renderer::clear_static_cache);
+        crate::runtime::try_update_renderer(render::Renderer::suspend);
         crate::inline_edit::suspend();
     }
     result

@@ -332,7 +332,9 @@ impl Page {
                 let mut u = self.ui.borrow_mut();
                 let previous = u.draft.dock_mode;
                 u.set(k, i.to_string());
-                if k == Dock && previous == DockMode::Strip && u.draft.dock_mode.is_free() {
+                if k == Dock && u.draft.dock_mode == DockMode::Strip {
+                    crate::warn("anchor strip", crate::interaction::align_new_strip(self.main, &mut u.draft));
+                } else if k == Dock && previous == DockMode::Strip && u.draft.dock_mode.is_free() {
                     crate::warn("expand strip", crate::interaction::float_from_strip(self.main, &mut u.draft));
                 }
             }

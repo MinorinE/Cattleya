@@ -83,6 +83,16 @@ pub(super) fn try_update_renderer(update: impl FnOnce(&mut render::Renderer)) {
     });
 }
 
+pub(super) fn switching() -> bool {
+    RENDERER.with(|slot| slot.try_borrow().is_ok_and(|r| r.as_ref().is_some_and(render::Renderer::switching)))
+}
+
+pub(super) unsafe fn begin_switch(hwnd: HWND) {
+    if !FULLSCREEN_HIDDEN.get() {
+        try_update_renderer(|r| warn("capture card", r.begin_switch(hwnd)));
+    }
+}
+
 pub(super) fn start_workers(hwnd: HWND, config: &config::Config) -> Result<()> {
     let smtc_handle = smtc::start(hwnd, config).map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
@@ -152,6 +162,13 @@ pub(super) fn stop_lyrics() {
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
 pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
+    // Preview isolates module permissions. Enabling lyrics can therefore
+    // change the folded Strip for the first time only on Apply.
+    let resize_strip = CONFIG.with(|slot| {
+        let old = slot.borrow();
+        old.dock_mode == DockMode::Strip && old.strip_lyrics && old.enable_lyrics != c.enable_lyrics
+    });
+    if resize_strip { begin_switch(hwnd); }
     let (changed, closing, lyrics_changed, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_todo, v.enable_clipboard, v.clipboard_limit,
@@ -205,7 +222,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         interaction::discard_pointer(hwnd);
         select_module(MODULE.get());
         let shown = CONFIG.with(|slot| slot.borrow().clone());
-        warn("place modules", position(hwnd, &shown, true));
+        if !switching() { warn("place modules", position(hwnd, &shown, true)); }
         warn("update modules", redraw(hwnd));
     }
     listening

@@ -299,3 +299,33 @@ fn snap_prefers_the_closer_edge_and_resolves_equal_distances_to_the_left() {
         assert_eq!(snap_mode(RECT { left, right, ..Default::default() }, work, 10), mode);
     }
 }
+
+#[test]
+fn strip_restores_folded_island_center_or_nearest_safe_edge() {
+    let work = RECT { left: -1920, top: -120, right: 0, bottom: 960 };
+    for dock_mode in [DockMode::Island, DockMode::IslandTop] {
+        let old = config::Config { dock_mode, island_offset_x: 92, ..Default::default() };
+        for dpi in [96, 120, 144, 192] {
+            let s = render::effective_scale(&old, dpi);
+            let pill = render::card_rect(&old, 0., s);
+            for (strip_lyrics, strip_spectrum) in [(false,false), (false,true), (true,false), (true,true)] {
+                let mut c = config::Config { dock_mode: DockMode::Strip, enable_lyrics: true,
+                    strip_lyrics, strip_spectrum, ..old.clone() };
+                let strip = render::card_rect(&c, 0., s);
+                for (cx, cy) in [(-955, 413), (-1919, work.top), (-1, work.bottom + 32)] {
+                    let p = POINT { x: cx - (pill.left + pill.right) / 2, y: cy - (pill.top + pill.bottom) / 2 };
+                    align_strip(&mut c, &old, p, work, dpi);
+                    let anchor = dock_origin(&c, s, work, saved_origin(&c, dpi), 0., 0.);
+                    let left = anchor.x + strip.left;
+                    let top = anchor.y + strip.top;
+                    let w = strip.right - strip.left;
+                    let h = strip.bottom - strip.top;
+                    assert!(left >= work.left && left + w <= work.right && top >= work.top && top + h <= work.bottom);
+                    assert!(left.abs_diff((cx - w / 2).clamp(work.left, work.right - w)) <= 2);
+                    assert!(top.abs_diff((cy - h / 2).clamp(work.top, work.bottom - h)) <= 2);
+                    assert_eq!(c.island_offset_x, old.island_offset_x);
+                }
+            }
+        }
+    }
+}

@@ -2,8 +2,8 @@ use crate::{
     config::{self, CardStyle, DockMode},
     frame::{modal, redraw, sync_dock_timer, sync_window_timer, PACE},
     interaction::{
-        clear_dock_hover, clear_pointer, dismiss_deep, dock_pinned, monitor_bounds, open_module,
-        position, save_position, toggle_dock_pin,
+        clear_pointer, dismiss_deep, dock_pinned, monitor_bounds, open_module,
+        save_position, toggle_dock_pin,
     },
     log, reload, render::{self, ActiveModule, Pace}, reposition_dock, set_click_through, settings, smtc,
     sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
@@ -666,23 +666,16 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
                 let logical = (f64::from(x) / scale).round();
                 c.x = if first <= last { logical.clamp(first, last) } else { logical } as i32;
             }
-            clear_pointer(hwnd);
-            clear_dock_hover();
-            position(hwnd, &c, c.dock_mode.is_free())?;
-            CONFIG.with(|slot| *slot.borrow_mut() = c);
+            crate::interaction::align_new_strip(hwnd, &mut c)?;
+            crate::preview_settings(hwnd, &c)?;
             save_position(hwnd, false)?;
-            redraw(hwnd)?;
         }
         id @ 20..=21 => {
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.card_style = styles[(id - 20) as usize].0;
-            clear_pointer(hwnd);
-            position(hwnd, &c, true)?;
-            let style = c.card_style;
-            CONFIG.with(|slot| *slot.borrow_mut() = c);
-            config::update_keys(&[("card_style", style.as_str())]);
+            crate::preview_settings(hwnd, &c)?;
+            config::update_keys(&[("card_style", c.card_style.as_str())]);
             settings::sync_external();
-            redraw(hwnd)?;
         }
         1 => reload(hwnd)?,
         2 => {

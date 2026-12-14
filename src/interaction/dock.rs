@@ -247,7 +247,8 @@ pub(crate) unsafe fn advance_dock(
     // Hold card and dock levels, but never hold a stale seek across a track change.
     if let Some(expanded) = held_level() { return (expanded, None); }
     let mut screen = POINT::default();
-    let have_cursor = !config.dock_mode.is_free() && !config.click_through && GetCursorPos(&mut screen).is_ok();
+    let have_cursor = !config.dock_mode.is_free() && !config.click_through
+        && !crate::runtime::switching() && GetCursorPos(&mut screen).is_ok();
     let mut cursor = screen;
     let resizing = RESIZING.get().is_some_and(|drag| drag.edge != ResizeEdge::Corner);
     let inside=!resizing && !config.dock_mode.is_free() && !config.click_through &&

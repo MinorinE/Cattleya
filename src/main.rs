@@ -378,6 +378,12 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
         runtime::try_update_renderer(render::Renderer::clear_static_cache);
         interaction::discard_pointer(hwnd);
     }
+    if dock_changed || c.card_style != old.card_style
+        || (c.dock_mode.is_mini() && c.mini_style != old.mini_style)
+        || (c.dock_mode == config::DockMode::Strip && geometry
+            && (c.strip_lyrics != old.strip_lyrics || c.strip_has_spectrum() != old.strip_has_spectrum())) {
+        runtime::begin_switch(hwnd);
+    }
     if dock_changed {
         interaction::reset_dock();
         runtime::try_update_renderer(|card| {
@@ -398,7 +404,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     if c.always_on_top != old.always_on_top {
         apply_topmost(hwnd, c.always_on_top)?;
     }
-    if geometry {
+    if geometry && !runtime::switching() {
         // Keep the current monitor when editing shape/scale or switching dock sides.
         // An explicit screen position can move the window across a DPI boundary.
         for _ in 0..2 {
@@ -429,7 +435,7 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
 unsafe fn reposition_dock(hwnd:HWND)->Result<()> {
     let c=CONFIG.with(|slot|slot.borrow().clone());
     sync_fullscreen(hwnd)?;
-    if !interaction::is_dragging() {position(hwnd,&c,false)?;}
+    if !interaction::is_dragging() && !runtime::switching() { position(hwnd, &c, false)?; }
     redraw(hwnd)
 }
 

@@ -24,8 +24,9 @@ pub(super) const ISLAND_TEXT_GAP: f32 = 9.0;
 
 fn strip_size(c: &Config) -> (f32, f32) {
     match mini::strip_content(c) {
-        (true, _) => (256.0, 28.0),
-        (false, true) => (168.0, 20.0),
+        (true, true) => (264.0, 26.0),
+        (true, false) => (256.0, 28.0),
+        (false, true) => (136.0, 18.0),
         (false, false) => (144.0, 8.0),
     }
 }
@@ -622,8 +623,8 @@ mod tests {
     #[test]
     fn strip_combinations_share_one_center_and_interpolate_the_actual_capsule() {
         for (strip_lyrics, strip_spectrum, w, h) in [
-            (false, false, 144., 8.), (false, true, 168., 20.),
-            (true, false, 256., 28.), (true, true, 256., 28.),
+            (false, false, 144., 8.), (false, true, 136., 18.),
+            (true, false, 256., 28.), (true, true, 264., 26.),
         ] {
             let c = Config { dock_mode: DockMode::Strip, strip_lyrics, strip_spectrum,
                 enable_lyrics: true, ..Default::default() };

@@ -11,6 +11,7 @@ mod portrait;
 mod quota;
 mod spectrum;
 mod surface;
+mod switch;
 mod text;
 mod theme;
 
@@ -161,6 +162,8 @@ pub(crate) struct Renderer {
     cache: Cache,
     pub(crate) presented: Option<CardManifest>,
     dib: Option<Dib>,
+    last_shape: Option<switch::Shape>,
+    switch: Option<switch::Switch>,
     fonts: Option<Fonts>,
     icon_family: PCWSTR,
     catalog: FontCatalog,
@@ -196,6 +199,8 @@ impl Renderer {
             cache: Cache { placeholder: app_image(256).ok(), ..Cache::default() },
             presented: None,
             dib: None,
+            last_shape: None,
+            switch: None,
             fonts: None,
             icon_family,
             catalog,
@@ -252,6 +257,8 @@ impl Renderer {
 
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.switch = None;
+        self.last_shape = None;
         self.cache.update_caption(None, Instant::now());
         self.mini.stop(Instant::now());
         self.mini_stamp = None;
@@ -294,7 +301,7 @@ impl Renderer {
             }
             let r = card_rect_at(c, 0.0, 0.0, scale);
             let expanded_strip = c.dock_mode == DockMode::Strip && mini::strip_content(c) != (false, false);
-            let inset = if expanded_strip { 1.0 } else { 0.5 };
+            let inset = if expanded_strip { 0.0 } else { 0.5 };
             (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * inset
         } else {
             if self.depth.value == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
@@ -319,6 +326,7 @@ impl Renderer {
     // fullscreen suppression will defer the next paint.
     pub(crate) fn release_modules(&mut self) {
         self.dib = None;
+        self.last_shape = None;
         self.mini_stamp = None;
         self.cache.update_caption(None, Instant::now());
         self.cache.clear_text();
@@ -398,6 +406,7 @@ impl Renderer {
         self.animation.module = module.resolve(c);
         let music = self.animation.module == ActiveModule::Music;
         self.cache.update_cover(media, c.cover_transition, !self.suspended && (music || old_morph < 1.0), now);
+        let resumed = self.suspended;
         self.suspended = false;
         let cover_moving = self.cache.advance_cover(now);
         let target = self.cache.target_theme(c);
@@ -517,7 +526,18 @@ impl Renderer {
         if self.cache.karaoke.placement.is_some() {
             self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
-        let origin = if landing.is_some() {
+        let shape = switch::Shape::card(c, &plan);
+        let origin = if let Some(flight) = &mut self.switch {
+            let target = crate::interaction::configured_origin(hwnd, c, dpi, pose.morph, pose.depth)?;
+            if let Some(local) = flight.present(hwnd, (shape, target), dib, c, &tokens, now)? {
+                self.last_shape = Some(local);
+                return Ok(Pace::High);
+            }
+            self.switch = None;
+            Some(target)
+        } else if resumed {
+            Some(crate::interaction::configured_origin(hwnd, c, dpi, pose.morph, pose.depth)?)
+        } else if landing.is_some() {
             landing
         } else if (self.morph.value != old_morph || self.depth.value != old_depth)
             && !crate::interaction::is_dragging() {
@@ -525,6 +545,7 @@ impl Renderer {
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.present_at(hwnd, origin.as_ref())?;
+        self.last_shape = Some(shape);
         self.presented = (pose.morph >= 0.90 && view.activity.is_none()).then_some(plan);
         self.cache.list_key = list_key;
         self.mini_stamp = stamp;
