@@ -158,7 +158,7 @@ impl Dib {
 }
 
 impl ClipImage {
-    // A negative height makes the 32-bpp BI_RGB output top-down like WIC.
+    // Standard bottom-up 32-bpp BI_RGB for widest Win32 paste compatibility.
     pub(super) fn to_dib(&self) -> Result<Vec<u8>> {
         unsafe {
             let _apartment = Apartment::enter()?;
@@ -166,18 +166,24 @@ impl ClipImage {
             let stream = SHCreateMemStream(Some(&self.png)).ok_or(E_OUTOFMEMORY)?;
             let decoder = wic.CreateDecoderFromStream(&stream, null(), WICDecodeMetadataCacheOnDemand)?;
             let frame = decoder.GetFrame(0)?;
-            let (mut width, mut height) = (0, 0);
-            frame.GetSize(&mut width, &mut height)?;
-            if (width, height) != (self.width, self.height) { return Err(E_FAIL.into()); }
             let source = WICConvertBitmapSource(&GUID_WICPixelFormat32bppBGRA, &frame)?;
-            let size = width * height * 4;
-            let mut dib = vec![0; HEADER + size as usize];
+            let row_bytes = (self.width * 4) as usize;
+            let size = row_bytes * self.height as usize;
+            let mut dib = vec![0; HEADER + size];
             dib[..4].copy_from_slice(&(HEADER as u32).to_le_bytes());
-            dib[4..8].copy_from_slice(&width.to_le_bytes());
-            dib[8..12].copy_from_slice(&(-(height as i32)).to_le_bytes());
+            dib[4..8].copy_from_slice(&self.width.to_le_bytes());
+            dib[8..12].copy_from_slice(&(self.height as i32).to_le_bytes());
             dib[12..16].copy_from_slice(&[1, 0, 32, 0]);
-            dib[20..24].copy_from_slice(&size.to_le_bytes());
-            source.CopyPixels(null(), width * 4, &mut dib[HEADER..])?;
+            dib[20..24].copy_from_slice(&(size as u32).to_le_bytes());
+            let pixels = &mut dib[HEADER..];
+            source.CopyPixels(null(), self.width * 4, pixels)?;
+            let half = self.height as usize / 2;
+            let (upper, lower) = pixels.split_at_mut(half * row_bytes);
+            let lower_offset = lower.len() - half * row_bytes;
+            for (top, bottom) in upper.chunks_exact_mut(row_bytes)
+                .zip(lower[lower_offset..].chunks_exact_mut(row_bytes).rev()) {
+                top.swap_with_slice(bottom);
+            }
             Ok(dib)
         }
     }
@@ -276,8 +282,9 @@ mod tests {
         assert!(image.png.len() < data.len());
         assert_eq!((image.thumbnail.w, image.thumbnail.h), (48, 32));
         let output = image.to_dib()?;
+        assert_eq!(&output[8..12], &64i32.to_le_bytes());
         assert_eq!(&output[12..20], &[1, 0, 32, 0, 0, 0, 0, 0]);
-        assert_eq!(&output[HEADER..HEADER + 4], &[0, 63, 255, 255]);
+        assert_eq!(&output[HEADER..HEADER + 4], &[0, 0, 255, 255]);
         assert_eq!(Dib::parse(&output).ok_or(E_FAIL)?.encode()?.hash, image.hash);
         Ok(())
     }
