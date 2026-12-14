@@ -133,6 +133,9 @@ impl Key {
     }
     pub(super) fn dim(self, c: &Config) -> bool {
         match self {
+            SpectrumLook => !c.spectrum_enabled,
+            StripSpectrum => c.dock_mode != DockMode::Strip || !c.spectrum_enabled,
+            StripLyrics => c.dock_mode != DockMode::Strip || !c.enable_lyrics,
             Mini | MiniScale => !c.dock_mode.is_mini(),
             Snap => matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
             IslandWidth | IslandScale => !matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop),
@@ -160,7 +163,7 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 55);
+        assert_eq!(ROWS.len(), 58);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
@@ -175,6 +178,18 @@ mod tests {
         }
         assert!(!NotificationsShowBody.dim(&draft) && !LyricsInIsland.dim(&draft) && !ClipboardLimit.dim(&draft));
         assert_eq!(advanced_custom_count(&saved, &Config::default()), 3);
+    }
+
+    #[test]
+    fn strip_and_spectrum_dependencies() {
+        let mut c = Config { enable_lyrics: true, ..Config::default() };
+        assert!(StripLyrics.dim(&c) && StripSpectrum.dim(&c) && !SpectrumLook.dim(&c));
+        c.dock_mode = DockMode::Strip;
+        assert!(!StripLyrics.dim(&c) && !StripSpectrum.dim(&c));
+        c.spectrum_enabled = false;
+        assert!(StripSpectrum.dim(&c) && SpectrumLook.dim(&c) && !StripLyrics.dim(&c));
+        c.enable_lyrics = false;
+        assert!(StripLyrics.dim(&c));
     }
 
     #[test]

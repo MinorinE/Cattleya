@@ -226,6 +226,19 @@ mod tests {
     }
 
     #[test]
+    fn peak_falls_behind_a_receding_band_and_strip_silence_resets_both() {
+        let mut a = Animation::new();
+        let start = a.last_sample;
+        let at = |ms| start + Duration::from_millis(ms);
+        a.update_bands(Some([1.; 12]), false, at(100));
+        let high = a.peaks[0];
+        a.update_bands(Some([0.; 12]), false, at(133));
+        assert!(a.bands[0].value < a.peaks[0] && a.peaks[0] < high);
+        assert!(!a.update_bands(None, false, at(134)));
+        assert!(a.bands.iter().all(|b| b.value == 2.) && a.peaks == [2.; 12]);
+    }
+
+    #[test]
     fn handoff_layers_are_monotonic_across_morph() {
         let mut prev = Handoff::at(0.0);
         for step in 1..=100 {
@@ -260,6 +273,7 @@ pub(super) struct Animation {
     pub(super) hover: [Spring; 4],
     pub(super) press: [Spring; 4],
     pub(super) bands: [Spring; 12],
+    pub(super) peaks: [f32; 12],
 }
 
 impl Animation {
@@ -300,6 +314,7 @@ impl Animation {
             hover: [fixed(0.0); 4],
             press: [fixed(0.0); 4],
             bands: [fixed(2.0); 12],
+            peaks: [2.0; 12],
         }
     }
 
@@ -366,31 +381,34 @@ impl Animation {
             tween |= self.hover[i].update(flag(hot), if hot { 50.0 } else { 40.0 }, now);
             tween |= self.press[i].update(flag(down), if down { 70.0 } else { 40.0 }, now);
         }
+        tween |= self.update_bands(steady.then(crate::audio::levels), c.spectrum_enabled, now);
+        (tween, steady)
+    }
+
+    pub(super) fn update_bands(&mut self, levels: Option<[f32; 12]>, settle: bool, now: Instant) -> bool {
         let dt = now.duration_since(self.last_sample).as_secs_f32();
-        let sample = dt >= 0.002;
+        let mut tween = false;
         let frames = (dt * 30.0).clamp(0.05, 3.0);
-        if sample {
-            self.last_sample = now;
-        }
-        if steady {
-            if sample {
+        if dt >= 0.002 { self.last_sample = now; }
+        if let Some(levels) = levels {
+            if dt >= 0.002 {
                 let rise = 1.0 - (1.0_f32 - 0.30).powf(frames);
                 let fall = 1.0 - (1.0_f32 - 0.10).powf(frames);
-                for (band, level) in self.bands.iter_mut().zip(crate::audio::levels()) {
+                for ((band, peak), level) in self.bands.iter_mut().zip(&mut self.peaks).zip(levels) {
                     let delta = 2.0 + 20.0 * level.clamp(0.0, 1.0) - band.value;
                     let rate = if delta > 0.0 { rise } else { fall };
                     *band = Spring::fixed(band.value + delta * rate, now);
+                    // Dots fall more slowly than the level, on the same sample clock.
+                    *peak = band.value.max(*peak - 0.36 * frames);
                 }
             }
-        } else if c.spectrum_enabled {
-            for band in &mut self.bands {
-                tween |= band.update(2.0, 26.0, now);
-            }
         } else {
+            self.peaks.fill(2.0);
             for band in &mut self.bands {
-                *band = Spring::fixed(2.0, now);
+                if settle { tween |= band.update(2.0, 26.0, now); }
+                else { *band = Spring::fixed(2.0, now); }
             }
         }
-        (tween, steady)
+        tween
     }
 }

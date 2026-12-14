@@ -118,7 +118,7 @@ pub(crate) fn sync_audio() {
             c.spectrum_enabled && (MORPH.get() < 1.0
                 || interaction::shown_page().0 == ActiveModule::Music && !crate::notice::active())
                 && (MORPH.get() > 0.0 || match c.dock_mode {
-                DockMode::Strip => false,
+                DockMode::Strip => c.strip_spectrum,
                 DockMode::MiniLeft | DockMode::MiniRight => c.mini_style == MiniStyle::Capsule,
                 _ => true,
             })

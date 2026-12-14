@@ -53,8 +53,12 @@ fn lyric_target(c: &config::Config, morph: f32, depth: f32, module: render::Acti
         if depth >= 0.5 { return Some(true); }
         if morph > 0.60 { return Some(false); }
     }
-    (c.lyrics_in_island && morph < 0.30
-        && matches!(c.dock_mode, config::DockMode::Island | config::DockMode::IslandTop)).then_some(false)
+    let folded = match c.dock_mode {
+        config::DockMode::Island | config::DockMode::IslandTop => c.lyrics_in_island,
+        config::DockMode::Strip => c.strip_lyrics,
+        _ => false,
+    };
+    (folded && morph < 0.30).then_some(false)
 }
 
 pub(crate) const KARAOKE_PERIOD: Duration = Duration::from_nanos(33_333_334);
@@ -455,6 +459,11 @@ mod tests {
         c.lyrics_in_island = false;
         assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
         assert_eq!(lyric_target(&c, 1.0, 1.0, Music), Some(true));
+        c.dock_mode = Strip;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);
+        c.strip_lyrics = true;
+        assert_eq!(lyric_target(&c, 0.0, 0.0, Todo), Some(false));
+        assert_eq!(lyric_target(&c, 0.30, 0.0, Music), None);
         c.dock_mode = MiniRight;
         c.lyrics_in_island = true;
         assert_eq!(lyric_target(&c, 0.0, 0.0, Music), None);

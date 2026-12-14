@@ -122,6 +122,25 @@ impl CoverTransition {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum SpectrumStyle { Bars, Mirror, Dots, Curve }
+
+impl SpectrumStyle {
+    pub(crate) const ALL: [Self; 4] = [Self::Bars, Self::Mirror, Self::Dots, Self::Curve];
+    pub(crate) const LABELS: [&'static str; 4] = [
+        "经典柱状 / Bars", "镜面声浪 / Mirror", "律动星点 / Dots", "柔光曲线 / Curve",
+    ];
+
+    pub(crate) fn as_str(self) -> &'static str {
+        match self {
+            Self::Bars => "bars",
+            Self::Mirror => "mirror",
+            Self::Dots => "dots",
+            Self::Curve => "curve",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SurfaceStyle { Flat, Glass, Luminous }
 
 impl SurfaceStyle {
@@ -314,6 +333,8 @@ macro_rules! config_fields {
 
         "\n# 频谱与进度条开关\n"
         spectrum_enabled: bool = true, value => (Spectrum, "显示频谱", 2, Switch, 15);
+        "# 频谱样式 / Spectrum（spectrum_style: bars | mirror | dots | curve）\n"
+        spectrum_style: SpectrumStyle = SpectrumStyle::Bars, choice => (SpectrumLook, "频谱样式 / Spectrum", 2, Segments, 55);
         progress_enabled: bool = true, value => (Progress, "显示进度条", 2, Switch, 16);
         fps_mode: FpsMode = FpsMode::Adaptive, choice => (Fps, "帧率档位", 2, Segments, 21);
 
@@ -328,6 +349,8 @@ macro_rules! config_fields {
 
         "\n# 停靠形态与切歌自动展开（dock_mode: floating | island | mini_left | mini_right | island_top | strip）\n"
         dock_mode: DockMode = DockMode::Floating, choice => (Dock, "停靠形态", 1, Segments, 7);
+        strip_lyrics: bool = false, value => (StripLyrics, "极简条歌词 / Strip lyrics", 1, Switch, 56);
+        strip_spectrum: bool = false, value => (StripSpectrum, "极简条频谱 / Strip spectrum", 1, Switch, 57);
         edge_snap_enabled: bool = true, value => (Snap, "边缘吸附", 1, Switch, 12);
         edge_snap_distance: i32 = 24, (range, MIN_EDGE_SNAP_DISTANCE, MAX_EDGE_SNAP_DISTANCE)
             => (Distance, "边缘吸附距离", 5, Number, 46);
@@ -536,8 +559,14 @@ pub(crate) fn color(value: &str) -> Option<u32> {
     if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) { return None; }
     u32::from_str_radix(hex, 16).ok()
 }
-
 impl Config {
+    pub(crate) fn strip_has_lyrics(&self) -> bool {
+        self.dock_mode == DockMode::Strip && self.enable_lyrics && self.strip_lyrics
+    }
+
+    pub(crate) fn strip_has_spectrum(&self) -> bool {
+        self.dock_mode == DockMode::Strip && self.spectrum_enabled && self.strip_spectrum
+    }
     pub(crate) fn toolbox_enabled(&self) -> bool {
         self.enable_todo || self.enable_clipboard || self.enable_quota || self.enable_notifications
     }
@@ -802,6 +831,22 @@ mod tests {
     }
 
     #[test]
+    fn spectrum_and_strip_round_trip() {
+        let old = Config::parse("dock_mode=strip", |w| panic!("{w}")).0;
+        assert_eq!((old.spectrum_style, old.strip_lyrics, old.strip_spectrum), (SpectrumStyle::Bars, false, false));
+        for spectrum_style in SpectrumStyle::ALL {
+            for strip_lyrics in [false, true] {
+                for strip_spectrum in [false, true] {
+                    let c = Config { spectrum_style, strip_lyrics, strip_spectrum, ..old.clone() };
+                    let ini = c.serialize("");
+                    assert!(ini.contains(&format!("spectrum_style={}", spectrum_style.as_str())));
+                    assert!(Config::parse(&ini, |w| panic!("{w}")).0 == c);
+                }
+            }
+        }
+    }
+
+    #[test]
     fn all_ini_keys_include_internal_window_state_and_preserve_user_lines() {
         let template = Config::template();
         let keys = |text: &str| text.lines().filter(|l| !l.starts_with('#'))
@@ -809,7 +854,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 60);
+        assert_eq!(keys(&template).len(), 63);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

@@ -34,16 +34,8 @@ fn draw_spectrum(surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, s: f
     if !c.spectrum_enabled {
         return;
     }
-    let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
-    for (i, band) in a.bands.iter().enumerate() {
-        let x = 62.0 + i as f32 * 6.0;
-        surf.fill_rounded_rect(
-            area(x, 172.0 - band.value, x + 3.0, 172.0),
-            1.5 * s,
-            tokens.ac,
-            0.50,
-        );
-    }
+    super::spectrum::draw(surf, c.spectrum_style, a,
+        rect(62.0 * s, 150.0 * s, 131.0 * s, 172.0 * s), tokens.ac, 0.50);
 }
 
 fn draw_progress(surf: &mut Surface<'_>, tokens: &ThemePalette, s: f32, a: &Animation, track: RectF) {

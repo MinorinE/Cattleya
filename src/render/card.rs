@@ -157,13 +157,6 @@ impl Cache {
             card.bottom as f32,
         );
         surf.set_clip(plate);
-        if strip && m == 0.0 {
-            let r = (plate.bottom - plate.top) * 0.5;
-            surf.draw_card_plate(plate, (r, r), c.bg_alpha, tokens, c.surface_style);
-            mini::draw_strip(surf, plate, tokens, a.progress, 1.0);
-            surf.reset_transform();
-            return Ok(());
-        }
         let radius = g.r_bottom * s;
         let ac = a.layers.map_or_else(|| 1.0 - smooth(m / 0.30), |l| l.mini);
         let ae = a.layers.map_or_else(|| smooth((m - 0.60) / 0.40), |l| l.info);
@@ -223,11 +216,33 @@ impl Cache {
             });
         }
 
-        let folded = card_rect(c, 0.0, s);
+        let folded = if m == 0.0 { card } else { card_rect(c, 0.0, s) };
         let folded_bounds = rect(folded.left as f32, folded.top as f32, folded.right as f32, folded.bottom as f32);
         let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, mini_scale));
         if strip && ac > 0.001 {
-            mini::draw_strip(surf, folded_bounds, tokens, a.progress, ac);
+            if let Some(band) = mini::draw_strip(surf, folded_bounds, tokens, c, a, s, ac) {
+                let em = 13.0 * s;
+                let alpha = ac * self.caption_alpha;
+                if !self.karaoke.place(&self.caption, surf, write, &fonts.title, band, em, false, s, alpha)? {
+                    let fallback;
+                    let title: &str = match (&self.caption, media) {
+                        (Some(super::Caption::Line { line, .. }), _) => line.text.as_ref(),
+                        (_, Some(t)) if t.artist.is_empty() => &t.title,
+                        (_, Some(t)) if t.title.is_empty() => &t.artist,
+                        (_, Some(t)) => {
+                            fallback = format!("{} - {}", t.title, t.artist);
+                            &fallback
+                        }
+                        _ => "Cattleya",
+                    };
+                    island_line(&mut self.island_title, write, &fonts.title, title, band.right - band.left, em)?;
+                    if let Some((_, height, _, mask)) = &self.island_title {
+                        let y = ((band.top + band.bottom - *height) * 0.5).round();
+                        surf.draw_card_mask(mask, band.left, y, band, tokens.fg, alpha, c.bg_alpha == 0);
+                    }
+                }
+            }
+            if m == 0.0 { return Ok(()); }
         }
         // The folded dock always shows media. Fade its cover away with the other
         // folded details when the destination is a non-music module.
@@ -400,16 +415,8 @@ impl Cache {
             let ac = ac * smooth((cx - tx - 7.0 * s) / (8.0 * s));
             let dot = a.dot.value;
             if c.spectrum_enabled {
-                for (j, bands) in a.bands.as_chunks::<3>().0.iter().enumerate() {
-                    let height = 2.0 + (bands.iter().map(|b| b.value).fold(2.0, f32::max) - 2.0) * 0.6;
-                    let x = cx + (4.0 * j as f32 - 7.0) * s;
-                    surf.fill_rounded_rect(
-                        rect(x, cy - height * s * 0.5, x + 2.0 * s, cy + height * s * 0.5),
-                        s,
-                        tokens.ac,
-                        0.62 * ac * dot,
-                    );
-                }
+                super::spectrum::draw(surf, c.spectrum_style, a,
+                    rect(cx - 7.0 * s, cy - 7.0 * s, cx + 7.0 * s, cy + 7.0 * s), tokens.ac, 0.62 * ac * dot);
                 surf.fill_circle(cx, cy, 2.0 * s, tokens.mut_fg, 0.45 * (1.0 - dot) * ac);
             } else {
                 surf.fill_circle(cx, cy, 4.0 * s, tokens.ac, 0.14 * dot * ac);
@@ -533,16 +540,8 @@ pub(super) fn draw_horizontal_dynamic(
         let cy = h - 29.0 * s;
         // Keep the meter on the controls' centerline; never draw under a button.
         if pitch >= 3.0 * s {
-            for (i, band) in a.bands.iter().enumerate() {
-                let x = left + i as f32 * pitch;
-                let half = band.value * s * 0.5;
-                surf.fill_rounded_rect(
-                    rect(x, cy - half, x + pitch * 0.5, cy + half),
-                    pitch * 0.25,
-                    tokens.ac,
-                    0.50,
-                );
-            }
+            super::spectrum::draw(surf, c.spectrum_style, a,
+                rect(left, cy - 11.0 * s, left + pitch * 11.5, cy + 11.0 * s), tokens.ac, 0.50);
         }
     }
     let track = music.track;

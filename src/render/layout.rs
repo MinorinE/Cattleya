@@ -21,7 +21,14 @@ pub(crate) const PILL_HEIGHT: f32 = 36.0;
 pub(super) const ISLAND_COVER: f32 = 26.0;
 pub(super) const ISLAND_INSET: f32 = (PILL_HEIGHT - ISLAND_COVER) * 0.5;
 pub(super) const ISLAND_TEXT_GAP: f32 = 9.0;
-const STRIP_SIZE: (f32, f32) = (144.0, 8.0);
+
+fn strip_size(c: &Config) -> (f32, f32) {
+    match mini::strip_content(c) {
+        (true, _) => (256.0, 28.0),
+        (false, true) => (168.0, 20.0),
+        (false, false) => (144.0, 8.0),
+    }
+}
 
 // Refreshed when the dock is positioned, including display and taskbar changes.
 thread_local! {
@@ -108,7 +115,7 @@ fn levels(c: &Config, s: f32) -> Levels {
         DockMode::Island | DockMode::IslandTop =>
             scaled_size((island_width(c), PILL_HEIGHT), island_pixels_per_dip(c, s / card_scale(c))),
         DockMode::MiniLeft | DockMode::MiniRight => scaled_size(mini_size(c), s),
-        DockMode::Strip => scaled_size(STRIP_SIZE, s),
+        DockMode::Strip => scaled_size(strip_size(c), s),
         DockMode::Floating => open,
     };
     let gap = if c.dock_mode.is_mini() { (MINI_GAP * s).round() as i32 } else { 0 };
@@ -262,7 +269,7 @@ fn plate_radius(c: &Config, card: RECT, open_t: f32, s: f32) -> f32 {
     let outer = match c.dock_mode {
         Island | IslandTop => lerp(PILL_HEIGHT * island_scale_ratio(c, s) * 0.5, c.corner_radius, open_t),
         Strip if open_t == 0.0 => limit,
-        Strip => lerp(STRIP_SIZE.1 * 0.5, c.corner_radius, open_t),
+        Strip => lerp(strip_size(c).1 * 0.5, c.corner_radius, open_t),
         _ => c.corner_radius,
     };
     outer.min(limit)
@@ -610,6 +617,29 @@ mod tests {
         assert!(card_size_within_budget(&c, 240));
         assert_eq!((open.right, open.bottom), (768, 1304));
         assert!(deep.right >= open.right && deep.bottom > open.bottom);
+    }
+
+    #[test]
+    fn strip_combinations_share_one_center_and_interpolate_the_actual_capsule() {
+        for (strip_lyrics, strip_spectrum, w, h) in [
+            (false, false, 144., 8.), (false, true, 168., 20.),
+            (true, false, 256., 28.), (true, true, 256., 28.),
+        ] {
+            let c = Config { dock_mode: DockMode::Strip, strip_lyrics, strip_spectrum,
+                enable_lyrics: true, ..Default::default() };
+            for s in [1., 1.5, 2.] {
+                let canvas = physical_size(&c, s);
+                for t in [0., 0.5, 1.] {
+                    let r = card_rect(&c, t, s);
+                    if t == 0. {
+                        assert_eq!((r.right - r.left, r.bottom - r.top), ((w * s) as i32, (h * s) as i32));
+                    }
+                    assert!((r.left + r.right - canvas.cx).abs() <= 1);
+                    assert!((r.top + r.bottom - canvas.cy).abs() <= 1);
+                    assert_eq!(plate_radius(&c, r, t, s), lerp(h * 0.5, c.corner_radius, t));
+                }
+            }
+        }
     }
 
     #[test]

@@ -16,7 +16,7 @@ pub(crate) use state::media_for_card;
 
 use crate::{
     config::{
-        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, SurfaceStyle, Theme,
+        color, CardStyle, Config, CoverTransition, DockMode, FontPreset, FpsMode, MiniStyle, SpectrumStyle, SurfaceStyle, Theme,
         MAX_ARTIST_SIZE, MAX_CORNER_RADIUS, MAX_EDGE_SNAP_DISTANCE, MAX_HEIGHT, MAX_ISLAND_WIDTH,
         MAX_CARD_SCALE, MAX_ISLAND_SCALE, MAX_MINI_SCALE, MAX_TITLE_SIZE, MAX_WIDTH,
         MIN_ARTIST_SIZE, MIN_CORNER_RADIUS, MIN_EDGE_SNAP_DISTANCE, MIN_ISLAND_WIDTH,
@@ -146,6 +146,7 @@ impl Key {
         match self {
             ThemeKey => &Theme::LABELS,
             Material => &SurfaceStyle::LABELS,
+            SpectrumLook => &SpectrumStyle::LABELS,
             FontKey => &FontPreset::LABELS,
             Dock => &DOCK_NAMES,
             Mini => &MiniStyle::LABELS,

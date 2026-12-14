@@ -34,6 +34,9 @@ struct AppearanceKey {
     title_size_bits: u32,
     artist_size_bits: u32,
     spectrum_enabled: bool,
+    spectrum_style: crate::config::SpectrumStyle,
+    strip_lyrics: bool,
+    strip_spectrum: bool,
     progress_enabled: bool,
     enable_todo: bool,
     enable_clipboard: bool,
@@ -64,6 +67,9 @@ impl AppearanceKey {
             title_size_bits: c.title_size.to_bits(),
             artist_size_bits: c.artist_size.to_bits(),
             spectrum_enabled: c.spectrum_enabled,
+            spectrum_style: c.spectrum_style,
+            strip_lyrics: c.strip_lyrics,
+            strip_spectrum: c.strip_spectrum,
             progress_enabled: c.progress_enabled,
             enable_todo: c.enable_todo,
             enable_clipboard: c.enable_clipboard,
@@ -355,7 +361,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 24] = [
+        let edits: [fn(&mut Config); 27] = [
             |c| c.surface_style = crate::config::SurfaceStyle::Glass,
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
@@ -363,6 +369,8 @@ mod tests {
             |c| c.card_scale += 0.1, |c| c.island_scale += 0.1,
             |c| c.corner_radius += 1.0, |c| c.bg_alpha ^= 1, |c| c.title_size += 1.0,
             |c| c.artist_size += 1.0, |c| c.spectrum_enabled = !c.spectrum_enabled,
+            |c| c.spectrum_style = crate::config::SpectrumStyle::Mirror,
+            |c| c.strip_lyrics = true, |c| c.strip_spectrum = true,
             |c| c.progress_enabled = !c.progress_enabled,
             |c| c.enable_todo = !c.enable_todo,
             |c| c.enable_clipboard = !c.enable_clipboard,

@@ -9,6 +9,7 @@ mod modules;
 mod notifications;
 mod portrait;
 mod quota;
+mod spectrum;
 mod surface;
 mod text;
 mod theme;
@@ -292,7 +293,9 @@ impl Renderer {
                 return self.mini.ring_moved(next, scale * layout::mini_scale_ratio(c));
             }
             let r = card_rect_at(c, 0.0, 0.0, scale);
-            (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * 0.5
+            let expanded_strip = c.dock_mode == DockMode::Strip && mini::strip_content(c) != (false, false);
+            let inset = if expanded_strip { 1.0 } else { 0.5 };
+            (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * inset
         } else {
             if self.depth.value == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
                 return true;
@@ -404,9 +407,10 @@ impl Renderer {
         let pace = if c.dock_mode == DockMode::Strip && self.morph.value == 0.0 && !moving {
             self.animation.reset_text();
             self.mini.stop(now);
-            let (progress, pace) = mini::strip_sample(media, now);
+            let (progress, pace) = mini::strip_sample(c, media, now, crate::audio::has_signal());
             self.animation.progress = progress;
-            if theme_moving { Pace::High } else { pace }
+            self.animation.update_bands((pace == Pace::Steady).then(crate::audio::levels), false, now);
+            if theme_moving || caption_fading { Pace::High } else { pace }
         } else if folded {
             self.animation.reset_text();
             let pace = self.mini.update(c, media, now);
@@ -658,6 +662,22 @@ mod tests {
             assert!(draw_at(&mut r, &c, morph, level)? != baseline);
             r.cache.karaoke = Default::default();
         }
+        c.dock_mode = DockMode::Strip;
+        c.strip_lyrics = true;
+        for spectrum in [false, true] {
+            c.strip_spectrum = spectrum;
+            r.cache.karaoke.time = Some((at, 0));
+            let baseline = draw(&mut r, &c, 0.)?;
+            assert!(r.lyric_deadline().is_some());
+            r.cache.karaoke.time = Some((at + Duration::from_secs(1), 1000));
+            assert!(draw(&mut r, &c, 0.)? != baseline);
+        }
+        // Clearing a live line must also disarm its next-pixel wakeup.
+        assert!(r.lyric_deadline().is_some());
+        r.cache.update_caption(None, at);
+        let _ = draw(&mut r, &c, 0.)?;
+        assert!(r.cache.island_title.as_ref().is_some_and(|row| row.0 == format!("{} - {}", media.title, media.artist)));
+        assert!(r.lyric_deadline().is_none());
         c.enable_lyrics = false;
         r.release_modules();
         assert!(r.dib.is_none() && r.cache.static_base.is_none() && r.cache.island_title.is_none());

@@ -445,11 +445,8 @@ impl MusicLayout {
         if c.spectrum_enabled {
             let center_x = center(self.cover).0;
             let base = self.cover.bottom - 10.0 * s;
-            for (i, band) in a.bands.iter().enumerate() {
-                let x = center_x + (i as f32 - 5.5) * 6.0 * s;
-                let bar = rect(x - 1.5 * s, base - band.value * s, x + 1.5 * s, base);
-                surf.fill_rounded_rect(bar, 1.5 * s, t.ac, 0.93);
-            }
+            super::spectrum::draw(surf, c.spectrum_style, a,
+                rect(center_x - 34.5 * s, base - 22.0 * s, center_x + 34.5 * s, base), t.ac, 0.93);
         }
         if c.progress_enabled && a.bar.value > 0.0 {
             let bar = self.track;

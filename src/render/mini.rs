@@ -1,4 +1,4 @@
-use super::animation::Pace;
+use super::animation::{Animation, Pace};
 use super::CoverId;
 use super::layout::{lerp, smooth};
 use super::surface::{rect, RectF, Surface};
@@ -20,33 +20,58 @@ pub(super) fn size(style: MiniStyle) -> (f32, f32) {
 pub(crate) const FRAME_PERIOD: Duration = Duration::from_nanos(33_333_334);
 pub(crate) const PROGRESS_PERIOD: Duration = Duration::from_millis(250);
 
-// The strip is itself a progress display, even when the expanded card's bar
-// is disabled. It needs neither a spectrum clock nor a spinning cover.
-pub(super) fn strip_sample(media: Option<&MediaSnapshot>, now: Instant) -> (f32, Pace) {
+pub(super) fn strip_content(c: &Config) -> (bool, bool) {
+    (c.strip_has_lyrics(), c.strip_has_spectrum())
+}
+
+pub(super) fn strip_sample(
+    c: &Config, media: Option<&MediaSnapshot>, now: Instant, signal: bool,
+) -> (f32, Pace) {
     let playing = media.is_some_and(|m| m.status == "Playing");
-    match media.and_then(|m| m.timeline?.progress_at(now, playing)) {
-        Some(p) if media.is_some_and(MediaSnapshot::advancing) && p < 1.0 => (p, Pace::Progress),
-        Some(p) => (p, Pace::Idle),
-        None => (0.0, Pace::Idle),
-    }
+    let p = media.and_then(|m| m.timeline?.progress_at(now, playing)).unwrap_or(0.0);
+    let (lyrics, spectrum) = strip_content(c);
+    // Karaoke schedules its own next pixel. Only the original progress-only
+    // capsule needs a periodic clock when the meter is silent.
+    let pace = if playing && spectrum && signal {
+        Pace::Steady
+    } else if !lyrics && !spectrum && media.is_some_and(MediaSnapshot::advancing) && p < 1.0 {
+        Pace::Progress
+    } else {
+        Pace::Idle
+    };
+    (p, pace)
 }
 
 // The card plate supplies the one-pixel outline. Keep subpixel precision at
 // the moving cap instead of rounding a slow track to whole-pixel jumps.
 pub(super) fn draw_strip(
-    surf: &mut Surface<'_>, bounds: RectF, tokens: &ThemePalette, progress: f32, alpha: f32,
-) {
-    let inset = (bounds.bottom - bounds.top) * 0.25;
-    let track = rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
+    surf: &mut Surface<'_>, bounds: RectF, tokens: &ThemePalette, c: &Config, a: &Animation, s: f32, alpha: f32,
+) -> Option<RectF> {
+    let (lyrics, spectrum) = strip_content(c);
+    let h = bounds.bottom - bounds.top;
+    let track = if lyrics || spectrum {
+        rect(bounds.left + h * 0.5, bounds.bottom - 3.5 * s, bounds.right - h * 0.5, bounds.bottom - 2.0 * s)
+    } else {
+        let inset = h * 0.25;
+        rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset)
+    };
     let radius = (track.bottom - track.top) * 0.5;
     surf.fill_rounded_rect(track, radius, tokens.ac, 0.18 * alpha);
-    let width = (track.right - track.left) * progress.clamp(0.0, 1.0);
+    let width = (track.right - track.left) * a.progress.clamp(0.0, 1.0);
     if width > 0.0 {
         let cy = (track.top + track.bottom) * 0.5;
         let r = radius.min(width * 0.5);
         let played = rect(track.left, cy - r, track.left + width, cy + r);
         surf.fill_rounded_rect(played, r, tokens.ac, 0.94 * alpha);
     }
+    let mut right = track.right;
+    if spectrum {
+        let left = if lyrics { right - 54.0 * s } else { track.left };
+        let meter = rect(left, bounds.top + 3.0 * s, right, track.top - 2.0 * s);
+        super::spectrum::draw(surf, c.spectrum_style, a, meter, tokens.ac, 0.86 * alpha);
+        right = left - 8.0 * s;
+    }
+    lyrics.then(|| rect(track.left, bounds.top + 2.0 * s, right, track.top - 1.0 * s))
 }
 
 #[derive(Clone, Copy)]
@@ -237,6 +262,7 @@ struct Appearance {
     bg_alpha: u8,
     surface_style: crate::config::SurfaceStyle,
     spectrum: bool,
+    spectrum_style: crate::config::SpectrumStyle,
     progress: bool,
     cover: Option<CoverId>,
 }
@@ -252,6 +278,7 @@ impl Stamp {
         let appearance = Appearance {
             style: c.mini_style, dock: c.dock_mode, bounds: (r.left, r.top, r.right, r.bottom),
             scale: s * super::layout::mini_scale_ratio(c), palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
+            spectrum_style: c.spectrum_style,
             progress: c.progress_enabled, cover, surface_style: c.surface_style,
         };
         Self { appearance, frame }
@@ -499,6 +526,9 @@ mod tests {
             assert!(stamp(&c).damage(&old, &c).is_some());
             c.surface_style = crate::config::SurfaceStyle::Glass;
             assert!(stamp(&c).damage(&old, &c).is_none());
+            let material = stamp(&c);
+            c.spectrum_style = crate::config::SpectrumStyle::Dots;
+            assert!(stamp(&c).damage(&material, &c).is_none());
             let glass = stamp(&c);
             c.bg_alpha = 0;
             assert!(stamp(&c).damage(&glass, &c).is_none());
@@ -518,13 +548,22 @@ mod tests {
             title: String::new(), artist: String::new(), album: String::new(), app: String::new(),
         };
         let sample = |m: &MediaSnapshot, ms, progress, pace| {
-            let (p, rate) = strip_sample(Some(m), now + Duration::from_millis(ms));
+            let (p, rate) = strip_sample(&Config::default(), Some(m), now + Duration::from_millis(ms), true);
             assert_eq!(p, progress);
             assert!(rate == pace);
         };
         sample(&media, 0, 0.25, Pace::Progress);
         sample(&media, 500, 0.50, Pace::Progress);
         sample(&media, 2000, 1.0, Pace::Idle);
+        let mut c = Config { dock_mode: DockMode::Strip, strip_spectrum: true, ..Default::default() };
+        assert!(strip_sample(&c, Some(&media), now, true).1 == Pace::Steady);
+        assert!(strip_sample(&c, Some(&media), now, false).1 == Pace::Idle);
+        c.strip_lyrics = true;
+        c.enable_lyrics = true;
+        assert!(strip_sample(&c, Some(&media), now, false).1 == Pace::Idle);
+        media.status = "Paused";
+        assert!(strip_sample(&c, Some(&media), now, true).1 == Pace::Idle);
+        media.status = "Playing";
         if let Some(t) = &mut media.timeline { t.frozen = true; }
         sample(&media, 500, 0.25, Pace::Idle);
         media.status = "Paused";

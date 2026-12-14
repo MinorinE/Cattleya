@@ -324,8 +324,9 @@ impl Ui {
             if self.popup_open && self.popup == Some(k) {
                 popup_field = Some(r);
             }
-            // Dock controls remain editable when their current form is dimmed.
-            if row.page != Key::Dock.row().page && k.dim(&self.draft) {
+            // Older dock controls are still editable while dimmed, not the Strip switches.
+            let soft_dim = row.page == Key::Dock.row().page && !matches!(k, Key::StripLyrics | Key::StripSpectrum);
+            if !soft_dim && k.dim(&self.draft) {
                 continue;
             }
             match row.kind {
@@ -418,6 +419,23 @@ mod tests {
         u.reveal(Key::Accent);
         let p = preset_rect(u.boxes(Key::Accent).1, 5).physical(1.25);
         assert_eq!(u.hit(p.left as i32, p.top as i32, 1.25), Some(Hit::Preset(5)));
+    }
+
+    #[test]
+    fn disabled_strip_switches_and_spectrum_choices_have_no_input_targets() {
+        let mut u = Ui::new(Config::default());
+        u.change_page(Key::Dock.row().page);
+        let has = |u: &Ui, key| u.keyboard_targets().contains(&Hit::Field(key));
+        assert!(!has(&u, Key::StripLyrics) && !has(&u, Key::StripSpectrum));
+        u.draft.dock_mode = crate::config::DockMode::Strip;
+        assert!(!has(&u, Key::StripLyrics) && has(&u, Key::StripSpectrum));
+        u.draft.enable_lyrics = true;
+        assert!(has(&u, Key::StripLyrics));
+        u.change_page(Key::SpectrumLook.row().page);
+        let choice = Hit::Segment(Key::SpectrumLook, 3);
+        assert!(u.keyboard_targets().contains(&choice));
+        u.draft.spectrum_enabled = false;
+        assert!(!u.keyboard_targets().contains(&choice));
     }
 
     #[test]

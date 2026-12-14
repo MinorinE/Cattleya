@@ -367,6 +367,8 @@ unsafe fn project_card(hwnd: HWND, old: &config::Config, c: &config::Config) -> 
     let geometry = moved || dock_changed
         || (c.width, c.height, c.card_scale, c.card_style) != (old.width, old.height, old.card_scale, old.card_style)
         || (c.mini_style, c.mini_scale) != (old.mini_style, old.mini_scale)
+        || (c.dock_mode == config::DockMode::Strip
+            && render::card_rect(c, 0.0, 1.0) != render::card_rect(old, 0.0, 1.0))
         || (c.island_scale, c.island_width, c.island_offset_x, c.island_offset_y)
             != (old.island_scale, old.island_width, old.island_offset_x, old.island_offset_y);
     let player_changed = c.preferred_app != old.preferred_app || c.fallback_any_player != old.fallback_any_player
