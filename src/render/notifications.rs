@@ -2,7 +2,7 @@
 //! caches steady pixels; don't keep another copy of notification text or masks.
 use super::animation::Animation;
 use super::layout::{card_rect_at, content_rect};
-use super::modules::{detail_alpha, inside, mask, stroke, ModuleHit, ModuleView};
+use super::modules::{detail_alpha, details_visible, draw_delete, draw_scrollbar, inside, mask, ModuleHit, ModuleView};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::theme::readable;
 use super::text::Fonts;
@@ -105,7 +105,7 @@ impl NotificationLayout {
                 .min(total.saturating_sub(capacity))
         } else { 0 };
         let n = capacity.min(total - first);
-        let slack = list.bottom - list.top - pitch * n as f32;
+        let slack = height - pitch * n as f32;
         let start = list.top + if deep { 0.0 } else { slack.max(0.0) * 0.5 };
         let inset = if deep { 10.0 * s } else { 3.0 * s };
         let rows = entries[first..first + n].iter().enumerate().map(|(i, entry)| {
@@ -116,7 +116,7 @@ impl NotificationLayout {
             let clear = deep.then(|| rect(list.right - 32.0 * s, y - 14.0 * s,
                 list.right - 4.0 * s, y + 14.0 * s));
             let x = list.left + inset;
-            let d = ((bottom - top - 3. * s).max(0.)).min(if deep { 26. * s } else { 20. * s });
+            let d = (bottom - top - 3. * s).clamp(0., if deep { 26. * s } else { 20. * s });
             let mark = rect(x, y - d * 0.5, x + d, y + d * 0.5);
             let left = mark.right + 6. * s;
             let right = clear.map_or(list.right - inset, |r| r.left - 2.0 * s);
@@ -128,7 +128,7 @@ impl NotificationLayout {
         }).collect();
         Self {
             rows, total, body, heading, clear_all, list, deep, first, capacity,
-            actions_visible: detail_alpha(deep_t) >= 0.5,
+            actions_visible: details_visible(deep_t),
             interactive: c.enable_notifications && morph >= 0.90,
         }
     }
@@ -155,15 +155,15 @@ impl NotificationLayout {
     }
 }
 
-fn activity_button(c: &Config, s: f32, morph: f32) -> RectF {
-    let card = card_rect_at(c, morph, 0.0, s);
+fn activity_button(card: windows::Win32::Foundation::RECT, s: f32) -> RectF {
     let right = card.right as f32 - 13.0 * s;
     let top = card.top as f32 + 9.0 * s;
     rect(right - 54.0 * s, top, right, top + 26.0 * s)
 }
 
 pub(crate) fn notice_back_hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) -> bool {
-    morph >= 0.90 && inside(activity_button(c, super::effective_scale(c, dpi), morph), x, y)
+    let s = super::effective_scale(c, dpi);
+    morph >= 0.90 && inside(activity_button(card_rect_at(c, morph, 0.0, s), s), x, y)
 }
 
 impl Cache {
@@ -187,7 +187,7 @@ impl Cache {
         if let Some((row, opened)) = view.activity {
             use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP};
             let card = card_rect_at(c, morph, 0.0, s);
-            let action = activity_button(c, s, morph);
+            let action = activity_button(card, s);
             let left = card.left as f32 + 17.0 * s;
             let edge = rect(left - 10. * s, action.top + 4. * s, left - 7. * s, card.bottom as f32 - 13. * s);
             surf.fill_rounded_rect(edge, 1.5 * s, t.ac, 1.);
@@ -260,24 +260,12 @@ impl Cache {
             let body = preview(entry, c.notifications_show_body);
             text(surf, &body, area, if g.deep { 12.0 } else { 11.0 }, false, t.fg, 0.84)?;
             if let Some(r) = row.clear {
-                let hover = hot(ClearOne(row.id));
-                let x = (r.left + r.right) * 0.5;
-                let y = (r.top + r.bottom) * 0.5;
-                if hover { surf.fill_circle(x, y, 11.0 * s, t.fg, 0.10); }
-                let d = 3.9 * s;
-                for dy in [-d, d] {
-                    stroke(surf, (x - d, y - dy), (x + d, y + dy), 1.4 * s,
-                        t.fg, if hover { 0.95 } else { 0.48 });
-                }
+                draw_delete(surf, r, s, t.fg, hot(ClearOne(row.id)));
             }
         }
         surf.set_clip(g.body);
         if g.max_scroll() > 0 {
-            let h = g.list.bottom - g.list.top;
-            let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
-            let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
-            surf.fill_rounded_rect(rect(g.list.right + 4.0 * s, y, g.list.right + 6.5 * s, y + thumb),
-                1.25 * s, t.mut_fg, 0.48);
+            draw_scrollbar(surf, g.list, g.first, g.capacity, g.total, s, t.mut_fg);
         }
         surf.set_opacity(opacity);
         Ok(())
@@ -436,7 +424,7 @@ mod tests {
                 let c = Config { dock_mode: mode, card_style: style, ..config() };
                 for dpi in [96, 120, 144, 192] {
                     let s = crate::render::effective_scale(&c, dpi);
-                    let (x, y) = center(activity_button(&c, s, 1.0));
+                    let (x, y) = center(activity_button(card_rect_at(&c, 1.0, 0.0, s), s));
                     assert!(crate::render::contains(&c, 1.0, 0.0, s, x, y));
                     assert!(notice_back_hit(&c, dpi, 1.0, x, y));
                     assert!(!notice_back_hit(&c, dpi, 0.89, x, y));

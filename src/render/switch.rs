@@ -21,8 +21,7 @@ impl Shape {
         let top = plan.geometry.r_top * s;
         let bottom = plan.geometry.r_bottom * s;
         let corners = if c.dock_mode.is_mini() && plan.pose.morph < 1. {
-            let r = rect(bounds.left as f32, bounds.top as f32, bounds.right as f32, bounds.bottom as f32);
-            let (a, b) = mini::Shape::new(c, r, s * mini_scale_ratio(c)).radii(bottom, plan.pose.morph);
+            let (a, b) = mini::Shape::new(c, bounds.into(), s * mini_scale_ratio(c)).radii(bottom, plan.pose.morph);
             if c.dock_mode == DockMode::MiniLeft { [b, a, b, a] } else { [a, b, a, b] }
         } else { [top, top, bottom, bottom] };
         Self { bounds, corners }
@@ -69,7 +68,7 @@ impl Renderer {
         // On interruption take the last *presented* composite, not the target
         // currently being painted behind it. No stack of transition images.
         let source = match self.switch.take() {
-            Some(mut flight) => flight.canvas.take(),
+            Some(flight) => flight.canvas,
             None => self.dib.take(),
         };
         if let Some(source) = source {
@@ -96,16 +95,18 @@ impl Switch {
         let (w, h) = (local.bounds.right, local.bounds.bottom);
         // Size for the larger endpoint, not the distance travelled. The rest
         // stays transparent. Normally a single temporary DIB per switch.
-        if self.canvas.as_ref().is_none_or(|d| d.size.cx < w || d.size.cy < h) {
-            let size = SIZE { cx: w.max(to.bounds.right - to.bounds.left),
-                cy: h.max(to.bounds.bottom - to.bounds.top) };
-            let Ok(canvas) = Dib::new(size) else { return Ok(None) };
-            self.canvas = Some(canvas);
-        }
-        let Some(canvas) = &mut self.canvas else { return Ok(None) };
+        let canvas = match &mut self.canvas {
+            Some(dib) if dib.size.cx >= w && dib.size.cy >= h => dib,
+            slot => {
+                let size = SIZE { cx: w.max(to.bounds.right - to.bounds.left),
+                    cy: h.max(to.bounds.bottom - to.bounds.top) };
+                let Ok(dib) = Dib::new(size) else { return Ok(None) };
+                slot.insert(dib)
+            }
+        };
         let (pixels, crop) = if fade < 0. { (&mut self.source, self.crop) } else { (live, shape.bounds) };
         composite(canvas, local, pixels, crop, fade.abs(), c, tokens);
-        canvas.present_at(hwnd, Some(&at))?;
+        canvas.publish(hwnd, 255, Some(&at))?;
         Ok(Some(local))
     }
 }
@@ -135,12 +136,12 @@ unsafe fn composite(
     let weight = (fade * 256.).round() as u32;
     let dx = crop.left + (crop.right - crop.left - w) / 2;
     let dy = crop.top + (crop.bottom - crop.top - h) / 2;
+    let first = (crop.left - dx).max(0);
+    let end = (crop.right - dx).min(w);
     for y in 0..h {
         let sy = y + dy;
         let row = &mut dst[y as usize * stride..][..w as usize];
         if (crop.top..crop.bottom).contains(&sy) {
-            let first = (crop.left - dx).max(0);
-            let end = (crop.right - dx).min(w);
             let start = sy as usize * src_stride + (first + dx) as usize;
             for (pixel, &color) in row[first as usize..end as usize].iter_mut().zip(&src[start..]) {
                 *pixel = mix(*pixel, color, weight);

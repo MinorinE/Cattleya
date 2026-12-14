@@ -181,10 +181,9 @@ pub(crate) unsafe fn configured_origin(
     hwnd: HWND, c: &config::Config, dpi: u32, morph: f32, depth: f32,
 ) -> Result<POINT> {
     let px = |v| physical(v, dpi);
-    let size = || render::physical_size(c, render::effective_scale(c, dpi));
-    let mi=monitor_bounds(hwnd)?;
-    let work=mi.rcWork;
-    let (x,y)=match c.dock_mode {
+    let mi = monitor_bounds(hwnd)?;
+    let work = mi.rcWork;
+    match c.dock_mode {
         DockMode::Island | DockMode::IslandTop => {
             let mut monitor = mi;
             let y = if c.dock_mode == DockMode::IslandTop {
@@ -210,17 +209,15 @@ pub(crate) unsafe fn configured_origin(
                 // The legacy default of six logical pixels is the centered position.
                 let offset = px(c.island_offset_y.saturating_sub(6));
                 let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
-                tb.top + margin + pill_h - size().cy
+                tb.top + margin + pill_h - render::physical_size(c, render::effective_scale(c, dpi)).cy
             };
             let (base, lo, hi) = island_axis(c, &monitor, render::effective_scale(c, dpi), morph, depth);
-            (base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y)
+            Ok(POINT { x: base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y })
         }
         DockMode::Floating | DockMode::MiniLeft | DockMode::MiniRight | DockMode::Strip => {
-            let p = dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), morph, depth);
-            (p.x, p.y)
+            Ok(dock_origin(c, render::effective_scale(c, dpi), work, saved_origin(c, dpi), morph, depth))
         }
-    };
-    Ok(POINT { x, y })
+    }
 }
 
 fn align_strip(c: &mut config::Config, island: &config::Config, p: POINT, work: RECT, dpi: u32) {

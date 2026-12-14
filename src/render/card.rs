@@ -150,12 +150,7 @@ impl Cache {
         let island_top = c.dock_mode == DockMode::IslandTop;
         let strip = c.dock_mode == DockMode::Strip;
         let card = plan.bounds;
-        let plate = rect(
-            card.left as f32,
-            card.top as f32,
-            card.right as f32,
-            card.bottom as f32,
-        );
+        let plate = RectF::from(card);
         surf.set_clip(plate);
         let radius = g.r_bottom * s;
         let ac = a.layers.map_or_else(|| 1.0 - smooth(m / 0.30), |l| l.mini);
@@ -168,7 +163,8 @@ impl Cache {
                 Some(super::Caption::Line { line, .. }) if c.enable_lyrics && c.lyrics_in_island => Some(line.text.as_ref()),
                 _ => None,
             };
-            let line = view.notification_badge.filter(|_| c.enable_notifications).or(lyric);
+            let badge = view.notification_badge.filter(|_| c.enable_notifications);
+            let line = badge.or(lyric);
             let title = line.unwrap_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()));
             let artist = media.filter(|_| line.is_none()).map(|m| m.artist.as_str())
                 .filter(|name| !name.trim().is_empty());
@@ -176,9 +172,9 @@ impl Cache {
             let room = island_width(c) - left - island_text_inset(media.is_some());
             let width = (room * island_s).max(1.0);
             let title_size = if portrait { portrait::TITLE_SIZE } else { c.title_size };
-            let em = if line.is_some() { title_size.clamp(12.0, 14.0) }
-                else { title_size.clamp(12.0, if artist.is_some() { 13.0 } else { 16.0 }) };
-            if lyric.is_some() && self.karaoke.time.is_some() && !(c.enable_notifications && view.notification_badge.is_some()) {
+            let max_em = if line.is_some() { 14.0 } else if artist.is_some() { 13.0 } else { 16.0 };
+            let em = title_size.clamp(12.0, max_em);
+            if lyric.is_some() && self.karaoke.time.is_some() && badge.is_none() {
                 timed_island = Some((width, em * island_s, title));
             } else {
                 island_line(&mut self.island_title, write, &fonts.title, title, width, em * island_s)?;
@@ -217,7 +213,7 @@ impl Cache {
         }
 
         let folded = if m == 0.0 { card } else { card_rect(c, 0.0, s) };
-        let folded_bounds = rect(folded.left as f32, folded.top as f32, folded.right as f32, folded.bottom as f32);
+        let folded_bounds = RectF::from(folded);
         let mini_cover = mini_plate.as_ref().map(|_| mini::Shape::new(c, folded_bounds, mini_scale));
         if strip && ac > 0.001 {
             if let Some(band) = mini::draw_strip(surf, folded_bounds, tokens, c, a, s, ac) {
@@ -546,7 +542,7 @@ pub(super) fn draw_horizontal_dynamic(
     if track.right > track.left && a.bar.value > 0.0 {
         surf.fill_rounded_rect(track, s, tokens.ac, 0.14 * a.bar.value);
         if a.progress > 0.0 {
-            let right = lerp(track.left, track.right, a.progress.clamp(0.0, 1.0));
+            let right = lerp(track.left, track.right, a.progress);
             surf.fill_rounded_rect(RectF { right, ..track }, s, tokens.ac, 0.82 * a.bar.value);
         }
     }

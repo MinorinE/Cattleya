@@ -4,7 +4,7 @@ use super::animation::Animation;
 use super::layout::content_rect;
 #[cfg(test)]
 use super::layout::card_rect_at;
-use super::modules::{detail_alpha, ModuleHit, ModuleView};
+use super::modules::{detail_alpha, draw_scrollbar, inside, ModuleHit, ModuleView};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask};
 use super::theme::readable;
@@ -22,11 +22,6 @@ pub(crate) enum QuotaHit {
     Configure,
 }
 
-fn contains(r: RectF, x: i32, y: i32) -> bool {
-    let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
-    x >= r.left && x < r.right && y >= r.top && y < r.bottom
-}
-
 pub(crate) struct QuotaLayout {
     body: RectF,
     title: RectF,
@@ -38,7 +33,8 @@ pub(crate) struct QuotaLayout {
     total: usize,
     capacity: usize,
     pub(super) first: usize,
-    rows: Vec<(usize, RectF)>,
+    start: f32,
+    pitch: f32,
 }
 
 impl QuotaLayout {
@@ -71,15 +67,11 @@ impl QuotaLayout {
         let anchor = view.resolve(super::ActiveModule::Quota, total);
         let offset = anchor.unwrap_or(if deep { view.scroll } else { 0 });
         let first = if capacity > 0 { offset.min(total.saturating_sub(capacity)) } else { 0 };
-        let n = capacity.min(total - first);
+        let n = capacity.min(total);
         let slack = (height - pitch * n as f32).max(0.0);
-        let y = list.top + if deep { 0.0 } else { slack * 0.5 };
-        let rows = (0..n).map(|i| {
-            let top = y + i as f32 * pitch;
-            (first + i, rect(list.left, top, list.right, top + pitch))
-        }).collect();
+        let start = list.top + if deep { 0.0 } else { slack * 0.5 };
         Self { body, title, refresh, config, list, deep, interactive: morph >= 0.90,
-            total, capacity, first, rows }
+            total, capacity, first, start, pitch }
     }
 
     pub(crate) fn max_scroll(&self) -> usize {
@@ -87,18 +79,20 @@ impl QuotaLayout {
     }
 
     pub(crate) fn in_list(&self, x: i32, y: i32) -> bool {
-        self.interactive && contains(self.list, x, y)
+        self.interactive && inside(self.list, x, y)
     }
 
     pub(crate) fn hit_test(&self, x: i32, y: i32) -> Option<QuotaHit> {
-        if !self.interactive || !contains(self.body, x, y) { return None; }
-        if contains(self.refresh, x, y) { return Some(QuotaHit::Refresh); }
-        if self.config.is_some_and(|r| contains(r, x, y)) { return Some(QuotaHit::Configure); }
-        None
+        if !self.interactive || !inside(self.body, x, y) { return None; }
+        if inside(self.refresh, x, y) { return Some(QuotaHit::Refresh); }
+        self.config.filter(|&r| inside(r, x, y)).map(|_| QuotaHit::Configure)
     }
 
     fn rows(&self) -> impl Iterator<Item = (usize, RectF)> + '_ {
-        self.rows.iter().copied()
+        (0..self.capacity.min(self.total)).map(|i| {
+            let top = self.start + i as f32 * self.pitch;
+            (self.first + i, rect(self.list.left, top, self.list.right, top + self.pitch))
+        })
     }
 }
 
@@ -250,8 +244,9 @@ impl Cache {
         let now = crate::quota::unix_now();
         for (i, r) in g.rows() {
             let row = &rows[i];
-            let right = r.right - if g.deep { 12.0 * s } else { 3.0 * s };
-            let left = r.left + if g.deep { 12.0 * s } else { 3.0 * s };
+            let inset = if g.deep { 12.0 * s } else { 3.0 * s };
+            let right = r.right - inset;
+            let left = r.left + inset;
             let cy = (r.top + r.bottom) * 0.5;
             let y = if g.deep { r.top + 15.0 * s } else { cy - 3.0 * s };
             let tile_bg = if g.deep {
@@ -267,10 +262,10 @@ impl Cache {
             let err = row.error.or(error);
             let em = if g.deep { 13.0 } else { 11.5 };
             text(surf, &row.name, name, em, Style::Name, t.fg, 1.)?;
-            let status = row_status(row, err);
             let badge = err.is_some() || row.cached;
             let has_balance = !row.balance.is_empty();
             if badge || g.deep || (row.windows.is_empty() && !has_balance) {
+                let status = row_status(row, err);
                 let area = if g.deep && row.windows.is_empty() {
                     rect(left, y + 11.*s, right, y + 29.*s)
                 } else { value };
@@ -300,7 +295,7 @@ impl Cache {
             let value_width = ((value.right - value.left) / count).clamp(0., 38. * s);
             let gap = 10. * s;
             let width = (right - left + gap) / count - gap;
-            let bottom = r.bottom - if g.deep { 12. * s } else { 3. * s };
+            let bottom = r.bottom - inset;
             let bar_height = if g.deep { 3.5 * s } else { 2. * s };
             for (j, w) in row.windows.iter().enumerate() {
                 let color = readable(remaining_color(w.remaining, brand), tile_bg, 4.5);
@@ -334,11 +329,7 @@ impl Cache {
         self.quota_masks.0.truncate(index);
         surf.set_clip(g.body);
         if g.deep && g.max_scroll() > 0 {
-            let h = g.list.bottom - g.list.top;
-            let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
-            let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
-            surf.fill_rounded_rect(rect(g.list.right + 4.0 * s, y, g.list.right + 6.5 * s, y + thumb),
-                1.25 * s, t.mut_fg, 0.48);
+            draw_scrollbar(surf, g.list, g.first, g.capacity, g.total, s, t.mut_fg);
         }
         surf.set_opacity(opacity);
         Ok(())

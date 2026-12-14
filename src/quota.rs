@@ -154,7 +154,7 @@ pub(crate) fn unix_now() -> u64 {
 // Server deadlines are independent and survive leaving the page or disabling the module.
 static BACKOFF: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
-fn merge_row(row: &mut QuotaRow, result: Checked<QuotaRow>, cached: &[QuotaRow]) {
+fn merge_row(row: &mut QuotaRow, result: Checked<QuotaRow>) {
     match result {
         Ok(mut fresh) => {
             fresh.id = row.id;
@@ -164,11 +164,11 @@ fn merge_row(row: &mut QuotaRow, result: Checked<QuotaRow>, cached: &[QuotaRow])
             *row = fresh;
         }
         Err(err) => {
-            if err == LIMITED {
-                if let Some(previous) = cached.iter().find(|old| old.id == row.id && !old.updated.is_empty()) {
-                    *row = previous.clone();
-                    row.cached = true;
-                }
+            if err == LIMITED && !row.updated.is_empty() {
+                row.cached = true;
+            } else {
+                let name = std::mem::take(&mut row.name);
+                *row = QuotaRow { id: row.id, name, ..Default::default() };
             }
             row.error = Some(err);
         }
@@ -211,7 +211,7 @@ impl Quota {
     pub(crate) fn snapshot(&self) -> Rc<QuotaSnapshot> { self.snapshot.clone() }
     pub(crate) fn epoch(&self) -> u64 { self.snapshot.epoch }
 
-    pub(crate) fn prepare(&mut self) {
+    pub(crate) fn invalidate_profile(&mut self) {
         self.apply_profile(Settings::load());
     }
 
@@ -272,22 +272,17 @@ impl Quota {
         let Some((id, tx, due)) = self.begin(Instant::now(), manual) else { return false };
         let generation = self.generation.clone();
         let target = hwnd.0 as isize;
-        let cached = self.snapshot.rows.clone();
+        let mut snapshot = QuotaSnapshot { rows: self.snapshot.rows.clone(), ..Default::default() };
         let sealed = self.sealed.clone();
         let job = std::thread::Builder::new().name("quota".into()).spawn(move || {
             let _permit = permit;
             let current = || generation.load(Ordering::Acquire) == id;
-            if !current() { return; }
-            let mut snapshot = QuotaSnapshot { rows: cached.clone(), ..Default::default() };
             for row in &mut snapshot.rows {
                 if !current() { return; }
                 let i = row.id as usize;
                 if !due[i] { continue; }
                 let retry_at = BACKOFF[i].load(Ordering::Relaxed);
-                let result = http::fetch(i, &sealed, retry_at, &current);
-                let name = std::mem::take(&mut row.name);
-                *row = QuotaRow { id: row.id, name, ..Default::default() };
-                merge_row(row, result, &cached);
+                merge_row(row, http::fetch(i, &sealed, retry_at, &current));
             }
             if current() && tx.send((id, snapshot)).is_ok() {
                 unsafe { let _ = PostMessageW(HWND(target as _), WM_QUOTA_READY, WPARAM(0), LPARAM(0)); }
@@ -318,10 +313,6 @@ impl Quota {
         let view = Rc::make_mut(&mut self.snapshot);
         view.epoch = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         view.loading = false;
-    }
-
-    pub(crate) fn invalidate_profile(&mut self) {
-        self.prepare();
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {

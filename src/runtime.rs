@@ -200,7 +200,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
             // The initial CONFIG already contains the saved flags on startup.
             slot.borrow_mut().get_or_insert_with(|| {
                 let mut engine = quota::Quota::default();
-                engine.prepare();
+                engine.invalidate_profile();
                 engine
             });
         });

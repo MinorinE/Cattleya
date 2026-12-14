@@ -230,8 +230,10 @@ mod tests {
         }
         let old = QuotaRow { id: CLAUDE as u64, updated: "08:43".into(), windows: vec![Window {
             label: "5h".into(), remaining: 32., reset_at: Some(600) }], ..Default::default() };
-        let mut row = QuotaRow { id: CLAUDE as u64, ..Default::default() };
-        merge_row(&mut row, Err(LIMITED), &[QuotaRow::default(), old.clone()]);
+        let mut rows = [QuotaRow::default(), old.clone()];
+        merge_row(&mut rows[1], Err(LIMITED));
+        let [other, row] = rows;
+        assert_eq!(other, QuotaRow::default());
         assert!(row.cached && row.error == Some("限流中"));
         assert_eq!((row.windows, row.updated), (old.windows, old.updated));
         for i in [CODEX, CLAUDE] {

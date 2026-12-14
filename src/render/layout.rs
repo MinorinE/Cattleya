@@ -326,7 +326,7 @@ pub(crate) fn contains_card(c: &Config, r: RECT, m: f32, s: f32, x: i32, y: i32)
     if x < r.left || x >= r.right || y < r.top || y >= r.bottom { return false; }
     let radius = plate_radius(c, r, m, s) * s;
     if c.dock_mode.is_mini() && m < 1.0 {
-        let bounds = rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32);
+        let bounds = RectF::from(r);
         return mini::Shape::new(c, bounds, s * mini_scale_ratio(c)).contains(x as f32 + 0.5, y as f32 + 0.5, radius, m);
     }
     let edge_x = (x - r.left).min(r.right - 1 - x) as f32 + 0.5;

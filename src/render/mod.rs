@@ -301,8 +301,7 @@ impl Renderer {
                 return self.mini.ring_moved(next, scale * layout::mini_scale_ratio(c));
             }
             let r = card_rect_at(c, 0.0, 0.0, scale);
-            let expanded_strip = c.dock_mode == DockMode::Strip && mini::strip_content(c) != (false, false);
-            let inset = if expanded_strip { 0.0 } else { 0.5 };
+            let inset = if c.strip_has_lyrics() || c.strip_has_spectrum() { 0.0 } else { 0.5 };
             (r.right - r.left) as f32 - (r.bottom - r.top) as f32 * inset
         } else {
             if self.depth.value == 1.0 && modules::clock_seconds(Some(m), old) != modules::clock_seconds(Some(m), next) {
@@ -414,10 +413,11 @@ impl Renderer {
         let target = self.cache.target_theme(c);
         let theme_moving = self.theme.update(target, now);
         let tokens = self.theme.tokens();
-        let folded = c.dock_mode.is_mini() && self.morph.value == 0.0 && !moving;
-        let pace = if c.dock_mode == DockMode::Strip && self.morph.value == 0.0 && !moving {
+        let settled_fold = self.morph.value == 0.0 && !moving;
+        let folded = c.dock_mode.is_mini() && settled_fold;
+        if !folded { self.mini.stop(now); }
+        let pace = if c.dock_mode == DockMode::Strip && settled_fold {
             self.animation.reset_text();
-            self.mini.stop(now);
             let (progress, pace) = mini::strip_sample(c, media, now, crate::audio::has_signal());
             self.animation.progress = progress;
             self.animation.update_bands((pace == Pace::Steady).then(crate::audio::levels), false, now);
@@ -428,16 +428,14 @@ impl Renderer {
             if theme_moving || cover_moving { Pace::Mini } else { pace }
         } else if !music && self.morph.value == 1.0 {
             // A hidden spectrum, progress track or cover must not run the frame clock.
-            self.mini.stop(now);
             self.animation.reset_text();
             self.cache.fade = None;
             if moving || theme_moving { Pace::High } else { Pace::Idle }
         } else {
-            self.mini.stop(now);
             self.music_pace(c, media, hovered, pressed,
                 moving || theme_moving || cover_moving || caption_fading, now)
         };
-        self.animation.mini = c.dock_mode.is_mini().then(|| self.mini.frame());
+        self.animation.mini = c.dock_mode.is_mini().then_some(self.mini.frame);
         let steady_media = media.filter(|_| {
             music && matches!(pace, Pace::Steady | Pace::Progress)
                 && self.animation.playing
@@ -461,7 +459,7 @@ impl Renderer {
         let size = physical_size(c, scale);
         let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.value, now);
         let stamp = (folded && landing.is_none() && !cover_moving && !theme_moving).then(|| {
-            mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame())
+            mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame)
         });
         let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
             .and_then(|(old, next)| next.damage(&old, c));
@@ -532,16 +530,16 @@ impl Renderer {
             self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
         let shape = switch::Shape::card(c, &plan);
-        let origin = if let Some(flight) = &mut self.switch {
+        let origin = if self.switch.is_some() || resumed {
             let target = crate::interaction::configured_origin(hwnd, c, dpi, pose.morph, pose.depth)?;
-            if let Some(local) = flight.present(hwnd, (shape, target), dib, c, &tokens, now)? {
-                self.last_shape = Some(local);
-                return Ok(Pace::High);
+            if let Some(flight) = &mut self.switch {
+                if let Some(local) = flight.present(hwnd, (shape, target), dib, c, &tokens, now)? {
+                    self.last_shape = Some(local);
+                    return Ok(Pace::High);
+                }
+                self.switch = None;
             }
-            self.switch = None;
             Some(target)
-        } else if resumed {
-            Some(crate::interaction::configured_origin(hwnd, c, dpi, pose.morph, pose.depth)?)
         } else if landing.is_some() {
             landing
         } else if (self.morph.value != old_morph || self.depth.value != old_depth)
@@ -549,7 +547,7 @@ impl Renderer {
             Some(crate::interaction::dock_frame_origin(hwnd, c, dpi, self.morph.value, self.depth.value)?)
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
-        dib.present_at(hwnd, origin.as_ref())?;
+        dib.publish(hwnd, 255, origin.as_ref())?;
         self.last_shape = Some(shape);
         self.presented = (pose.morph >= 0.90 && view.activity.is_none()).then_some(plan);
         self.cache.list_key = list_key;

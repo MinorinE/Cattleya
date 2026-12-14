@@ -144,7 +144,6 @@ impl ThemePair {
     }
 
     fn lerp_hsl(from: Self, to: Self, t: f32) -> Self {
-        let t = t.clamp(0.0, 1.0);
         if t <= 0.0 {
             return from;
         }
@@ -199,12 +198,13 @@ fn rgb_u32_to_hsl(rgb: u32) -> Hsl {
     )
 }
 
-fn hsl_to_rgb_f32(hsl: Hsl) -> (f32, f32, f32) {
+fn hsl_to_rgb(hsl: Hsl) -> u32 {
+    let channel = |v: f32| (v * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
     let h = hsl.h.rem_euclid(360.0);
     let s = hsl.s.clamp(0.0, 1.0);
     let l = hsl.l.clamp(0.0, 1.0);
     if s <= 1e-6 {
-        return (l, l, l);
+        return channel(l) * 0x010101;
     }
     let c = (1.0 - (2.0 * l - 1.0).abs()) * s;
     let hp = h / 60.0;
@@ -223,19 +223,7 @@ fn hsl_to_rgb_f32(hsl: Hsl) -> (f32, f32, f32) {
         (c, 0.0, x)
     };
     let m = l - c * 0.5;
-    (
-        (r1 + m).clamp(0.0, 1.0),
-        (g1 + m).clamp(0.0, 1.0),
-        (b1 + m).clamp(0.0, 1.0),
-    )
-}
-
-fn hsl_to_rgb(hsl: Hsl) -> u32 {
-    let (r, g, b) = hsl_to_rgb_f32(hsl);
-    let r8 = (r * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-    let g8 = (g * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-    let b8 = (b * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-    (r8 << 16) | (g8 << 8) | b8
+    (channel(r1 + m) << 16) | (channel(g1 + m) << 8) | channel(b1 + m)
 }
 
 fn lerp_hsl_color(a: Hsl, b: Hsl, t: f32) -> Hsl {
@@ -286,26 +274,18 @@ fn ensure_contrast(mut color: Hsl, bg: Hsl, min_ratio: f32) -> Hsl {
     if contrast(color) >= min_ratio {
         return color;
     }
-    let lighten = Hsl { l: 1.0, ..color };
-    let darken = Hsl { l: 0.0, ..color };
-    let go_up = contrast(lighten) >= contrast(darken);
-    let (mut lo, mut hi) = if go_up { (color.l, 1.0) } else { (0.0, color.l) };
+    let endpoint = |l| contrast(Hsl { l, ..color });
+    let mut passing = if endpoint(1.0) >= endpoint(0.0) { 1.0 } else { 0.0 };
+    let mut failing = color.l;
     for _ in 0..20 {
-        let mid = (lo + hi) * 0.5;
-        let candidate = Hsl { l: mid, ..color };
-        if contrast(candidate) >= min_ratio {
-            if go_up {
-                hi = mid;
-            } else {
-                lo = mid;
-            }
-        } else if go_up {
-            lo = mid;
+        let mid = (passing + failing) * 0.5;
+        if endpoint(mid) >= min_ratio {
+            passing = mid;
         } else {
-            hi = mid;
+            failing = mid;
         }
     }
-    color.l = if go_up { hi } else { lo };
+    color.l = passing;
     color
 }
 
@@ -564,29 +544,20 @@ impl ThemeAnimator {
         }
     }
 
-    fn snap(&mut self, target: ThemePalette, now: Instant) {
-        let target = ThemePair::from_tokens(target);
-        self.initialized = true;
-        self.from = target;
-        self.to = target;
-        self.current = target;
-        self.start = now;
-        self.active = false;
-    }
-
     pub(super) fn update(&mut self, target: ThemePalette, now: Instant) -> bool {
         if !self.initialized {
-            self.snap(target, now);
+            self.to = ThemePair::from_tokens(target);
+            self.current = self.to;
+            self.initialized = true;
             return false;
         }
         if self.active {
             let elapsed = now.saturating_duration_since(self.start).as_secs_f32();
             if elapsed >= TRANSITION_SECS {
                 self.current = self.to;
-                self.from = self.to;
                 self.active = false;
             } else {
-                let t = (elapsed / TRANSITION_SECS).clamp(0.0, 1.0);
+                let t = elapsed / TRANSITION_SECS;
                 let eased = 1.0 - (1.0 - t).powi(3);
                 self.current = ThemePair::lerp_hsl(self.from, self.to, eased);
             }

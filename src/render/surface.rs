@@ -85,16 +85,8 @@ impl Dib {
         std::slice::from_raw_parts_mut(self.pixels, (self.size.cx as usize) * (self.size.cy as usize))
     }
 
-    pub(crate) unsafe fn present_alpha(&self, hwnd: HWND, alpha: u8) -> Result<()> {
-        self.publish(hwnd, alpha, None)
-    }
-
-    pub(super) unsafe fn present_at(&self, hwnd: HWND, at: Option<&POINT>) -> Result<()> {
-        self.publish(hwnd, 255, at)
-    }
-
     // Only window visibility transitions can fade the complete premultiplied frame.
-    unsafe fn publish(&self, hwnd: HWND, fade: u8, at: Option<&POINT>) -> Result<()> {
+    pub(crate) unsafe fn publish(&self, hwnd: HWND, fade: u8, at: Option<&POINT>) -> Result<()> {
         let screen = GetDC(None);
         if screen.is_invalid() {
             return Err(Error::from_win32());
@@ -141,6 +133,65 @@ pub(crate) struct RectF {
 #[inline(always)]
 pub(crate) fn rect(left: f32, top: f32, right: f32, bottom: f32) -> RectF {
     RectF { left, top, right, bottom }
+}
+
+impl From<RECT> for RectF {
+    fn from(r: RECT) -> Self {
+        rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32)
+    }
+}
+
+impl RectF {
+    fn clipped(self, clip: RECT) -> RECT {
+        RECT {
+            left: (self.left.floor() as i32).max(clip.left),
+            top: (self.top.floor() as i32).max(clip.top),
+            right: (self.right.ceil() as i32).min(clip.right),
+            bottom: (self.bottom.ceil() as i32).min(clip.bottom),
+        }
+    }
+
+    pub(super) fn inset(self, d: f32) -> Self {
+        rect(self.left + d, self.top + d, self.right - d, self.bottom - d)
+    }
+}
+
+struct RoundedRect {
+    bounds: RectF,
+    clip: RECT,
+    radius: f32,
+}
+
+impl RoundedRect {
+    fn distance(&self, x: f32, y: f32) -> f32 {
+        let q = self.bounds;
+        let cx = (q.left + q.right) * 0.5;
+        let cy = (q.top + q.bottom) * 0.5;
+        let bx = (q.right - q.left) * 0.5 - self.radius;
+        let by = (q.bottom - q.top) * 0.5 - self.radius;
+        rrect_sdf(x, y, cx, cy, bx, by, self.radius)
+    }
+
+    // Only the two edges need distance samples. The interior is solid for
+    // fills and transparent for strokes. An empty span leaves the whole row to the SDF.
+    fn spans(&self, inset: f32) -> impl Iterator<Item = (i32, i32, i32)> {
+        let q = self.bounds;
+        let rad = self.radius;
+        let (x0, x1) = (self.clip.left, self.clip.right);
+        let span = |l: f32, r: f32| {
+            let a = ((l + inset).ceil() as i32).max(x0);
+            let b = ((r - inset).floor() as i32).min(x1);
+            if a < b { (a, b) } else { (x1, x1) }
+        };
+        let wide = span(q.left, q.right);
+        let narrow = span(q.left + rad, q.right - rad);
+        let center = (q.top + rad + inset).ceil() as i32..(q.bottom - rad - inset).floor() as i32;
+        let flat = (q.top + inset).ceil() as i32..(q.bottom - inset).floor() as i32;
+        (self.clip.top..self.clip.bottom).map(move |y| {
+            let (a, b) = if center.contains(&y) { wide } else if flat.contains(&y) { narrow } else { (x1, x1) };
+            (y, a, b)
+        })
+    }
 }
 
 pub(crate) struct Image {
@@ -258,8 +309,12 @@ impl<'a> Surface<'a> {
     pub(crate) unsafe fn new(dib: &'a mut Dib) -> Self {
         let w = dib.size.cx;
         let h = dib.size.cy;
+        Self::from_pixels(dib.as_slice_mut(), w, h)
+    }
+
+    fn from_pixels(pixels: &'a mut [u32], w: i32, h: i32) -> Self {
         Self {
-            pixels: dib.as_slice_mut(),
+            pixels,
             w,
             h,
             clip: RECT { left: 0, top: 0, right: w, bottom: h },
@@ -273,17 +328,11 @@ impl<'a> Surface<'a> {
 
     #[cfg(test)]
     fn from_image(image: &'a mut Image) -> Self {
-        let (w, h) = (image.w as i32, image.h as i32);
-        Self { pixels: &mut image.pixels, w, h,
-            clip: RECT { left: 0, top: 0, right: w, bottom: h },
-            scissor: None,
-            scale: 1.0, tx: 0.0, ty: 0.0, opacity: 1.0 }
+        Self::from_pixels(&mut image.pixels, image.w as i32, image.h as i32)
     }
 
     pub(super) fn overlay(&self, band: RectF, alpha: f32) -> (RectF, RectF, f32) {
-        let r = self.clip;
-        (self.xform_rect(band), rect(r.left as f32, r.top as f32, r.right as f32, r.bottom as f32),
-            self.opacity * alpha)
+        (self.xform_rect(band), self.clip.into(), self.opacity * alpha)
     }
 
     pub(super) fn pixels(&self) -> &[u32] {
@@ -336,9 +385,7 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn reset_transform(&mut self) {
-        self.scale = 1.0;
-        self.tx = 0.0;
-        self.ty = 0.0;
+        self.set_transform(1.0, 0.0, 0.0);
     }
 
     pub(crate) fn set_opacity(&mut self, opacity: f32) {
@@ -368,12 +415,11 @@ impl<'a> Surface<'a> {
 
     pub(super) fn shade(&mut self, bounds: RectF, rgb: u32, coverage: impl Fn(f32, f32) -> f32) {
         let stride = self.w as usize;
-        let x0 = (bounds.left.floor() as i32).max(self.clip.left);
-        let x1 = (bounds.right.ceil() as i32).min(self.clip.right);
+        let clip = bounds.clipped(self.clip);
         let opacity = self.opacity;
-        for y in (bounds.top.floor() as i32).max(self.clip.top)..(bounds.bottom.ceil() as i32).min(self.clip.bottom) {
+        for y in clip.top..clip.bottom {
             let row = &mut self.pixels[y as usize * stride..][..stride];
-            for x in x0..x1 {
+            for x in clip.left..clip.right {
                 let alpha = coverage(x as f32 + 0.5, y as f32 + 0.5) * opacity;
                 let a = (alpha * 255.0 + 0.5) as u32;
                 if a != 0 {
@@ -405,10 +451,8 @@ impl<'a> Surface<'a> {
             self.fill_linear_gradient(RectF { top, ..bounds }, bottom_radius,
                 (bounds.left, bounds.top), (bounds.right, bounds.bottom),
                 &[(glow, 1.0), (rgb, 1.0), (lerp_rgb(rgb, tokens.fg, 0.025), 1.0)], alpha);
-        } else if top_radius == bottom_radius {
-            self.fill_rounded_rect(bounds, bottom_radius, rgb, alpha);
         } else {
-            self.fill_rounded_rect_tb(bounds, top_radius, bottom_radius, rgb, alpha);
+            self.draw_rounded_rect_tb(bounds, top_radius, bottom_radius, rgb, alpha, Self::fill_rounded_rect);
         }
 
         let q = self.xform_rect(bounds);
@@ -423,15 +467,11 @@ impl<'a> Surface<'a> {
             }
         });
         if style == SurfaceStyle::Glass {
-            let inner = rect(bounds.left + 1., bounds.top + 1., bounds.right - 1., bounds.bottom - 1.);
-            self.stroke_rounded_rect_tb(inner, (top_radius - 1.).max(0.), (bottom_radius - 1.).max(0.),
-                tokens.fg, 0.085);
+            self.draw_rounded_rect_tb(bounds.inset(1.), (top_radius - 1.).max(0.), (bottom_radius - 1.).max(0.),
+                tokens.fg, 0.085, Self::stroke_rounded_rect);
         }
-        if top_radius == bottom_radius {
-            self.stroke_rounded_rect_width(bounds, bottom_radius, tokens.ln.rgb, tokens.ln.alpha, 1.0);
-        } else {
-            self.stroke_rounded_rect_tb(bounds, top_radius, bottom_radius, tokens.ln.rgb, tokens.ln.alpha);
-        }
+        self.draw_rounded_rect_tb(bounds, top_radius, bottom_radius, tokens.ln.rgb, tokens.ln.alpha,
+            Self::stroke_rounded_rect);
     }
 
     pub(super) fn card_highlight(&mut self, bounds: RectF, style: SurfaceStyle, coverage: impl Fn(f32, f32) -> f32) {
@@ -447,88 +487,20 @@ impl<'a> Surface<'a> {
         }
     }
 
-    pub(crate) fn fill_rounded_rect(&mut self, r: RectF, radius: f32, rgb: u32, alpha: f32) {
-        let eff = (alpha * self.opacity).clamp(0.0, 1.0);
-        if eff <= 0.0 {
-            return;
+    fn rounded_rect(&self, r: RectF, radius: f32, padding: f32) -> Option<RoundedRect> {
+        let bounds = self.xform_rect(r);
+        let w = bounds.right - bounds.left;
+        let h = bounds.bottom - bounds.top;
+        let clip = bounds.inset(-padding).clipped(self.clip);
+        if w <= 0.0 || h <= 0.0 || clip.left >= clip.right || clip.top >= clip.bottom {
+            return None;
         }
-        let q = self.xform_rect(r);
-        let rw = q.right - q.left;
-        let rh = q.bottom - q.top;
-        if rw <= 0.0 || rh <= 0.0 {
-            return;
-        }
-        let rad = (radius * self.scale).clamp(0.0, rw.min(rh) * 0.5);
-        let x0 = (q.left.floor() as i32).max(self.clip.left);
-        let y0 = (q.top.floor() as i32).max(self.clip.top);
-        let x1 = (q.right.ceil() as i32).min(self.clip.right);
-        let y1 = (q.bottom.ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let sr = (rgb >> 16) & 255;
-        let sg = (rgb >> 8) & 255;
-        let sb = rgb & 255;
-        let a_full = (eff * 255.0 + 0.5) as u32;
-        if a_full == 0 {
-            return;
-        }
-        let cx = (q.left + q.right) * 0.5;
-        let cy = (q.top + q.bottom) * 0.5;
-        let bx = rw * 0.5 - rad;
-        let by = rh * 0.5 - rad;
-        let solid_y0 = (q.top + rad + 0.5).ceil() as i32;
-        let solid_y1 = (q.bottom - rad - 0.5).floor() as i32;
-        let flat_x0 = (q.left + 0.5).ceil() as i32;
-        let flat_x1 = (q.right - 0.5).floor() as i32;
-        let mid_x0 = (q.left + rad + 0.5).ceil() as i32;
-        let mid_x1 = (q.right - rad - 0.5).floor() as i32;
-        let flat_y0 = (q.top + 0.5).ceil() as i32;
-        let flat_y1 = (q.bottom - 0.5).floor() as i32;
-        let full_packed = pack_premul(sr, sg, sb, a_full);
-        let pr_full = div255(sr * a_full);
-        let pg_full = div255(sg * a_full);
-        let pb_full = div255(sb * a_full);
-        let stride = self.w as usize;
+        let radius = (radius * self.scale).clamp(0.0, w.min(h) * 0.5);
+        Some(RoundedRect { bounds, clip, radius })
+    }
 
-        for py in y0..y1 {
-            let fy = py as f32 + 0.5;
-            let row = &mut self.pixels[py as usize * stride..][..stride];
-            let (sx0, sx1) = if py >= solid_y0 && py < solid_y1 {
-                let a = flat_x0.clamp(x0, x1);
-                let b = flat_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else if py >= flat_y0 && py < flat_y1 {
-                let a = mid_x0.clamp(x0, x1);
-                let b = mid_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else {
-                (x1, x1)
-            };
-            for px in x0..sx0 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
-                }
-            }
-            if sx0 < sx1 {
-                if a_full >= 255 {
-                    row[sx0 as usize..sx1 as usize].fill(full_packed);
-                } else {
-                    for dst in &mut row[sx0 as usize..sx1 as usize] {
-                        blend_premul_over(dst, a_full, pr_full, pg_full, pb_full);
-                    }
-                }
-            }
-            for px in sx1..x1 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
-                }
-            }
-        }
+    pub(crate) fn fill_rounded_rect(&mut self, r: RectF, radius: f32, rgb: u32, alpha: f32) {
+        self.paint_rounded_rect(r, radius, rgb, alpha, None);
     }
 
     pub(crate) fn stroke_rounded_rect(&mut self, r: RectF, radius: f32, rgb: u32, alpha: f32) {
@@ -536,87 +508,46 @@ impl<'a> Surface<'a> {
     }
 
     pub(super) fn stroke_rounded_rect_width(
-        &mut self,
-        r: RectF,
-        radius: f32,
-        rgb: u32,
-        alpha: f32,
-        width: f32,
+        &mut self, r: RectF, radius: f32, rgb: u32, alpha: f32, width: f32,
+    ) {
+        self.paint_rounded_rect(r, radius, rgb, alpha, Some(width));
+    }
+
+    fn paint_rounded_rect(
+        &mut self, r: RectF, radius: f32, rgb: u32, alpha: f32, stroke: Option<f32>,
     ) {
         let eff = (alpha * self.opacity).clamp(0.0, 1.0);
-        if eff <= 0.0 {
-            return;
-        }
-        let q = self.xform_rect(r);
-        let rw = q.right - q.left;
-        let rh = q.bottom - q.top;
-        if rw <= 0.0 || rh <= 0.0 {
-            return;
-        }
-        let rad = (radius * self.scale).clamp(0.0, rw.min(rh) * 0.5);
-        let x0 = ((q.left - 1.0).floor() as i32).max(self.clip.left);
-        let y0 = ((q.top - 1.0).floor() as i32).max(self.clip.top);
-        let x1 = ((q.right + 1.0).ceil() as i32).min(self.clip.right);
-        let y1 = ((q.bottom + 1.0).ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
-        let sr = (rgb >> 16) & 255;
-        let sg = (rgb >> 8) & 255;
-        let sb = rgb & 255;
-        let cx = (q.left + q.right) * 0.5;
-        let cy = (q.top + q.bottom) * 0.5;
-        let bx = rw * 0.5 - rad;
-        let by = rh * 0.5 - rad;
-        let skip = width + 1.0;
-        let coverage = |d: f32| (0.5 - d).clamp(0.0, 1.0) - (0.5 - d - width).clamp(0.0, 1.0);
-        let inner_y0 = (q.top + rad + skip).ceil() as i32;
-        let inner_y1 = (q.bottom - rad - skip).floor() as i32;
-        let inner_x0 = (q.left + skip).ceil() as i32;
-        let inner_x1 = (q.right - skip).floor() as i32;
-        let mid_x0 = (q.left + rad + skip).ceil() as i32;
-        let mid_x1 = (q.right - rad - skip).floor() as i32;
-        let flat_y0 = (q.top + skip).ceil() as i32;
-        let flat_y1 = (q.bottom - skip).floor() as i32;
+        let a = (eff * 255.0 + 0.5) as u32;
+        if a == 0 { return; }
+        let padding = if stroke.is_some() { 1.0 } else { 0.0 };
+        let Some(shape) = self.rounded_rect(r, radius, padding) else { return };
+        let (sr, sg, sb) = ((rgb >> 16) & 255, (rgb >> 8) & 255, rgb & 255);
+        let (pr, pg, pb) = (div255(sr * a), div255(sg * a), div255(sb * a));
         let stride = self.w as usize;
-
-        for py in y0..y1 {
-            let fy = py as f32 + 0.5;
+        let inset = stroke.map_or(0.5, |width| width + 1.0);
+        for (py, start, end) in shape.spans(inset) {
             let row = &mut self.pixels[py as usize * stride..][..stride];
-            let (skip0, skip1) = if py >= inner_y0 && py < inner_y1 {
-                let a = inner_x0.clamp(x0, x1);
-                let b = inner_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else if py >= flat_y0 && py < flat_y1 {
-                let a = mid_x0.clamp(x0, x1);
-                let b = mid_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else {
-                (x1, x1)
-            };
-            for px in x0..skip0 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = coverage(d);
+            for px in (shape.clip.left..start).chain(end..shape.clip.right) {
+                let d = shape.distance(px as f32 + 0.5, py as f32 + 0.5);
+                let mut cov = (0.5 - d).clamp(0.0, 1.0);
+                if let Some(width) = stroke {
+                    cov -= (0.5 - d - width).clamp(0.0, 1.0);
+                }
                 if cov > 0.0 {
                     blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
                 }
             }
-            for px in skip1..x1 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = coverage(d);
-                if cov > 0.0 {
-                    blend_over(&mut row[px as usize], sr, sg, sb, (eff * cov * 255.0 + 0.5) as u32);
+            if stroke.is_none() {
+                let interior = &mut row[start as usize..end as usize];
+                if a == 255 {
+                    interior.fill(0xff00_0000 | rgb);
+                } else {
+                    for dst in interior {
+                        blend_premul_over(dst, a, pr, pg, pb);
+                    }
                 }
             }
         }
-    }
-
-    pub(super) fn fill_rounded_rect_tb(&mut self, r: RectF, r_top: f32, r_bottom: f32, rgb: u32, alpha: f32) {
-        self.draw_rounded_rect_tb(r, r_top, r_bottom, rgb, alpha, Self::fill_rounded_rect);
-    }
-
-    pub(super) fn stroke_rounded_rect_tb(&mut self, r: RectF, r_top: f32, r_bottom: f32, rgb: u32, alpha: f32) {
-        self.draw_rounded_rect_tb(r, r_top, r_bottom, rgb, alpha, Self::stroke_rounded_rect);
     }
 
     fn draw_rounded_rect_tb(
@@ -628,6 +559,9 @@ impl<'a> Surface<'a> {
         alpha: f32,
         draw: fn(&mut Self, RectF, f32, u32, f32),
     ) {
+        if r_top == r_bottom {
+            return draw(self, r, r_top, rgb, alpha);
+        }
         let clip = self.clip;
         let q = self.xform_rect(r);
         // Each radius is clamped to half the height by the original primitives.
@@ -686,20 +620,7 @@ impl<'a> Surface<'a> {
         if eff <= 0.0 || stops.len() < 2 {
             return;
         }
-        let q = self.xform_rect(r);
-        let rw = q.right - q.left;
-        let rh = q.bottom - q.top;
-        if rw <= 0.0 || rh <= 0.0 {
-            return;
-        }
-        let rad = (radius * self.scale).clamp(0.0, rw.min(rh) * 0.5);
-        let x0 = (q.left.floor() as i32).max(self.clip.left);
-        let y0 = (q.top.floor() as i32).max(self.clip.top);
-        let x1 = (q.right.ceil() as i32).min(self.clip.right);
-        let y1 = (q.bottom.ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
+        let Some(shape) = self.rounded_rect(r, radius, 0.0) else { return };
         let fx0 = from.0 * self.scale + self.tx;
         let fy0 = from.1 * self.scale + self.ty;
         let dx = (to.0 - from.0) * self.scale;
@@ -710,117 +631,54 @@ impl<'a> Surface<'a> {
         }
         let inv_len2 = 1.0 / len2;
         let segs = (stops.len() - 1) as f32;
-        let mut lut_packed = [0u32; 256];
-        let mut lut_sa = [0u8; 256];
-        let mut all_opaque = eff >= 1.0;
-        for idx in 0..256 {
+        let mut lut = [0u32; 256];
+        let mut all_opaque = true;
+        for (idx, pixel) in lut.iter_mut().enumerate() {
             let t = idx as f32 / 255.0;
             let pos = t * segs;
             let i = (pos.floor() as usize).min(stops.len() - 2);
             let f = pos - i as f32;
             let (c0, a0) = stops[i];
             let (c1, a1) = stops[i + 1];
-            let ch = |shift: u32| -> u32 {
-                let v0 = ((c0 >> shift) & 255) as f32;
-                let v1 = ((c1 >> shift) & 255) as f32;
-                (v0 + (v1 - v0) * f + 0.5) as u32
-            };
+            let rgb = lerp_rgb(c0, c1, f);
             let sa = ((a0 + (a1 - a0) * f) * eff * 255.0 + 0.5).clamp(0.0, 255.0) as u32;
-            if sa < 255 {
-                all_opaque = false;
-            }
-            lut_sa[idx] = sa as u8;
-            lut_packed[idx] = pack_premul(ch(16), ch(8), ch(0), sa);
+            all_opaque &= sa == 255;
+            *pixel = pack_premul(rgb >> 16, (rgb >> 8) & 255, rgb & 255, sa);
         }
-        let cx = (q.left + q.right) * 0.5;
-        let cy = (q.top + q.bottom) * 0.5;
-        let bx = rw * 0.5 - rad;
-        let by = rh * 0.5 - rad;
-        let solid_y0 = (q.top + rad + 0.5).ceil() as i32;
-        let solid_y1 = (q.bottom - rad - 0.5).floor() as i32;
-        let flat_x0 = (q.left + 0.5).ceil() as i32;
-        let flat_x1 = (q.right - 0.5).floor() as i32;
-        let mid_x0 = (q.left + rad + 0.5).ceil() as i32;
-        let mid_x1 = (q.right - rad - 0.5).floor() as i32;
-        let flat_y0 = (q.top + 0.5).ceil() as i32;
-        let flat_y1 = (q.bottom - 0.5).floor() as i32;
         let step_x = dx * inv_len2;
         let stride = self.w as usize;
-
-        for py in y0..y1 {
+        let (x0, x1) = (shape.clip.left, shape.clip.right);
+        for (py, start, end) in shape.spans(0.5) {
             let fy = py as f32 + 0.5;
-            let base_t = ((x0 as f32 + 0.5 - fx0) * dx + (fy - fy0) * dy) * inv_len2;
+            let mut t = ((x0 as f32 + 0.5 - fx0) * dx + (fy - fy0) * dy) * inv_len2;
             let row = &mut self.pixels[py as usize * stride..][..stride];
-            let (sx0, sx1) = if py >= solid_y0 && py < solid_y1 {
-                let a = flat_x0.clamp(x0, x1);
-                let b = flat_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else if py >= flat_y0 && py < flat_y1 {
-                let a = mid_x0.clamp(x0, x1);
-                let b = mid_x1.clamp(x0, x1);
-                if a < b { (a, b) } else { (x1, x1) }
-            } else {
-                (x1, x1)
+            // Advance continuously through both edges and the interior to keep f32 rounding stable.
+            let next = |t: &mut f32| {
+                let p = lut[((*t).clamp(0.0, 1.0) * 255.0 + 0.5) as usize];
+                *t += step_x;
+                p
             };
-            let mut t = base_t;
-            for px in x0..sx0 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
-                    let p = lut_packed[idx];
-                    let sa = lut_sa[idx] as u32;
-                    let k = (cov * 255.0 + 0.5) as u32;
-                    blend_premul_over(
-                        &mut row[px as usize],
-                        div255(sa * k),
-                        div255(((p >> 16) & 255) * k),
-                        div255(((p >> 8) & 255) * k),
-                        div255((p & 255) * k),
-                    );
+            let edge = |left: i32, pixels: &mut [u32], t: &mut f32| {
+                for (i, dst) in pixels.iter_mut().enumerate() {
+                    let p = next(t);
+                    let d = shape.distance((left + i as i32) as f32 + 0.5, fy);
+                    let k = ((0.5 - d).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+                    if k > 0 {
+                        blend_premul_over(dst, div255((p >> 24) * k), div255(((p >> 16) & 255) * k),
+                            div255(((p >> 8) & 255) * k), div255((p & 255) * k));
+                    }
                 }
-                t += step_x;
-            }
-            if sx0 < sx1 {
+            };
+            edge(x0, &mut row[x0 as usize..start as usize], &mut t);
+            for dst in &mut row[start as usize..end as usize] {
+                let p = next(&mut t);
                 if all_opaque {
-                    for dst in &mut row[sx0 as usize..sx1 as usize] {
-                        let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
-                        *dst = lut_packed[idx];
-                        t += step_x;
-                    }
+                    *dst = p;
                 } else {
-                    for dst in &mut row[sx0 as usize..sx1 as usize] {
-                        let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
-                        let p = lut_packed[idx];
-                        blend_premul_over(
-                            dst,
-                            lut_sa[idx] as u32,
-                            (p >> 16) & 255,
-                            (p >> 8) & 255,
-                            p & 255,
-                        );
-                        t += step_x;
-                    }
+                    blend_premul_over(dst, p >> 24, (p >> 16) & 255, (p >> 8) & 255, p & 255);
                 }
             }
-            for px in sx1..x1 {
-                let d = rrect_sdf(px as f32 + 0.5, fy, cx, cy, bx, by, rad);
-                let cov = (0.5 - d).clamp(0.0, 1.0);
-                if cov > 0.0 {
-                    let idx = (t.clamp(0.0, 1.0) * 255.0 + 0.5) as usize;
-                    let p = lut_packed[idx];
-                    let sa = lut_sa[idx] as u32;
-                    let k = (cov * 255.0 + 0.5) as u32;
-                    blend_premul_over(
-                        &mut row[px as usize],
-                        div255(sa * k),
-                        div255(((p >> 16) & 255) * k),
-                        div255(((p >> 8) & 255) * k),
-                        div255((p & 255) * k),
-                    );
-                }
-                t += step_x;
-            }
+            edge(end, &mut row[end as usize..x1 as usize], &mut t);
         }
     }
 
@@ -829,39 +687,24 @@ impl<'a> Surface<'a> {
         if eff <= 0.0 || img.w == 0 || img.h == 0 {
             return;
         }
-        let q = self.xform_rect(dst);
+        let Some(shape) = self.rounded_rect(dst, radius, 0.0) else { return };
+        let q = shape.bounds;
         let rw = q.right - q.left;
         let rh = q.bottom - q.top;
-        if rw <= 0.0 || rh <= 0.0 {
-            return;
-        }
-        let rad = (radius * self.scale).clamp(0.0, rw.min(rh) * 0.5);
-        let x0 = (q.left.floor() as i32).max(self.clip.left);
-        let y0 = (q.top.floor() as i32).max(self.clip.top);
-        let x1 = (q.right.ceil() as i32).min(self.clip.right);
-        let y1 = (q.bottom.ceil() as i32).min(self.clip.bottom);
-        if x0 >= x1 || y0 >= y1 {
-            return;
-        }
         let sw = img.w as f32;
         let sh = img.h as f32;
         let zoom = (rw / sw).max(rh / sh);
         let inv_zoom = 1.0 / zoom;
         let map_ox = q.left + (rw - sw * zoom) * 0.5;
         let map_oy = q.top + (rh - sh * zoom) * 0.5;
-        let cx = (q.left + q.right) * 0.5;
-        let cy = (q.top + q.bottom) * 0.5;
-        let bx = rw * 0.5 - rad;
-        let by = rh * 0.5 - rad;
         let stride = self.w as usize;
-
-        for py in y0..y1 {
+        for py in shape.clip.top..shape.clip.bottom {
             let fy = py as f32 + 0.5;
             let sy = (fy - map_oy) * inv_zoom - 0.5;
             let row = &mut self.pixels[py as usize * stride..][..stride];
-            for px in x0..x1 {
+            for px in shape.clip.left..shape.clip.right {
                 let fx = px as f32 + 0.5;
-                let d = rrect_sdf(fx, fy, cx, cy, bx, by, rad);
+                let d = shape.distance(fx, fy);
                 let cov = (0.5 - d).clamp(0.0, 1.0);
                 if cov <= 0.0 {
                     continue;
@@ -902,11 +745,12 @@ impl<'a> Surface<'a> {
         let offset = shift * 2.0 * half;
         let source_scale = (img.w.min(img.h) as f32) / (2.0 * half);
         let opacity = self.opacity * alpha;
-        for py in (q.top.floor() as i32).max(self.clip.top)..(q.bottom.ceil() as i32).min(self.clip.bottom) {
+        let clip = q.clipped(self.clip);
+        for py in clip.top..clip.bottom {
             let y = py as f32 + 0.5 - cy;
             let shutter = (half * reveal - y.abs() + 0.5).clamp(0.0, 1.0);
             if shutter <= 0.0 { continue; }
-            for px in (q.left.floor() as i32).max(self.clip.left)..(q.right.ceil() as i32).min(self.clip.right) {
+            for px in clip.left..clip.right {
                 let x = px as f32 + 0.5 - cx;
                 let d = rrect_sdf(x, y, 0.0, 0.0, half - rad, half - rad, rad);
                 let dx = x - offset;
@@ -946,19 +790,11 @@ impl<'a> Surface<'a> {
     }
 
     pub(crate) fn draw_mask(&mut self, mask: &GlyphMask, x: f32, y: f32, clip_box: RectF, rgb: u32, alpha: f32) {
-        let eff = (alpha * self.opacity).clamp(0.0, 1.0);
-        if eff <= 0.0 || mask.w == 0 || mask.h == 0 {
+        let a8 = ((alpha * self.opacity).clamp(0.0, 1.0) * 255.0 + 0.5) as u32;
+        if a8 == 0 || mask.w == 0 || mask.h == 0 {
             return;
         }
-        let a8 = (eff * 255.0 + 0.5) as u32;
-        if a8 == 0 {
-            return;
-        }
-        let cb = self.xform_rect(clip_box);
-        let cl = (cb.left.floor() as i32).max(self.clip.left);
-        let ct = (cb.top.floor() as i32).max(self.clip.top);
-        let cr = (cb.right.ceil() as i32).min(self.clip.right);
-        let cb_b = (cb.bottom.ceil() as i32).min(self.clip.bottom);
+        let RECT { left: cl, top: ct, right: cr, bottom: cb_b } = self.xform_rect(clip_box).clipped(self.clip);
         if cl >= cr || ct >= cb_b {
             return;
         }

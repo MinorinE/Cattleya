@@ -330,7 +330,7 @@ impl Page {
             if redrawn {
                 self.composite_edit(&gfx.dib);
             }
-            gfx.dib.present_alpha(self.hwnd, alpha)?;
+            gfx.dib.publish(self.hwnd, alpha, None)?;
             Ok((animation, pending, done))
         })();
         self.painting.set(false);

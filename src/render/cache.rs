@@ -16,7 +16,7 @@ use windows::core::Result;
 use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 use crate::notifications::{icons, Entry, Target};
-use std::{collections::VecDeque, sync::{mpsc, Arc, Weak}};
+use std::sync::{mpsc, Arc, Weak};
 use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
     Graphics::Imaging::{CLSID_WICImagingFactory, IWICImagingFactory},
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, UI::WindowsAndMessaging::PostMessageW};
@@ -26,7 +26,7 @@ type AppIcon = (Target, Option<super::Image>);
 
 #[derive(Default)]
 pub(super) struct IconCache {
-    entries: VecDeque<AppIcon>, // None also caches an unsuccessful query.
+    entries: Vec<AppIcon>, // None also caches an unsuccessful query.
     pending: Option<mpsc::Receiver<AppIcon>>,
     // Keep the busy flag across release: a Shell call cannot be interrupted.
     worker: Option<Weak<mpsc::Sender<AppIcon>>>,
@@ -43,7 +43,7 @@ impl IconCache {
         let mut jobs = Vec::<Target>::new();
         for target in visible.iter().filter_map(|row| row.target.as_ref()).take(ICON_LIMIT) {
             if let Some(i) = self.entries.iter().position(|(key, _)| key.same_app(target)) {
-                self.entries.make_contiguous()[i..].rotate_left(1);
+                self.entries[i..].rotate_left(1);
             } else if !jobs.iter().any(|key| key.same_app(target)) {
                 jobs.push(target.clone());
             }
@@ -61,7 +61,7 @@ impl IconCache {
     }
 
     pub(super) fn clear(&mut self) {
-        self.entries = VecDeque::new();
+        self.entries = Vec::new();
         self.pending = None;
     }
 
@@ -281,41 +281,23 @@ fn dynamic_clears_corners(
     island_top: bool,
     controls_dynamic: bool,
 ) -> bool {
-    let transform = music.transform;
+    let clears = |area| rect_clears_card_corners(area, bounds, radius, island_top, music.transform);
     let track = music.track;
-    let bar_ok = !c.progress_enabled || track.right <= track.left
-        || rect_clears_card_corners(track, bounds, radius, island_top, transform);
-    match c.card_style {
-        CardStyle::Portrait => {
-            let area = |l: f32, t: f32, r: f32, b: f32| rect(l * s, t * s, r * s, b * s);
-            let spectrum_ok = !c.spectrum_enabled
-                || rect_clears_card_corners(
-                    area(62.0, 150.0, 131.0, 172.0),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            spectrum_ok && bar_ok
-        }
-        CardStyle::Horizontal => {
-            let h = music.size.cy as f32;
-            let left = 98.0 * s;
-            let spectrum_ok = !c.spectrum_enabled
-                || rect_clears_card_corners(
-                    rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s),
-                    bounds,
-                    radius,
-                    island_top,
-                    transform,
-                );
-            let controls_ok = !controls_dynamic
-                || (c.bg_alpha > 0 && music.buttons().all(|(_, (_, area))| {
-                    rect_clears_card_corners(area, bounds, radius, island_top, transform)
-                }));
-            spectrum_ok && bar_ok && controls_ok
-        }
+    if c.progress_enabled && track.right > track.left && !clears(track) {
+        return false;
     }
+    if c.spectrum_enabled {
+        let area = match c.card_style {
+            CardStyle::Portrait => rect(62.0 * s, 150.0 * s, 131.0 * s, 172.0 * s),
+            CardStyle::Horizontal => {
+                let h = music.size.cy as f32;
+                let left = 98.0 * s;
+                rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s)
+            }
+        };
+        if !clears(area) { return false; }
+    }
+    !controls_dynamic || (c.bg_alpha > 0 && music.buttons().all(|(_, (_, area))| clears(area)))
 }
 
 impl Cache {
@@ -352,13 +334,7 @@ impl Cache {
 
         let island_top = c.dock_mode == DockMode::IslandTop;
         let radius = plan.geometry.r_bottom * s;
-        let card = plan.bounds;
-        let bounds = rect(
-            card.left as f32,
-            card.top as f32,
-            card.right as f32,
-            card.bottom as f32,
-        );
+        let bounds = RectF::from(plan.bounds);
 
         let hit = self
             .static_base
@@ -381,25 +357,12 @@ impl Cache {
             self.draw_inner(surf, c, tokens, Some(media), fonts, a, write, ModuleView::default(),
                 plan, false, !controls_dynamic, masked)?;
             let src = surf.pixels();
-            let mut pixels = self
-                .static_base
-                .take()
-                .map(|b| b.pixels)
-                .unwrap_or_default();
-            let cloned = if pixels.len() == src.len() {
-                pixels.copy_from_slice(src);
-                true
+            let mut pixels = self.static_base.take().map(|b| b.pixels).unwrap_or_default();
+            pixels.clear();
+            if pixels.try_reserve_exact(src.len()).is_err() {
+                crate::log(format_args!("WARN steady static base allocation skipped"));
             } else {
-                pixels.clear();
-                if pixels.capacity() >= src.len() || pixels.try_reserve_exact(src.len()).is_ok() {
-                    pixels.extend_from_slice(src);
-                    true
-                } else {
-                    crate::log(format_args!("WARN steady static base allocation skipped"));
-                    false
-                }
-            };
-            if cloned {
+                pixels.extend_from_slice(src);
                 self.static_base = Some(StaticBase {
                     key,
                     text: text.map(str::to_owned),
@@ -445,7 +408,7 @@ mod tests {
         let key = |i| Target::App(format!("Editor{i}"));
         let row = |target| Entry { target: Some(target), ..Default::default() };
         let cache = &mut r.cache.notification_icons;
-        for i in 0..ICON_LIMIT { cache.entries.push_back((key(i), None)); }
+        for i in 0..ICON_LIMIT { cache.entries.push((key(i), None)); }
         let existing = row(Target::App("editor0".into()));
         assert!(cache.reserve(&[existing.clone(), Entry::default()]).is_empty());
         let jobs = cache.reserve(&[existing, row(key(16)), row(key(16))]);

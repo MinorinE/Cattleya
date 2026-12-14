@@ -244,6 +244,25 @@ pub(super) fn stroke(surf: &mut Surface<'_>, a: (f32, f32), b: (f32, f32), width
     });
 }
 
+pub(super) fn draw_delete(surf: &mut Surface<'_>, r: RectF, s: f32, fg: u32, hover: bool) {
+    let (x, y) = center(r);
+    if hover { surf.fill_circle(x, y, 11.0 * s, fg, 0.10); }
+    let d = 3.9 * s;
+    for dy in [-d, d] {
+        stroke(surf, (x - d, y - dy), (x + d, y + dy), 1.4 * s, fg, if hover { 0.95 } else { 0.48 });
+    }
+}
+
+pub(super) fn draw_scrollbar(
+    surf: &mut Surface<'_>, list: RectF, first: usize, capacity: usize, total: usize, s: f32, ink: u32,
+) {
+    let h = list.bottom - list.top;
+    let thumb = (h * capacity as f32 / total as f32).max(12.0 * s).min(h);
+    let y = list.top + (h - thumb) * first as f32 / (total - capacity) as f32;
+    surf.fill_rounded_rect(rect(list.right + 4.0 * s, y, list.right + 6.5 * s, y + thumb),
+        1.25 * s, ink, 0.48);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_list(
     surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
@@ -268,7 +287,7 @@ pub(super) unsafe fn draw_list(
         for (dx, dy) in [(5.0 * s, 0.0), (0.0, 5.0 * s)] {
             stroke(surf, (x - dx, y - dy), (x + dx, y + dy), 1.5 * s, tokens.ac, 0.88);
         }
-        let box_ = rect(field.left as f32, field.top as f32, field.right as f32, field.bottom as f32);
+        let box_ = RectF::from(field);
         label(surf, "添加待办...", box_, 13.0, false, fg, 0.58)?;
     }
     let clear = if g.todo { TodoClearCompleted } else { ClipClearUnpinned };
@@ -339,25 +358,14 @@ pub(super) unsafe fn draw_list(
             }
         }
         if let Some(r) = row.delete {
-            let (x, y) = center(r);
             let hover = hot(if g.todo { TodoDelete(i) } else { ClipDelete(i) });
-            if hover { surf.fill_circle(x, y, 11.0 * s, tokens.fg, 0.10); }
-            let d = 3.9 * s;
-            for dy in [-d, d] {
-                stroke(surf, (x - d, y - dy), (x + d, y + dy), 1.4 * s, tokens.fg,
-                    if hover { 0.95 } else { 0.48 });
-            }
+            draw_delete(surf, r, s, tokens.fg, hover);
         }
     }
-    if g.deep && g.max_scroll() > 0 {
-        let h = g.list.bottom - g.list.top;
-        let thumb = (h * g.capacity as f32 / g.total as f32).max(12.0 * s).min(h);
-        let y = g.list.top + (h - thumb) * g.first as f32 / g.max_scroll() as f32;
-        surf.set_clip(g.body);
-        surf.fill_rounded_rect(rect(g.list.right + 4.0 * s, y, g.list.right + 6.5 * s, y + thumb),
-            1.25 * s, tokens.mut_fg, 0.48);
-    }
     surf.set_clip(g.body);
+    if g.deep && g.max_scroll() > 0 {
+        draw_scrollbar(surf, g.list, g.first, g.capacity, g.total, s, tokens.mut_fg);
+    }
     surf.set_opacity(opacity);
     Ok(())
 }

@@ -3,7 +3,7 @@ use super::CoverId;
 use super::layout::{lerp, smooth};
 use super::surface::{blend_over, lerp_rgb, rect, RectF, Surface};
 use super::theme::ThemePalette;
-use crate::config::{Config, DockMode, MiniStyle, SurfaceStyle};
+use crate::config::{Config, DockMode, MiniStyle, SpectrumStyle, SurfaceStyle};
 use crate::smtc::MediaSnapshot;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::time::{Duration, Instant};
@@ -55,7 +55,7 @@ pub(super) fn draw_strip(
         let cx = bounds.left + w * 0.5;
         let cy = bounds.top + h * 0.5;
         let r = h * 0.5;
-        let edge = bounds.left + w * a.progress.clamp(0.0, 1.0);
+        let edge = bounds.left + w * a.progress;
         if edge > bounds.left {
             surf.shade(RectF { right: edge, ..bounds }, tokens.ac, |x, y| {
                 let d = super::surface::rrect_sdf(x, y, cx, cy, w * 0.5 - r, 0., r);
@@ -68,7 +68,7 @@ pub(super) fn draw_strip(
                 // Four groups of three bands, just like the island's small icon.
                 let mark = rect(left, cy - 8.5 * s, left + 24. * s, cy + 8.5 * s);
                 left = mark.right + 8. * s;
-                (mark, crate::config::SpectrumStyle::Mirror)
+                (mark, SpectrumStyle::Mirror)
             } else {
                 (rect(cx - 38. * s, cy - 6. * s, cx + 38. * s, cy + 6. * s), c.spectrum_style)
             };
@@ -76,11 +76,10 @@ pub(super) fn draw_strip(
         }
         return lyrics.then(|| rect(left, bounds.top + 2. * s, bounds.right - r, bounds.bottom - 2. * s));
     }
-    let inset = h * 0.25;
-    let track = rect(bounds.left + inset, bounds.top + inset, bounds.right - inset, bounds.bottom - inset);
+    let track = bounds.inset(h * 0.25);
     let radius = (track.bottom - track.top) * 0.5;
     surf.fill_rounded_rect(track, radius, tokens.ac, 0.18 * alpha);
-    let width = (track.right - track.left) * a.progress.clamp(0.0, 1.0);
+    let width = (track.right - track.left) * a.progress;
     if width > 0.0 {
         let cy = (track.top + track.bottom) * 0.5;
         let r = radius.min(width * 0.5);
@@ -102,28 +101,16 @@ impl Tween {
         Self { from: value, to: value, start: now }
     }
 
-    fn value(self, now: Instant, seconds: f32) -> f32 {
-        let x = (now.duration_since(self.start).as_secs_f32() / seconds).clamp(0.0, 1.0);
-        if seconds == 0.4 {
-            lerp(self.from, self.to, super::animation::shape_ease(x))
-        } else {
-            lerp(self.from, self.to, smooth(x))
-        }
-    }
-
-    fn update(&mut self, target: f32, now: Instant, seconds: f32) -> f32 {
-        let value = self.value(now, seconds);
-        if self.to != target {
+    fn update(&mut self, target: f32, now: Instant, seconds: f32, ease: fn(f32) -> f32) -> (f32, bool) {
+        let elapsed = now.duration_since(self.start).as_secs_f32();
+        let value = lerp(self.from, self.to, ease(elapsed / seconds));
+        let changed = self.to != target;
+        if changed {
             *self = Self { from: value, to: target, start: now };
         }
-        value
-    }
-
-    fn moving(self, now: Instant, seconds: f32) -> bool {
-        self.from != self.to && now.duration_since(self.start).as_secs_f32() < seconds
+        (value, self.from != self.to && (changed || elapsed < seconds))
     }
 }
-
 
 pub(super) struct Motion {
     angle: f32,
@@ -135,12 +122,12 @@ pub(super) struct Motion {
     last_progress: Option<Instant>,
     last_visual: Option<Instant>,
     playing: bool,
-    frame: Frame,
+    pub(super) frame: Frame,
 }
 
 #[derive(Clone, Copy)]
 pub(super) struct Frame {
-    pub(super) angle: f32,
+    angle: f32,
     arm: f32,
     ring_alpha: f32,
     progress: Option<f32>,
@@ -170,8 +157,6 @@ impl Motion {
         self.style = None;
         self.ramp_start = Some(now);
     }
-
-    pub(super) fn frame(&self) -> Frame { self.frame }
 
     pub(super) fn ring_moved(&self, progress: f32, scale: f32) -> bool {
         let pixel = |p: f32| (p * TAU * 12.0 * scale).round() as i32;
@@ -229,16 +214,16 @@ impl Motion {
                     self.frame.progress = progress;
                     self.last_progress = Some(now);
                 }
-                let ring_alpha = self.ring.update(ring, now, 0.3);
+                let (ring_alpha, moving) = self.ring.update(ring, now, 0.3, smooth);
                 if !playing || !c.spectrum_enabled {
                     self.frame.dots = [0; 3];
                 } else if sample {
                     self.frame.dots = dots(crate::audio::levels());
                 }
-                if sample || !self.ring.moving(now, 0.3) { self.frame.ring_alpha = ring_alpha; }
+                if sample || !moving { self.frame.ring_alpha = ring_alpha; }
                 let meter_active = playing && c.spectrum_enabled
                     && (self.frame.dots != [0; 3] || crate::audio::has_signal());
-                if meter_active || (progress.is_some() && self.ring.moving(now, 0.3)) {
+                if meter_active || (progress.is_some() && moving) {
                     Pace::Mini
                 } else if media.is_some_and(MediaSnapshot::advancing) && progress.is_some_and(|p| p < 1.0) {
                     Pace::Progress
@@ -247,9 +232,9 @@ impl Motion {
                 }
             }
             MiniStyle::Vinyl => {
-                let angle = self.arm.update(arm, now, 0.4);
-                if sample || !self.arm.moving(now, 0.4) { self.frame.arm = angle; }
-                if spinning || self.arm.moving(now, 0.4) { Pace::Mini } else { Pace::Idle }
+                let (angle, moving) = self.arm.update(arm, now, 0.4, super::animation::shape_ease);
+                if sample || !moving { self.frame.arm = angle; }
+                if spinning || moving { Pace::Mini } else { Pace::Idle }
             }
             MiniStyle::HalfDisc if spinning => Pace::Mini,
             _ => Pace::Idle,
@@ -272,13 +257,13 @@ pub(crate) fn audible(levels: &[f32; 12]) -> bool {
 struct Appearance {
     style: MiniStyle,
     dock: DockMode,
-    bounds: (i32, i32, i32, i32),
+    bounds: windows::Win32::Foundation::RECT,
     scale: f32,
     palette: ThemePalette,
     bg_alpha: u8,
-    surface_style: crate::config::SurfaceStyle,
+    surface_style: SurfaceStyle,
     spectrum: bool,
-    spectrum_style: crate::config::SpectrumStyle,
+    spectrum_style: SpectrumStyle,
     progress: bool,
     cover: Option<CoverId>,
 }
@@ -290,9 +275,8 @@ pub(super) struct Stamp {
 
 impl Stamp {
     pub(super) fn new(c: &Config, s: f32, tokens: ThemePalette, cover: Option<CoverId>, frame: Frame) -> Self {
-        let r = super::layout::card_rect(c, 0.0, s);
         let appearance = Appearance {
-            style: c.mini_style, dock: c.dock_mode, bounds: (r.left, r.top, r.right, r.bottom),
+            style: c.mini_style, dock: c.dock_mode, bounds: super::layout::card_rect(c, 0.0, s),
             scale: s * super::layout::mini_scale_ratio(c), palette: tokens, bg_alpha: c.bg_alpha, spectrum: c.spectrum_enabled,
             spectrum_style: c.spectrum_style,
             progress: c.progress_enabled, cover, surface_style: c.surface_style,
@@ -303,16 +287,11 @@ impl Stamp {
     // None requests a full repaint. An empty pair means the displayed pixels are unchanged.
     pub(super) fn damage(&self, old: &Self, c: &Config) -> Option<[Option<RectF>; 2]> {
         if self.appearance != old.appearance { return None; }
-        let (left, top, right, bottom) = self.appearance.bounds;
-        let bounds = rect(left as f32, top as f32, right as f32, bottom as f32);
-        let shape = Shape::new(c, bounds, self.appearance.scale);
+        let shape = Shape::new(c, self.appearance.bounds.into(), self.appearance.scale);
         let frame = self.frame;
         let previous = old.frame;
         let spun = self.appearance.cover.is_some() && frame.angle != previous.angle;
-        let cover = || {
-            let (r, _) = shape.cover();
-            rect(r.left - 1.0, r.top - 1.0, r.right + 1.0, r.bottom + 1.0)
-        };
+        let cover = || shape.cover().0.inset(-1.0);
         Some(match c.mini_style {
             MiniStyle::Capsule => [
                 (frame.progress != previous.progress
@@ -560,7 +539,7 @@ mod tests {
 
     #[test]
     fn material_or_opacity_changes_invalidate_the_whole_folded_plate() {
-        let frame = Motion::new(Instant::now()).frame();
+        let frame = Motion::new(Instant::now()).frame;
         let stamp = |c: &Config| Stamp::new(c, 1.25, ThemePalette::preset(c.theme), None, frame);
         for mini_style in MiniStyle::ALL {
             let mut c = Config { mini_style, dock_mode: DockMode::MiniLeft, ..Config::default() };
@@ -752,7 +731,7 @@ mod tests {
             for (dock_mode, direction) in [(DockMode::MiniRight, 1.0), (DockMode::MiniLeft, -1.0)] {
                 let c = Config { dock_mode, mini_style: style, ..Default::default() };
                 let shape = Shape::new(&c, rect(0.0, 0.0, 60.0, 64.0), 1.0);
-                let mut frame = Motion::new(Instant::now()).frame();
+                let mut frame = Motion::new(Instant::now()).frame;
                 for (angle, short) in [(PI * 0.5, PI * 0.5), (PI * 1.5, -PI * 0.5)] {
                     frame.angle = angle;
                     for morph in [0.0, 0.5, 0.9] {

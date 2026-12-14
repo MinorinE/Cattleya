@@ -81,148 +81,72 @@ impl CardStyle {
     }
 }
 
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) enum MiniStyle {
-    #[default]
-    Capsule,
-    Tab,
-    HalfDisc,
-    Vinyl,
-}
+// Keep the settings order, INI spelling and display label together.
+macro_rules! choices {
+    ($name:ident, $count:literal, $($variant:ident => $value:literal, $label:literal;)+) => {
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        pub(crate) enum $name { $($variant),* }
 
-impl MiniStyle {
-    pub(crate) const ALL: [Self; 4] = [Self::Capsule, Self::Tab, Self::HalfDisc, Self::Vinyl];
-    pub(crate) const LABELS: [&'static str; 4] = ["竖胶囊", "磁吸标签", "半张唱片", "旋转唱片"];
+        impl $name {
+            pub(crate) const ALL: [Self; $count] = [$(Self::$variant),*];
+            pub(crate) const LABELS: [&'static str; $count] = [$($label),*];
 
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Capsule => "capsule",
-            Self::Tab => "tab",
-            Self::HalfDisc => "half_disc",
-            Self::Vinyl => "vinyl",
+            pub(crate) fn as_str(self) -> &'static str {
+                match self { $(Self::$variant => $value),* }
+            }
         }
-    }
+    };
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum CoverTransition { Lens, Push, Swap, Shutter }
-
-impl CoverTransition {
-    pub(crate) const ALL: [Self; 4] = [Self::Lens, Self::Push, Self::Swap, Self::Shutter];
-    pub(crate) const LABELS: [&'static str; 4] = ["镜头推近", "卡带推入", "唱片换盘", "快门开合"];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Lens => "lens",
-            Self::Push => "push",
-            Self::Swap => "swap",
-            Self::Shutter => "shutter",
-        }
-    }
+choices! { MiniStyle, 4,
+    Capsule => "capsule", "竖胶囊";
+    Tab => "tab", "磁吸标签";
+    HalfDisc => "half_disc", "半张唱片";
+    Vinyl => "vinyl", "旋转唱片";
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SpectrumStyle { Bars, Mirror, Dots, Curve }
-
-impl SpectrumStyle {
-    pub(crate) const ALL: [Self; 4] = [Self::Bars, Self::Mirror, Self::Dots, Self::Curve];
-    pub(crate) const LABELS: [&'static str; 4] = [
-        "经典柱状 / Bars", "镜面声浪 / Mirror", "律动星点 / Dots", "柔光曲线 / Curve",
-    ];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Bars => "bars",
-            Self::Mirror => "mirror",
-            Self::Dots => "dots",
-            Self::Curve => "curve",
-        }
-    }
+choices! { CoverTransition, 4,
+    Lens => "lens", "镜头推近";
+    Push => "push", "卡带推入";
+    Swap => "swap", "唱片换盘";
+    Shutter => "shutter", "快门开合";
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SurfaceStyle { Flat, Glass, Luminous }
+choices! { SpectrumStyle, 4,
+    Bars => "bars", "经典柱状 / Bars";
+    Mirror => "mirror", "镜面声浪 / Mirror";
+    Dots => "dots", "律动星点 / Dots";
+    Curve => "curve", "柔光曲线 / Curve";
+}
+
+choices! { SurfaceStyle, 3,
+    Flat => "flat", "纯色 / Flat";
+    Glass => "glass", "通透玻璃 / Glass";
+    Luminous => "luminous", "柔光渐变 / Luminous";
+}
 
 impl SurfaceStyle {
-    pub(crate) const ALL: [Self; 3] = [Self::Flat, Self::Glass, Self::Luminous];
-    pub(crate) const LABELS: [&'static str; 3] = [
-        "纯色 / Flat", "通透玻璃 / Glass", "柔光渐变 / Luminous",
-    ];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Flat => "flat",
-            Self::Glass => "glass",
-            Self::Luminous => "luminous",
-        }
-    }
-
     pub(crate) fn background_alpha(self, opacity: u8) -> f32 {
         let alpha = f32::from(opacity) / 255.0;
         if self == Self::Glass { alpha * 0.88 } else { alpha }
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum Theme {
-    Graphite,
-    Vinyl,
-    Studio,
-    Paper,
-    Amber,
-    Ambient,
-    Mist,
-    Sage,
-    Dusk,
-    Frost,
-    Taskbar,
+choices! { Theme, 11,
+    Graphite => "graphite", "深邃石墨";
+    Vinyl => "vinyl", "黑胶炭";
+    Studio => "studio", "监听室";
+    Paper => "paper", "宣纸白";
+    Amber => "amber", "琥珀 Hi-Fi";
+    Ambient => "ambient", "封面氛围";
+    Mist => "mist", "水雾蓝";
+    Sage => "sage", "鼠尾草";
+    Dusk => "dusk", "暮色紫";
+    Frost => "frost", "霜白";
+    Taskbar => "taskbar", "跟随任务栏 / Taskbar";
 }
 
 impl Theme {
-    pub(crate) const ALL: [Self; 11] = [
-        Self::Graphite,
-        Self::Vinyl,
-        Self::Studio,
-        Self::Paper,
-        Self::Amber,
-        Self::Ambient,
-        Self::Mist,
-        Self::Sage,
-        Self::Dusk,
-        Self::Frost,
-        Self::Taskbar,
-    ];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Graphite => "graphite",
-            Self::Vinyl => "vinyl",
-            Self::Studio => "studio",
-            Self::Paper => "paper",
-            Self::Amber => "amber",
-            Self::Ambient => "ambient",
-            Self::Mist => "mist",
-            Self::Sage => "sage",
-            Self::Dusk => "dusk",
-            Self::Frost => "frost",
-            Self::Taskbar => "taskbar",
-        }
-    }
-
-    pub(crate) const LABELS: [&'static str; 11] = [
-        "深邃石墨",
-        "黑胶炭",
-        "监听室",
-        "宣纸白",
-        "琥珀 Hi-Fi",
-        "封面氛围",
-        "水雾蓝",
-        "鼠尾草",
-        "暮色紫",
-        "霜白",
-        "跟随任务栏 / Taskbar",
-    ];
-
     pub(crate) const fn preset_alpha(self) -> u8 {
         match self {
             Self::Mist => 210,
@@ -239,34 +163,15 @@ impl Theme {
     }
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum FontPreset {
-    Segoe,
-    Inter,
-    Plex,
-    NotoSerif,
-    Consolas,
+choices! { FontPreset, 5,
+    Segoe => "segoe", "系统 Segoe";
+    Inter => "inter", "Inter";
+    Plex => "plex", "IBM Plex Sans";
+    NotoSerif => "noto_serif", "Noto Serif SC";
+    Consolas => "consolas", "Consolas";
 }
 
 impl FontPreset {
-    pub(crate) const ALL: [Self; 5] = [
-        Self::Segoe,
-        Self::Inter,
-        Self::Plex,
-        Self::NotoSerif,
-        Self::Consolas,
-    ];
-
-    pub(crate) fn as_str(self) -> &'static str {
-        match self {
-            Self::Segoe => "segoe",
-            Self::Inter => "inter",
-            Self::Plex => "plex",
-            Self::NotoSerif => "noto_serif",
-            Self::Consolas => "consolas",
-        }
-    }
-
     pub(crate) fn family(self) -> &'static str {
         match self {
             Self::Segoe => SEGOE_PRESET_FAMILY,
@@ -276,14 +181,6 @@ impl FontPreset {
             Self::Consolas => "Consolas",
         }
     }
-
-    pub(crate) const LABELS: [&'static str; 5] = [
-        "系统 Segoe",
-        "Inter",
-        "IBM Plex Sans",
-        "Noto Serif SC",
-        "Consolas",
-    ];
 
     pub(crate) fn from_family(family: &str) -> Option<Self> {
         let name = family.trim();
@@ -342,7 +239,7 @@ macro_rules! config_fields {
         card_style: CardStyle = CardStyle::Horizontal, choice => (Style, "主卡样式", 0, Segments, 1);
 
         "# 贴边 Mini 形态（mini_style: capsule | tab | half_disc | vinyl）\n"
-        mini_style: MiniStyle = MiniStyle::default(), choice => (Mini, "Mini 形态", 1, Segments, 8);
+        mini_style: MiniStyle = MiniStyle::Capsule, choice => (Mini, "Mini 形态", 1, Segments, 8);
         mini_scale: f32 = 1.00, (scale, MIN_MINI_SCALE, MAX_MINI_SCALE)
             => (MiniScale, "Mini 缩放", 1, Slider(MIN_MINI_SCALE, MAX_MINI_SCALE, 0.01), 9);
         cover_transition: CoverTransition = CoverTransition::Lens, choice => (Transition, "封面转场", 0, Segments, 2);
