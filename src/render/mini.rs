@@ -567,14 +567,14 @@ mod tests {
             assert_eq!(pixels[0], 0);
             assert!(pixels[264 * 9 + 17] != 0);
             assert_eq!(pixels[264 * 9 + 119], 0);
-            assert!(pixels.chunks_exact(264).all(|row| row[107..].iter().all(|&p| p == 0)));
-            assert!(pixels.chunks_exact(264).any(|row| row[68..106].iter().any(|&p| p != 0)));
+            assert!(pixels.as_chunks::<264>().0.iter().all(|row| row[107..].iter().all(|&p| p == 0)));
+            assert!(pixels.as_chunks::<264>().0.iter().any(|row| row[68..106].iter().any(|&p| p != 0)));
         }
         c.strip_lyrics = true;
         surf.clear();
         let band = draw_strip(&mut surf, rect(0., 0., 264., 26.), &tokens, &c, &a, 1., 1.);
         assert_eq!(band.map(|b| (b.left, b.right)), Some((45., 251.)));
-        assert!(surf.pixels().chunks_exact(264).any(|row| row[13..37].iter().any(|&p| p >> 24 > 50)));
+        assert!(surf.pixels().as_chunks::<264>().0.iter().any(|row| row[13..37].iter().any(|&p| p >> 24 > 50)));
         Ok(())
     }
 
