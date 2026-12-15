@@ -236,7 +236,15 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 let mut p = POINT { x, y };
                 if media_pointer_ready() && IsWindowVisible(hwnd).as_bool()
                     && ScreenToClient(hwnd, &mut p).as_bool() && hit::on_card_at(hwnd, p.x, p.y) {
-                    if steps != 0 { warn("adjust endpoint volume", crate::audio::adjust_volume(steps)); }
+                    if steps != 0 {
+                        match crate::audio::adjust_volume(steps) {
+                            Ok(state) => {
+                                crate::runtime::try_update_renderer(|r| r.volume.trigger(state, steps, std::time::Instant::now()));
+                                warn("show volume", redraw(hwnd));
+                            }
+                            Err(err) => warn("adjust endpoint volume", Err(err)),
+                        }
+                    }
                 } else {
                     VOLUME_REMAINDER.set(0);
                 }

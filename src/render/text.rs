@@ -514,7 +514,7 @@ pub(super) struct Fonts {
     pub(super) note_mask: GlyphMask,
 }
 
-unsafe fn font(
+pub(super) unsafe fn font(
     factory: &IDWriteFactory2,
     family: PCWSTR,
     collection: Option<&IDWriteFontCollection>,

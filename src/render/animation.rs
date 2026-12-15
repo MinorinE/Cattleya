@@ -148,6 +148,84 @@ impl IconTap {
     }
 }
 
+#[derive(Default)]
+pub(crate) struct VolumeHud {
+    last: Option<Instant>,
+    entrance: Option<Instant>,
+    from_visibility: f32,
+    from_level: f32,
+    impulse: f32,
+    pub(super) target: f32,
+    pub(super) displayed: f32,
+    pub(super) muted: bool,
+    pub(super) visibility: f32,
+    pub(super) bump: f32,
+    pub(crate) deadline: Option<Instant>,
+}
+
+impl VolumeHud {
+    const ENTER: Duration = Duration::from_millis(160);
+    const HOLD: Duration = Duration::from_millis(1200);
+    const EXIT: Duration = Duration::from_millis(220);
+
+    pub(super) fn is_active(&self) -> bool { self.last.is_some() }
+
+    pub(super) fn pace(&self, base: Pace, folded_static: bool) -> Pace {
+        if !self.is_active() { base }
+        else if self.deadline.is_none() { Pace::High }
+        else if folded_static { Pace::Idle }
+        else { base }
+    }
+
+    pub(crate) fn trigger(&mut self, state: crate::audio::VolumeState, steps: i32, now: Instant) {
+        self.sample(now);
+        if !self.is_active() { self.displayed = state.previous; }
+        if self.entrance.is_none() && self.visibility < 1.0 {
+            self.entrance = Some(now);
+            self.from_visibility = self.visibility;
+        }
+        self.last = Some(now);
+        self.deadline = None;
+        self.from_level = self.displayed;
+        self.target = state.level;
+        self.muted = state.muted;
+        let outward = (steps > 0 && state.level == 1.0) || (steps < 0 && state.level == 0.0);
+        self.impulse = if state.previous == state.level && outward {
+            2.6 * steps.signum() as f32
+        } else { 0.0 };
+        self.bump = self.impulse;
+    }
+
+    pub(super) fn sample(&mut self, now: Instant) {
+        let Some(last) = self.last else { return };
+        let age = now.duration_since(last);
+        if age >= Self::HOLD + Self::EXIT {
+            *self = Self::default();
+            return;
+        }
+        let t = age.as_secs_f32();
+        let delta = (self.from_level - self.target) * (-22.0 * t).exp();
+        self.displayed = if delta.abs() < 0.0002 { self.target } else { self.target + delta };
+        self.bump = if t < 0.24 { self.impulse * (-23.0 * t).exp() * (48.0 * t).cos() } else { 0.0 };
+        if age >= Self::HOLD {
+            self.entrance = None;
+            self.deadline = None;
+            self.visibility = (1.0 - (age - Self::HOLD).as_secs_f32() / Self::EXIT.as_secs_f32()).powi(3);
+        } else if let Some(start) = self.entrance {
+            let phase = now.duration_since(start).as_secs_f32() / Self::ENTER.as_secs_f32();
+            if phase >= 1.0 {
+                self.entrance = None;
+                self.visibility = 1.0;
+            } else {
+                self.visibility = 1.0 - (1.0 - self.from_visibility) * (1.0 - phase).powi(3);
+            }
+        }
+        if self.visibility == 1.0 && self.displayed == self.target && self.bump == 0.0 && age < Self::HOLD {
+            self.deadline = Some(last + Self::HOLD);
+        }
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Pace {
     Idle,
@@ -196,6 +274,69 @@ pub(crate) fn shape_ease(x: f32) -> f32 { cubic(parameter(x, 0.3, 0.4), 1.0, 1.0
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn volume_chases_reverses_and_releases_the_clock() {
+        use crate::audio::VolumeState;
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut hud = VolumeHud::default();
+        assert!(!hud.is_active());
+        hud.trigger(VolumeState { previous: 0.6, level: 0.4, muted: true }, -5, start);
+        assert!(hud.is_active() && hud.muted && hud.visibility == 0.0);
+        assert!(hud.pace(Pace::Idle, true) == Pace::High);
+        hud.sample(at(80));
+        assert_eq!(hud.visibility, 0.875);
+        let level = hud.displayed;
+        assert!((level - (0.4 + 0.2 * (-1.76_f32).exp())).abs() < 1e-6);
+        hud.trigger(VolumeState { previous: 0.4, level: 0.8, muted: false }, 10, at(80));
+        assert_eq!(hud.displayed, level);
+        hud.sample(at(160));
+        assert!(hud.displayed > level && hud.displayed < hud.target && !hud.muted);
+        assert_eq!(hud.visibility, 1.0);
+        hud.sample(at(1200));
+        assert_eq!(hud.deadline, Some(at(1280)));
+        assert!(hud.pace(Pace::Steady, true) == Pace::Idle);
+        assert!(hud.pace(Pace::Steady, false) == Pace::Steady);
+        hud.sample(at(1280));
+        assert_eq!((hud.visibility, hud.deadline), (1.0, None));
+        assert!(hud.pace(Pace::Idle, false) == Pace::High);
+        hud.sample(at(1390));
+        assert_eq!(hud.visibility, 0.125);
+        hud.trigger(VolumeState { previous: 0.8, level: 0.76, muted: false }, -1, at(1390));
+        assert_eq!(hud.visibility, 0.125);
+        hud.sample(at(1440));
+        assert!(hud.visibility > 0.125 && hud.visibility < 1.0);
+        hud.sample(at(2589));
+        assert_eq!(hud.visibility, 1.0);
+        hud.sample(at(2809));
+        assert!(hud.is_active());
+        hud.sample(at(2810));
+        assert!(!hud.is_active() && hud.deadline.is_none());
+        assert!(hud.pace(Pace::Idle, true) == Pace::Idle);
+        assert!(hud.pace(Pace::Progress, true) == Pace::Progress);
+        assert_eq!((hud.visibility, hud.bump, hud.target, hud.displayed), (0.0, 0.0, 0.0, 0.0));
+    }
+
+    #[test]
+    fn volume_bumps_only_on_repeated_outward_steps() {
+        use crate::audio::VolumeState;
+        let start = Instant::now();
+        for (edge, steps) in [(0.0, -1), (1.0, 1)] {
+            let mut hud = VolumeHud::default();
+            let near = edge - steps as f32 * 0.02;
+            hud.trigger(VolumeState { previous: near, level: edge, muted: false }, steps, start);
+            assert_eq!(hud.bump, 0.0);
+            hud.trigger(VolumeState { previous: edge, level: edge, muted: false }, steps, start);
+            assert_eq!(hud.bump, steps as f32 * 2.6);
+            hud.sample(start + Duration::from_millis(60));
+            assert!(hud.bump * (steps as f32) < 0.0 && hud.bump.abs() < 1.0);
+            hud.sample(start + Duration::from_millis(240));
+            assert_eq!(hud.bump, 0.0);
+            hud.trigger(VolumeState { previous: edge, level: edge, muted: false }, -steps, start + Duration::from_millis(250));
+            assert_eq!(hud.bump, 0.0);
+        }
+    }
 
     #[test]
     fn icon_tap_compresses_rebounds_and_expires() {
@@ -253,6 +394,7 @@ mod tests {
 }
 
 pub(super) struct Animation {
+    pub(super) volume_visibility: f32,
     pub(super) layers: Option<Handoff>,
     pub(super) deep_t: f32,
     pub(super) module: ActiveModule,
@@ -294,6 +436,7 @@ impl Animation {
         let now = Instant::now();
         let fixed = |v| Spring::fixed(v, now);
         Self {
+            volume_visibility: 0.0,
             layers: None,
             deep_t: 0.0,
             module: ActiveModule::Music,

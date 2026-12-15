@@ -145,7 +145,8 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
                 arm_mini_peek(renderer)
             } else { None };
             let pixel = renderer.lyric_deadline().filter(|_| frame.is_ok() && !FULLSCREEN_HIDDEN.get());
-            sync_dock_timer(hwnd, deadline.into_iter().chain(peek_end).chain(pixel).min())?;
+            let volume = renderer.volume.deadline.filter(|_| frame.is_ok() && !FULLSCREEN_HIDDEN.get());
+            sync_dock_timer(hwnd, deadline.into_iter().chain(peek_end).chain(pixel).chain(volume).min())?;
             let previous_morph = MORPH.replace(renderer.morph());
             DEEP_T.set(renderer.deep_t());
             if !show_main && renderer.morph() == 0.0 && notice.is_none() {

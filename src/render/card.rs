@@ -157,7 +157,8 @@ impl Cache {
         let plate = RectF::from(card);
         surf.set_clip(plate);
         let radius = g.r_bottom * s;
-        let ac = a.layers.map_or_else(|| 1.0 - smooth(m / 0.30), |l| l.mini);
+        let folded_alpha = a.layers.map_or_else(|| 1.0 - smooth(m / 0.30), |l| l.mini);
+        let ac = folded_alpha * (1.0 - a.volume_visibility);
         let ae = a.layers.map_or_else(|| smooth((m - 0.60) / 0.40), |l| l.info);
         let portrait = c.card_style == CardStyle::Portrait;
         let island_s = s * island_scale_ratio(c, s);
@@ -254,15 +255,16 @@ impl Cache {
                     }
                 }
             }
-            if m == 0.0 { return Ok(()); }
         }
+        if strip && m == 0.0 { return Ok(()); }
         // The folded dock always shows media. Fade its cover away with the other
         // folded details when the destination is a non-music module.
         let music = matches!(plan.body, Body::Music(_) | Body::DeepMusic(_));
         let deep_music = matches!(plan.body, Body::DeepMusic(_));
         let detail = modules::detail_alpha(a.deep_t);
         if !deep_music && (music || (!strip && ac > 0.001)) {
-            surf.set_opacity(detail * if strip { ae } else if music { 1.0 } else { ac });
+            let cover_alpha = if strip { ae } else if music { 1.0 - folded_alpha * a.volume_visibility } else { ac };
+            surf.set_opacity(detail * cover_alpha);
             let anchor = self.draw_cover_slot(surf, c, tokens, fonts, s, a, m, &plan.slot,
                 mini_cover.as_ref(), folded_bounds, island_s);
             surf.reset_transform();

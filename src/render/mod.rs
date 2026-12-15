@@ -14,6 +14,7 @@ mod surface;
 mod switch;
 mod text;
 mod theme;
+mod volume;
 
 use crate::config::{CardStyle, Config, DockMode};
 use crate::smtc::MediaSnapshot;
@@ -90,6 +91,7 @@ struct LabelMask {
 
 #[derive(Default)]
 struct Cache {
+    volume_digits: Option<(f32, [GlyphMask; 11])>,
     module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len() + 2],
     quota_masks: quota::QuotaMasks,
     notification_icons: cache::IconCache<crate::notifications::Target>,
@@ -156,6 +158,7 @@ impl Cache {
 pub(crate) struct Renderer {
     suspended: bool,
     animation: Animation,
+    pub(crate) volume: animation::VolumeHud,
     mini: mini::Motion,
     mini_stamp: Option<mini::Stamp>,
     morph: Spring,
@@ -193,6 +196,7 @@ impl Renderer {
         Ok(Self {
             suspended: false,
             animation: Animation::new(),
+            volume: Default::default(),
             mini: mini::Motion::new(Instant::now()),
             mini_stamp: None,
             morph: Spring::fixed(initial, Instant::now()),
@@ -259,6 +263,7 @@ impl Renderer {
 
     pub(crate) fn suspend(&mut self) {
         self.suspended = true;
+        self.volume = Default::default();
         self.switch = None;
         self.last_shape = None;
         self.cache.update_caption(None, Instant::now());
@@ -437,6 +442,10 @@ impl Renderer {
             self.music_pace(c, media, hovered, pressed,
                 moving || theme_moving || cover_moving || caption_fading, now)
         };
+        self.volume.sample(now);
+        let hud = self.volume.is_active();
+        self.animation.volume_visibility = self.volume.visibility;
+        let pace = self.volume.pace(pace, settled_fold && !theme_moving);
         self.animation.mini = c.dock_mode.is_mini().then_some(self.mini.frame);
         let steady_media = media.filter(|_| {
             music && matches!(pace, Pace::Steady | Pace::Progress)
@@ -460,7 +469,7 @@ impl Renderer {
         let scale = layout::effective_scale(c, dpi);
         let size = physical_size(c, scale);
         let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.value, now);
-        let stamp = (folded && landing.is_none() && !cover_moving && !theme_moving).then(|| {
+        let stamp = (folded && !hud && landing.is_none() && !cover_moving && !theme_moving).then(|| {
             mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame)
         });
         let mut damage = self.mini_stamp.take().zip(stamp.as_ref())
@@ -488,7 +497,7 @@ impl Renderer {
         }
         self.cache.karaoke.time = time;
         self.cache.karaoke.next = None;
-        let list_key = (!music && self.morph.value == 1.0 && pace == Pace::Idle
+        let list_key = (!hud && !music && self.morph.value == 1.0 && pace == Pace::Idle
             && landing.is_none() && old_morph == self.morph.value && old_depth == self.depth.value)
             .then(|| ListKey::new(c, tokens, scale, &self.animation, view));
         let epoch = match self.animation.module {
@@ -531,6 +540,9 @@ impl Renderer {
         }
         if self.cache.karaoke.placement.is_some() {
             self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
+        }
+        if self.volume.visibility > 0.0 {
+            self.cache.draw_volume(&mut Surface::new(dib), &self.volume, c, &tokens, &plan, &self.write)?;
         }
         let shape = switch::Shape::card(c, &plan);
         let origin = if self.switch.is_some() || resumed {

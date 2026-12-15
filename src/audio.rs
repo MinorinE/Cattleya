@@ -22,19 +22,29 @@ fn volume_level(current: f32, steps: i32) -> f32 {
     (current + steps as f32 * 0.04).clamp(0.0, 1.0)
 }
 
-pub(crate) unsafe fn adjust_volume(steps: i32) -> Result<()> {
+pub(crate) struct VolumeState {
+    pub(crate) previous: f32,
+    pub(crate) level: f32,
+    pub(crate) muted: bool,
+}
+
+pub(crate) unsafe fn adjust_volume(steps: i32) -> Result<VolumeState> {
     // The UI renderer owns the COM apartment. Resolve the current endpoint per
     // gesture so device switches and disconnected devices need no cached state.
     let devices: IMMDeviceEnumerator = CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
     let device = devices.GetDefaultAudioEndpoint(eRender, eConsole)?;
     let volume: Endpoints::IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
-    let current = volume.GetMasterVolumeLevelScalar()?;
-    if !current.is_finite() { return Err(E_INVALIDARG.into()); }
-    volume.SetMasterVolumeLevelScalar(volume_level(current, steps), std::ptr::null())?;
+    let read_level = || -> Result<f32> {
+        let level = volume.GetMasterVolumeLevelScalar()?;
+        if !(0.0..=1.0).contains(&level) { return Err(E_INVALIDARG.into()); }
+        Ok(level)
+    };
+    let previous = read_level()?;
+    volume.SetMasterVolumeLevelScalar(volume_level(previous, steps), std::ptr::null())?;
     if steps > 0 && volume.GetMute()?.as_bool() {
         volume.SetMute(false, std::ptr::null())?;
     }
-    Ok(())
+    Ok(VolumeState { previous, level: read_level()?, muted: volume.GetMute()?.as_bool() })
 }
 
 pub(crate) fn has_signal() -> bool {
