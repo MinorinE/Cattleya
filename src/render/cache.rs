@@ -38,7 +38,8 @@ impl IconKey for Target {
 
 impl IconKey for std::path::PathBuf {
     const SAME: fn(&Self, &Self) -> bool = <Self as PartialEq>::eq;
-    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> = icons::shelf_icon;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> =
+        |wic, path| unsafe { icons::shelf_icon(wic, path) };
 }
 
 pub(super) struct IconCache<K> {

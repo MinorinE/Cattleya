@@ -89,7 +89,7 @@ unsafe fn file_factory(path: &str) -> Option<IShellItemImageFactory> {
     SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).ok()
 }
 
-pub(crate) unsafe fn shelf_icon(wic: &IWICImagingFactory, path: &std::path::PathBuf) -> Option<Image> {
+pub(crate) unsafe fn shelf_icon(wic: &IWICImagingFactory, path: &std::path::Path) -> Option<Image> {
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
     let name = windows::core::HSTRING::from(path.as_os_str());
     let mut info = SHFILEINFOW::default();

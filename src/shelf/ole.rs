@@ -182,7 +182,7 @@ unsafe fn decode(medium: &STGMEDIUM, cf: u16) -> Vec<Row> {
     let len = size - offset;
     // GlobalSize can include uninitialized padding after the double NUL.
     if wide.as_bool() {
-        if offset % 2 != 0 { return rows; }
+        if !offset.is_multiple_of(2) { return rows; }
         let words = start.cast::<u16>();
         let mut first = 0;
         for i in 0..len / 2 {
