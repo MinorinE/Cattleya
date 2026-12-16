@@ -292,6 +292,27 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn tray_module_selection_restores_a_manually_hidden_card() -> Result<()> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        CONFIG.set(config::Config { dock_mode: DockMode::Floating, hide_on_fullscreen: false,
+            enable_shelf: true, ..Default::default() });
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP,
+                -30000, -30000, 224, 126, None, None, instance, None)?;
+            assert!(!set_manual_hidden(hwnd, true)?);
+            assert!(FULLSCREEN_HIDDEN.get());
+            open_tray_module(hwnd, ActiveModule::Shelf)?;
+            assert!(!HIDDEN_BY_TOGGLE.get() && !FULLSCREEN_HIDDEN.get());
+            assert!(IsWindowVisible(hwnd).as_bool());
+            assert_eq!(crate::interaction::MODULE.get(), ActiveModule::Shelf);
+            assert!(crate::interaction::DEEP.get());
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn settings_reject_duplicate_chords_independent_of_modifier_order() {
         let mut c = config::Config { hotkey_toggle: "Ctrl+Alt+P".into(),
             hotkey_play_pause: "alt+CTRL+p".into(), ..Default::default() };
