@@ -329,6 +329,7 @@ unsafe fn edit_position(hwnd: HWND) -> Result<Option<(RECT, u32)>> {
 }
 
 pub(super) unsafe fn open_todo_input(hwnd: HWND) -> Result<()> {
+    if crate::updater::installing() { return Ok(()); }
     let Some((r, dpi)) = edit_position(hwnd)? else { return Ok(()); };
     if TODOS.with(|slot| slot.borrow().is_none()) {
         crate::select_module(ActiveModule::Todo);

@@ -206,6 +206,17 @@ pub(crate) unsafe fn finish(cancel: bool) -> bool {
     true
 }
 
+// A requested close or restart is not permission to discard an unsaved todo.
+pub(crate) unsafe fn prepare_exit(owner: HWND) -> bool {
+    if finish(false) { return true; }
+    crate::warn("keep unsaved todo", crate::frame::redraw(owner));
+    if let Some(state) = CURRENT.get().filter(|state| IsWindowVisible(state.host).as_bool()) {
+        let _ = SetForegroundWindow(state.host);
+        let _ = SetFocus(state.edit);
+    }
+    false
+}
+
 unsafe fn finish_from_editor(state: Editor, cancel: bool) {
     finish(cancel);
     if PostMessageW(state.owner, WM_TODO_REDRAW, WPARAM(0), LPARAM(0)).is_err() {
@@ -401,7 +412,7 @@ mod tests {
             SetWindowTextW(edit, w!("  草稿 かな  "))?;
             SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
             assert!(is_open() && save_failed() && IsWindow(edit).as_bool());
-            assert!(!finish(false) && save_failed());
+            assert!(!prepare_exit(owner) && save_failed());
             assert!(TODOS.with(|s| s.borrow().as_ref().is_some_and(|v| v.items().is_empty())));
             let _ = SetFocus(owner);
             assert!(!PeekMessageW(&mut MSG::default(), state.host, WM_CLOSE, WM_CLOSE, PM_NOREMOVE).as_bool());

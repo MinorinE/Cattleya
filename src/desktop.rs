@@ -938,7 +938,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             settings::sync_external();
             sync_fullscreen(hwnd)?;
         }
-        3 if !crate::updater::installing() => crate::destroy_main(hwnd)?,
+        3 if !crate::updater::installing() && crate::inline_edit::prepare_exit(hwnd) => crate::destroy_main(hwnd)?,
         _ => (),
     }
     Ok(())

@@ -661,7 +661,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         _ => return DefWindowProcW(hwnd, message, wparam, lparam),
     };
-    if updater::installing() { return LRESULT(0); }
+    if updater::installing() || !inline_edit::prepare_exit(hwnd) { return LRESULT(0); }
     log(format_args!("Close requested: WM_CLOSE"));
     if let Err(error) = destroy_main(hwnd) {
         log(format_args!("DestroyWindow failed: {error}"));
