@@ -139,15 +139,26 @@ pub(crate) unsafe fn on_hotkey(hwnd: HWND, id: usize, chord: LPARAM) -> Result<(
         return Ok(());
     }
     let hide = matches!(action, Shortcut::Toggle) && floating && !HIDDEN_BY_TOGGLE.get();
-    HIDDEN_BY_TOGGLE.set(hide);
-    sync_fullscreen(hwnd)?;
-    if FULLSCREEN_HIDDEN.get() { return Ok(()); }
+    if !set_manual_hidden(hwnd, hide)? { return Ok(()); }
     crate::notice::dismiss();
     if let Shortcut::Open(module) = action { return open_module(hwnd, module); }
     let _ = SetForegroundWindow(hwnd);
     if floating { return Ok(()); }
     crate::interaction::toggle_card();
     redraw(hwnd)
+}
+
+unsafe fn set_manual_hidden(hwnd: HWND, hidden: bool) -> Result<bool> {
+    HIDDEN_BY_TOGGLE.set(hidden);
+    sync_fullscreen(hwnd)?;
+    Ok(!FULLSCREEN_HIDDEN.get())
+}
+
+unsafe fn open_tray_module(hwnd: HWND, module: ActiveModule) -> Result<()> {
+    // An explicit tray selection can restore a manually hidden card, but
+    // should not override the user's fullscreen suppression setting.
+    if set_manual_hidden(hwnd, false)? { open_module(hwnd, module)?; }
+    Ok(())
 }
 
 fn key_event(vk: VIRTUAL_KEY, up: bool) -> INPUT {
@@ -732,11 +743,11 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
-        31 => open_module(hwnd, ActiveModule::Shelf)?,
+        31 => open_tray_module(hwnd, ActiveModule::Shelf)?,
         30 => crate::updater::check(hwnd),
         id @ (8 | 9) => {
             let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };
-            open_module(hwnd, module)?;
+            open_tray_module(hwnd, module)?;
         }
         id @ 10..=15=>{
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
