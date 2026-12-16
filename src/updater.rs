@@ -237,7 +237,8 @@ pub(crate) unsafe fn ready(hwnd: HWND) {
     match result {
         Ok(Outcome::Checked(Some(r))) => {
             let question = format!("发现新版本 {}（当前 {}）。\n下载并校验后将替换当前程序，保留配置。\n现在更新并重启吗？", r.tag, TAG);
-            if show(&question, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES && IsWindow(hwnd).as_bool() {
+            if show(&question, MB_YESNO | MB_ICONQUESTION | MB_DEFBUTTON2) == IDYES
+                && IsWindow(hwnd).as_bool() && crate::inline_edit::prepare_exit(hwnd) {
                 start(hwnd, Some(r));
                 return;
             }
