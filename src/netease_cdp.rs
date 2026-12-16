@@ -23,28 +23,28 @@ impl Snapshot {
     pub(crate) fn get_liked(&self) -> Option<bool> { self.liked }
 }
 
-pub(crate) fn snapshot(port: u16) -> Option<Snapshot> {
-    let state = call(port, Action::Read).ok()?;
+pub(crate) fn snapshot(port: u16, track_id: u64) -> Option<Snapshot> {
+    let state = call(port, Action::Read, track_id).ok()?;
     (state.timeline.is_some() || state.liked.is_some()).then_some(state)
 }
 
-pub(crate) fn seek(port: u16, seconds: f64) -> Result<(), Error> {
+pub(crate) fn seek(port: u16, seconds: f64, track_id: u64) -> Result<(), Error> {
     if !seconds.is_finite() || seconds < 0.0 || seconds > 86_400.0 {
         return Err(Error::Unavailable);
     }
-    call(port, Action::Seek(seconds)).map(|_| ())
+    call(port, Action::Seek(seconds), track_id).map(|_| ())
 }
 
-pub(crate) fn toggle_like(port: u16) -> Result<Option<bool>, Error> {
-    call(port, Action::Toggle).map(|s| s.liked)
+pub(crate) fn toggle_like(port: u16, track_id: u64) -> Result<Option<bool>, Error> {
+    call(port, Action::Toggle, track_id).map(|s| s.liked)
 }
 
 enum Action { Read, Toggle, Seek(f64) }
 
-fn call(port: u16, action: Action) -> Result<Snapshot, Error> {
+fn call(port: u16, action: Action, track_id: u64) -> Result<Snapshot, Error> {
     use Error::{Indeterminate, Unavailable};
-    if port < 1024 { return Err(Unavailable); }
-    let epoch = crate::smtc::track_epoch();
+    let current = || crate::smtc::track_epoch() == track_id;
+    if port < 1024 || !current() { return Err(Unavailable); }
     let until = Instant::now() + Duration::from_millis(1200);
     let pid = owner(port).ok_or(Unavailable)?;
     let session = Http::session().ok_or(Unavailable)?;
@@ -59,7 +59,7 @@ fn call(port: u16, action: Action) -> Result<Snapshot, Error> {
     let socket = upgrade.upgrade().ok_or(Unavailable)?;
     drop(upgrade);
     let message = request(action);
-    if owner(port) != Some(pid) || Instant::now() >= until || crate::smtc::track_epoch() != epoch {
+    if owner(port) != Some(pid) || Instant::now() >= until || !current() {
         return Err(Unavailable);
     }
     // From this point a lost acknowledgement is not permission to retry.
@@ -510,10 +510,10 @@ mod tests {
 
     #[test]
     fn off_reserved_and_invalid_seek_never_open_a_socket() {
-        assert!(snapshot(0).is_none());
-        assert_eq!(toggle_like(1023), Err(Error::Unavailable));
+        assert!(snapshot(0, 0).is_none());
+        assert_eq!(toggle_like(1023, 0), Err(Error::Unavailable));
         for value in [f64::NAN, f64::INFINITY, -0.1, 86401.0] {
-            assert_eq!(seek(9223, value), Err(Error::Unavailable));
+            assert_eq!(seek(9223, value, 0), Err(Error::Unavailable));
         }
         for port in [1024, 9223, 65535] {
             assert_eq!(listener(port, &row(port, [127,0,0,1], 42), &[0]), Some(42));

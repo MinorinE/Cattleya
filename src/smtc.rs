@@ -33,6 +33,21 @@ const PROPS_TIMEOUT: Duration = Duration::from_millis(1500);
 const COVER_TIMEOUT: Duration = Duration::from_millis(1500);
 const COMMAND_TIMEOUT: Duration = Duration::from_millis(1000);
 const TICKS_PER_MS: i64 = 10_000;
+const SNAPSHOT_RETRY_DELAYS_MS: [u64; 2] = [250, 750];
+
+#[derive(Default)]
+struct SnapshotRetry {
+    due: Option<Instant>,
+    failures: usize,
+}
+
+impl SnapshotRetry {
+    fn schedule(&mut self, now: Instant) {
+        self.due = SNAPSHOT_RETRY_DELAYS_MS.get(self.failures)
+            .map(|&ms| now + Duration::from_millis(ms));
+        self.failures = self.failures.saturating_add(1);
+    }
+}
 
 #[derive(Default)]
 struct CancelState {
@@ -329,6 +344,7 @@ const LOG_INTERVAL: Duration = Duration::from_millis(400);
 struct NetEase {
     log: NetEaseLog,
     log_due: Option<Instant>,
+    log_after: Option<Instant>,
     cdp_due: Option<Instant>,
     cdp_time: Option<TimelineSnapshot>,
     liked: Option<bool>,
@@ -376,8 +392,7 @@ impl NetEase {
         self.cdp_due = None;
         let tx = sender.clone();
         let result = thread::Builder::new().name("cattleya-player-read".into()).spawn(move || {
-            if TRACK_ID.load(Ordering::Relaxed) != track_id { return; }
-            let state = cdp::snapshot(port);
+            let state = cdp::snapshot(port, track_id);
             let _ = tx.send(Signal::Sample(CloudSample { request, state, captured_at: Instant::now() }));
         });
         if let Err(err) = result {
@@ -412,8 +427,13 @@ impl NetEase {
         if fallback || (cfg.use_log && cfg.lyrics) {
             if !playing {
                 self.log_due = None;
-            } else if self.log_due.map_or(external, |at| now >= at) {
-                self.log_due = self.log.poll().then(|| now + LOG_INTERVAL);
+            } else if self.log_due.map_or_else(
+                || external && (fallback || self.log_after.is_none_or(|at| now >= at)),
+                |at| now >= at,
+            ) {
+                let next = now + LOG_INTERVAL;
+                self.log_after = Some(next);
+                self.log_due = self.log.poll().then_some(next);
             }
             if let Some(mut t) = self.log.match_timeline(&media.title, &media.artist, playing) {
                 media.ncm_id = Some(t.track_id);
@@ -511,7 +531,7 @@ fn execute(binding: &mut Binding, cmd: MediaCommand, cfg: &Sources, cancel: &Arc
             if !current() { return Ok(false); }
             let extra = &mut binding.extra;
             if let Some(port) = cloud_port(m, cfg) {
-                let result = cdp::toggle_like(port);
+                let result = cdp::toggle_like(port, track_id);
                 if !current() { return Ok(false); }
                 extra.liked = result.ok().flatten();
                 extra.refresh_cloud(Duration::from_millis(250));
@@ -521,14 +541,16 @@ fn execute(binding: &mut Binding, cmd: MediaCommand, cfg: &Sources, cancel: &Arc
         }
         MediaCommand::Seek { track_id, progress } => {
             let Some(m) = binding.cached.as_ref() else { return Ok(false) };
-            if m.track_id != track_id || track_id != TRACK_ID.load(Ordering::Relaxed)
-                || !progress.is_finite() || cancel.is_shutdown() { return Ok(false); }
+            let current = || m.track_id == track_id && track_epoch() == track_id && !cancel.is_shutdown();
+            if !progress.is_finite() || !current() { return Ok(false); }
             if let Some(port) = cloud_port(m, cfg) {
                 // Use the duration the user actually dragged, including fallback clocks.
                 let Some(t) = shared_snapshot().1.and_then(|m| m.timeline)
                     .filter(|t| t.track_id == track_id && valid_time(t)) else { return Ok(false) };
                 let seconds = (t.end_ms as f64 - t.start_ms as f64) * f64::from(progress.clamp(0.0, 1.0)) / 1000.0;
-                let result = cdp::seek(port, seconds);
+                let result = cdp::seek(port, seconds, track_id);
+                // A connection can fail because the track changed while waiting.
+                if !current() { return Ok(false); }
                 if !can_fallback(&result) {
                     binding.extra.refresh_cloud(Duration::from_millis(120));
                     return Ok(result.is_ok());
@@ -548,6 +570,7 @@ fn execute(binding: &mut Binding, cmd: MediaCommand, cfg: &Sources, cancel: &Arc
             let min = props.MinSeekTime()?.Duration;
             let max = props.MaxSeekTime()?.Duration;
             let Some(ticks) = snapshot.seek_ticks(progress, min, max) else { return Ok(false) };
+            if !current() { return Ok(false); }
             let op = session.TryChangePlaybackPositionAsync(ticks)?;
             wait_op(&op, cancel, COMMAND_TIMEOUT)
         }
@@ -700,6 +723,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
         let mut binding: Option<Binding> = None;
         let mut signal = Signal::Select;
         let mut pending = None;
+        let mut retry = SnapshotRetry::default();
         'events: loop {
             if cancel.is_shutdown() { break; }
             // Only coalesce consecutive notifications. Commands and filter changes
@@ -758,6 +782,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
             let result = (|| -> Result<()> {
                 if cancel.is_shutdown() { return Ok(()); }
                 if notification && !(select || refresh || playback || timeline_changed) { return Ok(()); }
+                if refresh || select { retry = SnapshotRetry::default(); }
                 if refresh {
                     if let Some(b) = binding.as_mut() { b.cached = None; }
                 }
@@ -773,6 +798,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                     let keep_idle = !select && live && !next.as_ref()
                         .is_some_and(|s| status(s).ok() == Some(Status::Playing));
                     if !binding.as_ref().is_some_and(|b| b.subscription.keep(identity.as_ref(), live, keep_idle)) {
+                        retry = SnapshotRetry::default();
                         if let Some(previous) = binding.take() {
                             drop(previous);
                             TRACK_ID.fetch_add(1, Ordering::Relaxed);
@@ -803,14 +829,25 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
                         if timeline_changed || playback || old_status != cached.status {
                             cached.timeline = timeline(&b.session, cached.status == "Playing", cached.track_id).ok();
                         }
-                    } else if !timeline_only && !tick {
-                        let fresh = read_snapshot(&b.session, &cancel)?;
-                        // The file cursor survives a track switch, not its remote state.
+                    } else if (!timeline_only && !tick) || retry.due.is_some_and(|at| Instant::now() >= at) {
+                        // The deadline may fall during a stream of timeline events.
+                        // Preserve the file cursor, not the previous track's remote state.
                         b.extra = NetEase { log: std::mem::take(&mut b.extra.log), ..Default::default() };
-                        b.cached = Some(fresh);
-                        resync = true;
+                        match read_snapshot(&b.session, &cancel) {
+                            Ok(fresh) => {
+                                retry = SnapshotRetry::default();
+                                b.cached = Some(fresh);
+                                resync = true;
+                            }
+                            Err(err) => {
+                                if !cancel.is_shutdown() {
+                                    shared.lock().unwrap_or_else(|e| e.into_inner()).publish(None, false);
+                                    retry.schedule(Instant::now());
+                                }
+                                return Err(err);
+                            }
+                        }
                     } else {
-                        b.extra = NetEase::default();
                         return Ok(());
                     }
                     let mut shown = b.cached.clone();
@@ -832,7 +869,8 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
             })();
             if cancel.is_shutdown() { break; }
             if let Err(err) = result { log(format_args!("WARN SMTC update: {err}")); }
-            let mut deadline = binding.as_ref().and_then(|b| b.extra.deadline());
+            let mut deadline = binding.as_ref().and_then(|b| b.extra.deadline())
+                .into_iter().chain(retry.due).min();
             match delivery::wake(&shared, || cancel.post_update()) {
                 Ok(false) => break,
                 Ok(true) => {}
@@ -844,8 +882,7 @@ fn monitor(shared: Shared, tx: mpsc::Sender<Signal>, rx: mpsc::Receiver<Signal>,
             match pending.take().or_else(|| match deadline {
                 None => rx.recv().ok(),
                 Some(at) => match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
-                    Ok(msg) => Some(msg),
-                    Err(mpsc::RecvTimeoutError::Timeout) => Some(Signal::Poll),
+                    Ok(msg) => Some(msg),                    Err(mpsc::RecvTimeoutError::Timeout) => Some(Signal::Poll),
                     Err(mpsc::RecvTimeoutError::Disconnected) => None,
                 }
             }) {
@@ -1019,6 +1056,16 @@ mod tests {
         extra.enrich(&mut m, &cfg, &tx, true, false);
         assert!(m.liked == Some(true) && extra.deadline().is_none() && !m.advancing());
         assert!(can_fallback::<()>(&Err(cdp::Error::Unavailable)) && !can_fallback::<()>(&Err(cdp::Error::Indeterminate)));
+    }
+
+    #[test]
+    fn failed_snapshot_reads_have_two_retry_deadlines() {
+        let mut retry = SnapshotRetry::default();
+        let now = Instant::now();
+        for delay in [Some(250), Some(750), None, None] {
+            retry.schedule(now);
+            assert_eq!(retry.due, delay.map(|ms| now + Duration::from_millis(ms)));
+        }
     }
 
     #[test]
