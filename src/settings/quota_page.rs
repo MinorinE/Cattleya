@@ -17,6 +17,7 @@ pub(super) struct Form {
     pub(super) editing: bool,
     pub(super) notice: &'static str,
     statuses: [&'static str; 3],
+    load_error: Option<&'static str>,
     typed: Option<Sensitive<u16>>,
 }
 
@@ -32,7 +33,7 @@ impl Form {
                 statuses,
                 ..Self::default()
             },
-            Err(notice) => Self { notice, statuses, ..Self::default() },
+            Err(notice) => Self { notice, statuses, load_error: Some(notice), ..Self::default() },
         }
     }
 
@@ -63,6 +64,9 @@ impl Form {
     }
 
     fn save(&mut self) -> std::result::Result<(), &'static str> {
+        if let Some(err) = self.load_error {
+            return Err(err);
+        }
         self.stage_typed()?;
         self.data.save()?;
         self.typed = None;
@@ -166,6 +170,17 @@ mod tests {
         u.change_page(0);
         assert!(u.quota.typed.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn an_unreadable_profile_cannot_be_overwritten_from_the_empty_form() {
+        let mut form = Form::from_loaded(Err("额度配置损坏"), [""; 3]);
+        form.data.enabled[DEEPSEEK] = true;
+        form.typed = Some(Sensitive("replacement".encode_utf16().collect()));
+
+        assert_eq!(form.save(), Err("额度配置损坏"));
+        assert!(form.typed.is_some());
+        assert!(!form.data.has_key());
     }
 
     #[test]
