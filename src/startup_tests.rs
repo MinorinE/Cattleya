@@ -65,7 +65,7 @@ fn hosted_release_exe_starts_without_a_log_and_survives_an_unwritable_directory(
     // Never exercise ACLs, launch a player worker or look for a window on
     // local machines. The release is built before tests in this hosted job.
     if cfg!(debug_assertions) || env::var("GITHUB_ACTIONS").as_deref() != Ok("true")
-        || env::var("GITHUB_WORKFLOW").as_deref() != Ok("Build Cattleya") {
+        || env::var("CATTLEYA_HOSTED_STARTUP_TEST").as_deref() != Ok("1") {
         return Ok(());
     }
     assert_eq!(env::var("RUNNER_ENVIRONMENT").as_deref(), Ok("github-hosted"));

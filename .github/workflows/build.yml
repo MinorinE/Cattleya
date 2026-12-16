@@ -46,50 +46,8 @@ jobs:
       - name: Build Release executable
         run: cargo build --release --target x86_64-pc-windows-msvc
 
-      - name: Run unit tests
-        run: cargo test --release --target x86_64-pc-windows-msvc
-
-      - name: Check for new Clippy diagnostics against the branch base
-        shell: pwsh
-        run: |
-          # Compare both revisions with the same stable toolchain. Ignore line moves,
-          # but count repeated diagnostics and include the affected source text.
-          function Get-ClippyDiagnostics($manifest) {
-            $lines = cargo clippy --release --target x86_64-pc-windows-msvc --all-targets --message-format=json --manifest-path $manifest
-            if ($LASTEXITCODE) { throw "Clippy failed for $manifest" }
-            foreach ($line in $lines) {
-              $item = $line | ConvertFrom-Json
-              if ($item.reason -ne 'compiler-message') { continue }
-              $diag = $item.message
-              if ($diag.level -ne 'warning') { continue }
-              $span = $diag.spans | Where-Object is_primary | Select-Object -First 1
-              "$($span.file_name) $($diag.code.code) $($diag.message) $($span.text.text -join ' ')"
-            }
-          }
-          $base = git merge-base HEAD origin/main
-          if ($base -eq (git rev-parse HEAD)) { $base = git rev-parse HEAD^ }
-          $dir = Join-Path $env:RUNNER_TEMP clippy-base
-          $zip = "$dir.zip"
-          git archive --format=zip --output=$zip $base
-          Expand-Archive -Path $zip -DestinationPath $dir
-          $before = @(Get-ClippyDiagnostics (Join-Path $dir Cargo.toml))
-          $after = @(Get-ClippyDiagnostics Cargo.toml)
-          $new = @(Compare-Object $before $after | Where-Object SideIndicator -eq '=>')
-          Write-Host "Clippy baseline $base had $($before.Count) diagnostics, current $($after.Count), new $($new.Count)"
-          if ($new.Count) {
-            $new | ForEach-Object { Write-Host $_.InputObject }
-            throw 'New Clippy diagnostics'
-          }
-
-      - name: Verify executable icon and print size
-        shell: pwsh
-        run: |
-          $exe = Get-Item "target/x86_64-pc-windows-msvc/release/cattleya.exe"
-          $icon = [System.Drawing.Icon]::ExtractAssociatedIcon($exe.FullName)
-          if (!$icon) { throw 'Missing executable icon' }
-          $icon.Dispose()
-          $mb = [math]::Round($exe.Length / 1MB, 2)
-          Write-Host "Built $($exe.Name): $($exe.Length) bytes ($mb MB)"
+      - name: Verify the Windows release executable
+        uses: ./.github/actions/windows-quality
 
       - name: Upload cattleya.exe Artifact
         uses: actions/upload-artifact@v7

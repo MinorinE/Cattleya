@@ -22,6 +22,7 @@ jobs:
       # Statically link the MSVC runtime so the single .exe needs no vcruntime140.dll
       CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS: "-C target-feature=+crt-static"
       TAG: ${{ github.event.inputs.tag || github.ref_name }}
+      CATTLEYA_RELEASE_TAG: ${{ github.event.inputs.tag || github.ref_name }}
 
     steps:
       - name: Checkout repository
@@ -43,6 +44,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
         with:
           targets: x86_64-pc-windows-msvc
+          components: clippy
 
       - name: Cache Cargo registry and build artifacts
         uses: Swatinem/rust-cache@v2
@@ -50,9 +52,10 @@ jobs:
           cache-on-failure: true
 
       - name: Build Release executable
-        env:
-          CATTLEYA_RELEASE_TAG: ${{ env.TAG }}
         run: cargo build --release --target x86_64-pc-windows-msvc
+
+      - name: Verify the Windows release executable
+        uses: ./.github/actions/windows-quality
 
       - name: Package artifact
         shell: pwsh
