@@ -175,7 +175,7 @@ fn hex(bytes: &[u8]) -> String {
     bytes.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-enum Outcome { Checked(Option<Release>), Restart }
+enum Outcome { Checked(Option<Box<Release>>), Restart }
 enum Job { Idle, Checking, Asking, Installing, RestartRequired, Done(Result<Outcome>) }
 static JOB: Mutex<Job> = Mutex::new(Job::Idle);
 
@@ -197,7 +197,7 @@ pub(crate) fn installing() -> bool {
         Job::Installing | Job::Done(Ok(Outcome::Restart)))
 }
 
-fn start(hwnd: HWND, release: Option<Release>) {
+fn start(hwnd: HWND, release: Option<Box<Release>>) {
     let mut job = state();
     *job = match (&*job, &release) {
         (Job::Idle, None) => Job::Checking,
@@ -224,7 +224,7 @@ fn start(hwnd: HWND, release: Option<Release>) {
     if let Err(err) = std::thread::Builder::new().name("update".into()).spawn(move || {
         let result = match release {
             None => http::text(LATEST, 256 * 1024, Instant::now() + Duration::from_secs(15))
-                .and_then(|body| Release::parse(&body, TAG)).map(Outcome::Checked),
+                .and_then(|body| Release::parse(&body, TAG)).map(|r| Outcome::Checked(r.map(Box::new))),
             Some(r) => r.install().map(|_| Outcome::Restart),
         };
         finish(result);
