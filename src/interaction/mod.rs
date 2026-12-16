@@ -25,7 +25,8 @@ pub(crate) use list::{
     apply_list_action, list_changed, list_deadline, release_disabled, submit_todo, sync_inline, with_module_view,
 };
 pub(crate) use placement::{
-    align_new_strip, card_screen_rect, configured_origin, dock_frame_origin, float_from_strip, monitor_bounds, position, save_position, settings_origin,
+    align_new_strip, card_screen_rect, configured_origin, dock_frame_origin, float_from_strip, monitor_bounds,
+    position, save_position, settings_origin, startup_monitor_point,
 };
 
 use dock::{move_press, press_card, release_card, DockInteraction, Landing};

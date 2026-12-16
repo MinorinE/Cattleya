@@ -91,9 +91,18 @@ macro_rules! edit {
         $c.$field = $v.parse::<$ty>().ok().filter(|n| ($lo..=$hi).contains(n))
             .ok_or_else(|| format!("{}必须在 {} 到 {} 之间。", Key::$k.row().label, $lo, $hi))?
     };
-    ($c:ident, $v:ident, $k:ident, $field:ident, $ty:ty, value, $bad:ident) => {
-        $c.$field = $v.parse().map_err(|_| $bad())?
+    ($c:ident, $v:ident, $k:ident, $field:ident, $ty:ty, value, $bad:ident) => {{
+        let next: $ty = $v.parse().map_err(|_| $bad())?;
+        edit!(@coordinate $c, $field, next);
+        $c.$field = next;
+    }};
+    (@coordinate $c:ident, x, $v:ident) => {
+        if $c.x != $v { $c.display_anchor_dpi = None; }
     };
+    (@coordinate $c:ident, y, $v:ident) => {
+        if $c.y != $v { $c.display_anchor_dpi = None; }
+    };
+    (@coordinate $c:ident, $field:ident, $v:ident) => {};
 }
 
 macro_rules! settings {

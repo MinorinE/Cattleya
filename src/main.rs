@@ -188,11 +188,13 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let mut style = WS_EX_TOOLWINDOW | WS_EX_LAYERED;
     if config.click_through { style |= WS_EX_TRANSPARENT; }
     let result = OleInitialize(None).and_then(|()| {
+        let seed = interaction::startup_monitor_point(&config);
+        let (x, y, width, height) = seed.map_or((config.x, config.y, config.width, config.height),
+            |p| (p.x, p.y, 1, 1));
         let result = CreateWindowExW(
-            style, class_name, w!("Cattleya"), WS_POPUP,
-            config.x, config.y, config.width, config.height, None, None, instance, None,
+            style, class_name, w!("Cattleya"), WS_POPUP, x, y, width, height, None, None, instance, None,
         ).and_then(|hwnd| {
-            let result = show_and_dispatch(hwnd, &config, backup);
+            let result = show_and_dispatch(hwnd, &config, backup, seed.is_some());
             if IsWindow(hwnd).as_bool() { destroy_main(hwnd)?; }
             result
         });
@@ -204,16 +206,30 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     result
 }
 
-unsafe fn show_and_dispatch(hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>) -> Result<()> {
-    let dpi = GetDpiForWindow(hwnd);
-    if dpi == 0 { return Err(Error::from_win32()); }
-    let scale=dpi as f32/96.0;
-    SetWindowPos(hwnd,None,(config.x as f32*scale).round() as i32,(config.y as f32*scale).round() as i32,
-        0,0,SWP_NOSIZE|SWP_NOZORDER|SWP_NOACTIVATE)?;
+unsafe fn show_and_dispatch(
+    hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>, monitor_seeded: bool,
+) -> Result<()> {
+    if !monitor_seeded {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return Err(Error::from_win32()); }
+        let scale = dpi as f32 / 96.0;
+        SetWindowPos(hwnd, None, (config.x as f32 * scale).round() as i32, (config.y as f32 * scale).round() as i32,
+            0, 0, SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE)?;
+    }
     let initial=if config.dock_mode.is_free() {1.0} else {0.0};
     let renderer = render::Renderer::new(initial)?;
     MORPH.set(initial);
-    position(hwnd,config,true)?;
+    if monitor_seeded {
+        // Move the full canvas in one operation. A 1px HWND moved to a
+        // transparent Mini/Strip origin alone can briefly enter another screen.
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return Err(Error::from_win32()); }
+        let at = interaction::configured_origin(hwnd, config, dpi, initial, 0.0)?;
+        let size = render::physical_size(config, render::effective_scale(config, dpi));
+        SetWindowPos(hwnd, None, at.x, at.y, size.cx, size.cy, SWP_NOZORDER | SWP_NOACTIVATE)?;
+    } else {
+        position(hwnd, config, true)?;
+    }
     RENDERER.with(|slot| *slot.borrow_mut() = Some(renderer));
     MAIN_HWND.set(Some(hwnd));
     match RegisterDragDrop(hwnd, &shelf::target(hwnd)) {

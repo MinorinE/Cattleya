@@ -4,6 +4,36 @@ use crate::config::MAX_CARD_SCALE;
 use std::time::Duration;
 
 #[test]
+fn saved_dpi_seeds_the_monitor_for_floating_and_both_mini_edges() {
+    for work in [
+        RECT { left: 1920, top: 0, right: 3840, bottom: 1080 },
+        RECT { left: -1920, top: -1080, right: 0, bottom: 0 },
+    ] {
+        let monitor = MONITORINFO { rcMonitor: work, rcWork: work, ..Default::default() };
+        let dpi = 192;
+        for edge in [None, Some(DockMode::MiniLeft), Some(DockMode::MiniRight)] {
+            let mut c = config::Config { edge_snap_enabled: edge.is_some(), dock_mode: DockMode::Floating,
+                ..Default::default() };
+            assert!(startup_monitor_point(&c).is_none());
+            let s = render::effective_scale(&c, dpi);
+            let r = render::card_rect(&c, 1.0, s);
+            let width = r.right - r.left;
+            let x = match edge {
+                Some(DockMode::MiniLeft) => work.left,
+                Some(DockMode::MiniRight) => work.right - width,
+                _ => work.left + 100,
+            };
+            let visible = RECT { left: x, right: x + width, top: work.top + 10,
+                bottom: work.top + 10 + r.bottom - r.top };
+            place_drop(&mut c, visible, &monitor, dpi, 1.0, 0.0, Instant::now());
+            assert_eq!(c.dock_mode, edge.unwrap_or(DockMode::Floating));
+            let Some(seed) = startup_monitor_point(&c) else { panic!("missing monitor seed") };
+            assert!(work.left <= seed.x && seed.x < work.right && work.top <= seed.y && seed.y < work.bottom);
+        }
+    }
+}
+
+#[test]
 fn taskbar_island_expands_inward_and_keeps_the_known_folded_anchor() {
     let c = config::Config { dock_mode: DockMode::Island, ..Default::default() };
     let screen = RECT { left: -1920, top: -120, right: 0, bottom: 960 };

@@ -98,6 +98,19 @@ fn physical(logical: i32, dpi: u32) -> i32 {
     (f64::from(logical) * f64::from(dpi) / 96.0).round() as i32
 }
 
+// Convert parked coordinates using the DPI that produced them. Choose a
+// point just inside the painted edge so an edge rounded outward still seeds
+// the right monitor, regardless of the transparent canvas around the card.
+pub(crate) fn startup_monitor_point(c: &config::Config) -> Option<POINT> {
+    if !c.dock_mode.is_free() && !c.dock_mode.can_drag_folded() { return None; }
+    let dpi = c.display_anchor_dpi.filter(|d| (48..=960).contains(d))?;
+    let origin = saved_origin(c, dpi);
+    let r = render::card_rect(c, 0.0, render::effective_scale(c, dpi));
+    let inset = (dpi.div_ceil(96) + 1) as i32;
+    let x = if c.dock_mode == DockMode::MiniRight { r.right - inset } else { r.left + inset };
+    Some(POINT { x: origin.x.saturating_add(x), y: origin.y.saturating_add(r.top + inset) })
+}
+
 fn saved_origin(c: &config::Config, dpi: u32) -> POINT {
     let delta = render::anchor_delta(c, render::effective_scale(c, dpi));
     POINT { x: physical(c.x, dpi).saturating_add(delta.x), y: physical(c.y, dpi).saturating_add(delta.y) }
@@ -159,6 +172,7 @@ pub(crate) unsafe fn float_from_strip(hwnd: HWND, c: &mut config::Config) -> Res
     let r = render::card_rect(&strip, 1.0, render::effective_scale(c, dpi));
     c.x = (f64::from(p.x + r.left) * 96.0 / f64::from(dpi)).round() as i32;
     c.y = (f64::from(p.y + r.top) * 96.0 / f64::from(dpi)).round() as i32;
+    c.display_anchor_dpi = Some(dpi);
     Ok(())
 }
 
@@ -255,6 +269,7 @@ fn align_strip(c: &mut config::Config, island: &config::Config, p: POINT, work: 
     // overwrite the original island_offset_x.
     c.x = saved_axis(at.x - delta.x, work.left - r.left - delta.x, work.right - r.right - delta.x, dpi);
     c.y = saved_axis(at.y - delta.y, work.top - r.top - delta.y, work.bottom - r.bottom - delta.y, dpi);
+    c.display_anchor_dpi = Some(dpi);
 }
 
 pub(crate) unsafe fn align_new_strip(hwnd: HWND, c: &mut config::Config) -> Result<()> {
@@ -276,6 +291,19 @@ pub(crate) unsafe fn position(hwnd:HWND,c:&config::Config,move_floating:bool)->R
     SetWindowPos(hwnd,None,x,y,0,0,SWP_NOZORDER|SWP_NOSIZE|SWP_NOACTIVATE)?;
     REFRESH_HZ.set(refresh_hz(hwnd));
     Ok(())
+}
+
+fn save_mini_anchor(c: &mut config::Config, y: i32, work: RECT, dpi: u32) {
+    let s = render::effective_scale(c, dpi);
+    let r = render::card_rect(c, 0.0, s);
+    let delta = render::anchor_delta(c, s);
+    let left = work.left - r.left;
+    let right = (work.right - r.right).max(left);
+    let top = work.top - r.top;
+    let bottom = (work.bottom - r.bottom).max(top);
+    let x = if c.dock_mode == DockMode::MiniLeft { left } else { right };
+    c.x = saved_axis(x - delta.x, left - delta.x, right - delta.x, dpi);
+    c.y = saved_axis(y.clamp(top, bottom) - delta.y, top - delta.y, bottom - delta.y, dpi);
 }
 
 fn place_drop(
@@ -300,12 +328,8 @@ fn place_drop(
         } else { DockMode::Floating };
         if c.dock_mode.is_mini() {
             let folded = render::card_rect(c, 0.0, s);
-            let delta = render::anchor_delta(c, s);
-            let top = work.top - folded.top;
-            let bottom = (work.bottom - folded.bottom).max(top);
-            let y = (visible.top + (visible.bottom - visible.top - (folded.bottom - folded.top)) / 2
-                - folded.top).clamp(top, bottom);
-            c.y = saved_axis(y - delta.y, top - delta.y, bottom - delta.y, dpi);
+            let y = visible.top + (visible.bottom - visible.top - (folded.bottom - folded.top)) / 2 - folded.top;
+            save_mini_anchor(c, y, work, dpi);
             let anchor = dock_origin(c, s, work, saved_origin(c, dpi), 0.0, 0.0);
             POINT { x: anchor.x + folded.left, y: anchor.y + folded.top }
         } else {
@@ -322,6 +346,7 @@ fn place_drop(
             p
         }
     };
+    c.display_anchor_dpi = Some(dpi);
     (source != c.dock_mode || from != to || (expanded && c.dock_mode.is_mini()))
         .then_some(Landing {
             from, to, source, target: c.dock_mode, start_morph: morph, start_depth: depth, start: now,
@@ -348,22 +373,27 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
         clear_dock_hover();
         DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
     }
-    let (mode, x, y, offset) = (c.dock_mode, c.x, c.y, c.island_offset_x);
-    CONFIG.with(|slot| *slot.borrow_mut() = c);
-    match mode {
-        DockMode::Strip if snap => config::update_keys(&[
-            ("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string()),
-            ("island_offset_x", &offset.to_string()),
-        ]),
-        DockMode::Strip => config::update_keys(&[
-            ("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string()),
-        ]),
-        DockMode::Island | DockMode::IslandTop => config::update_keys(&[("dock_mode", mode.as_str())]),
-        DockMode::MiniLeft | DockMode::MiniRight =>
-            config::update_keys(&[("dock_mode", mode.as_str()), ("y", &y.to_string())]),
-        DockMode::Floating =>
-            config::update_keys(&[("dock_mode", mode.as_str()), ("x", &x.to_string()), ("y", &y.to_string())]),
+    let mode = c.dock_mode;
+    if !snap && (mode.is_free() || mode.can_drag_folded()) {
+        let dpi = GetDpiForWindow(hwnd);
+        if dpi == 0 { return Err(Error::from_win32()); }
+        if mode.is_mini() {
+            let y = saved_origin(&c, dpi).y;
+            save_mini_anchor(&mut c, y, monitor_bounds(hwnd)?.rcWork, dpi);
+        }
+        c.display_anchor_dpi = Some(dpi);
     }
+    let x = c.x.to_string();
+    let y = c.y.to_string();
+    let anchor_dpi = c.display_anchor_dpi.map_or_else(String::new, |dpi| dpi.to_string());
+    let offset = c.island_offset_x.to_string();
+    CONFIG.with(|slot| *slot.borrow_mut() = c);
+    let mut keys = vec![("dock_mode", mode.as_str())];
+    if mode.is_free() || mode.can_drag_folded() {
+        keys.extend([("x", x.as_str()), ("y", y.as_str()), ("display_anchor_dpi", anchor_dpi.as_str())]);
+        if mode == DockMode::Strip && snap { keys.push(("island_offset_x", &offset)); }
+    }
+    config::update_keys(&keys);
     settings::sync_external();
     sync_audio();
     Ok(())

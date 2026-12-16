@@ -651,6 +651,10 @@ impl Ui {
                 replace_edit = Some((k, ext_val));
             }
         }
+        self.base.display_anchor_dpi = c.display_anchor_dpi;
+        if (self.draft.x, self.draft.y) == (c.x, c.y) {
+            self.draft.display_anchor_dpi = c.display_anchor_dpi;
+        }
         if c.settings_advanced != self.base.settings_advanced {
             if self.draft.settings_advanced == self.base.settings_advanced {
                 self.draft.settings_advanced = c.settings_advanced;

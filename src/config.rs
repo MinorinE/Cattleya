@@ -198,6 +198,8 @@ macro_rules! config_fields {
         "# 窗口位置、展开画布尺寸与圆角（逻辑像素，按系统 DPI 自动缩放）\n"
         x: i32 = 100, value => (X, "位置 X", 5, Number, 42);
         y: i32 = 100, value => (Y, "位置 Y", 5, Number, 43);
+        "# DPI used when saving the last main-card position (blank for legacy positions)\n"
+        display_anchor_dpi: Option<u32> = None, position;
         width: i32 = 336, (range, MIN_WIDTH, MAX_WIDTH) => (Width, "画布宽度", 3, Number, 32);
         height: i32 = 96, (range, MIN_HEIGHT, MAX_HEIGHT) => (Height, "画布高度", 3, Number, 33);
         card_scale: f32 = 1.0, (scale, MIN_CARD_SCALE, MAX_CARD_SCALE)
@@ -701,6 +703,15 @@ pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn display_anchor_dpi_is_optional_and_round_trips_without_changing_coordinates() {
+        let (legacy, _) = Config::parse("x=-100\ny=120", |w| panic!("{w}"));
+        assert_eq!(legacy.display_anchor_dpi, None);
+        let with_anchor = Config { display_anchor_dpi: Some(192), ..legacy };
+        let (restored, _) = Config::parse(&with_anchor.serialize(""), |w| panic!("{w}"));
+        assert_eq!((restored.x, restored.y, restored.display_anchor_dpi), (-100, 120, Some(192)));
+    }
 
     #[test]
     fn ini_round_trips_defaults_modules_themes_and_modes() {
