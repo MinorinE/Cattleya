@@ -357,6 +357,12 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     let loaded = with_system_autostart(config::Config::reload().map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("无法读取 config.ini，未更改现有设置：{err}"))
     })?);
+    let hotkeys = desktop::prepare_hotkeys(hwnd, Some(&loaded))?;
+    if !loaded.enable_todo && !inline_edit::finish(false) {
+        warn("show pending todo", redraw(hwnd));
+        return Err(Error::new(windows::Win32::Foundation::E_FAIL, "请先保存或取消待办草稿。"));
+    }
+    hotkeys.commit();
     warn("reload modules", apply_modules(hwnd, &loaded));
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.

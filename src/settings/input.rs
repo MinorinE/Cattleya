@@ -211,6 +211,20 @@ impl Page {
             return;
         }
         let draft = self.ui.borrow().draft.clone();
+        let hotkeys = match crate::desktop::prepare_hotkeys(self.main, Some(&draft)) {
+            Ok(change) => change,
+            Err(err) => {
+                self.ui.borrow_mut().error = Some((HotkeyToggle, format!("无法应用快捷键：{err}")));
+                self.request();
+                return;
+            }
+        };
+        if !draft.enable_todo && !crate::inline_edit::finish(false) {
+            self.ui.borrow_mut().error = Some((EnableTodo, "请先保存或取消待办草稿。".into()));
+            crate::warn("show pending todo", crate::redraw(self.main));
+            self.request();
+            return;
+        }
         let previous = self.ui.borrow().base.autostart;
         let toggled = draft.autostart != previous;
         let result = crate::preview_settings(self.main, &draft)
@@ -239,6 +253,7 @@ impl Page {
             self.request();
             return;
         }
+        hotkeys.commit();
         let modules = crate::apply_modules(self.main, &draft);
         self.ui.borrow_mut().mark_saved(draft);
         if let Err(err) = modules {
