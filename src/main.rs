@@ -283,7 +283,7 @@ unsafe fn set_click_through(hwnd: HWND, locked: bool) -> Result<()> {
     let style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
     let bit = WS_EX_TRANSPARENT.0 as isize;
     if style == 0 { return Err(Error::from_win32()); }
-    let next = if locked { style | bit } else { style & !bit };
+    let next = if desktop::click_through_allowed(locked) { style | bit } else { style & !bit };
     if next != style && SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next) == 0 {
         return Err(Error::from_win32());
     }
@@ -514,6 +514,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
+        WM_TIMER if wparam.0 == desktop::TRAY_RETRY => {
+            desktop::retry_tray(hwnd);
+            return LRESULT(0);
+        }
         WM_TIMER if frame::handle_timer(hwnd, wparam.0) => return LRESULT(0),
         WM_APP_SYNC_FOREGROUND => {
             warn("fullscreen visibility", sync_fullscreen(hwnd));

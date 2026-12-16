@@ -1,4 +1,13 @@
 //! Responsive logical layout primitives used by the settings window.
+use super::{MIN_SETTINGS_HEIGHT, MIN_SETTINGS_WIDTH, SIZE};
+
+// DIB and monitor caps may leave less than the minimum logical layout at
+// native DPI. Use the same fitted scale for paint, hit testing and native EDIT.
+pub(super) fn settings_scale(size: SIZE, dpi: u32) -> f32 {
+    (dpi as f32 / 96.).min(size.cx as f32 / MIN_SETTINGS_WIDTH as f32)
+        .min(size.cy as f32 / MIN_SETTINGS_HEIGHT as f32)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) struct Grid {
     pub(super) columns: usize,
@@ -419,6 +428,37 @@ mod tests {
         u.reveal(Key::Accent);
         let p = preset_rect(u.boxes(Key::Accent).1, 5).physical(1.25);
         assert_eq!(u.hit(p.left as i32, p.top as i32, 1.25), Some(Hit::Preset(5)));
+    }
+
+    #[test]
+    fn fitted_settings_keep_quota_dock_and_footer_targets_distinct() {
+        let mut u = Ui::new(Config {
+            settings_advanced: true, enable_quota: true, ..Default::default()
+        });
+        for (dpi, w, h) in [(96, 760, 500), (480, 3840, 2160), (384, 1920, 1080)] {
+            let size = crate::render::Dib::fit_size(SIZE { cx: w, cy: h }, MIN_SETTINGS_HEIGHT * dpi / 96);
+            let scale = settings_scale(size, dpi as u32);
+            u.bounds = area(0., 0., size.cx as f32 / scale, size.cy as f32 / scale);
+            assert!(u.bounds.w >= 639.99 && u.bounds.h >= 419.99);
+            if dpi == 96 { assert_eq!(scale, 1.); }
+            for k in [Key::EnableQuota, Key::Dock] {
+                u.change_page(k.row().page);
+                u.reveal(k);
+                let mut previous = Vec::<Box2>::new();
+                for (hit, r) in u.targets() {
+                    if !matches!(hit, Hit::Field(Key::EnableQuota) | Hit::QuotaOpen | Hit::QuotaRefresh
+                        | Hit::Button(_) | Hit::Status | Hit::Segment(Key::Dock, _)) { continue; }
+                    assert!(r.w > 0. && r.h > 0. && r.x >= 0. && r.x + r.w <= u.bounds.w);
+                    let px = r.physical(scale);
+                    assert_eq!(u.hit(((px.left + px.right) / 2.) as i32,
+                        ((px.top + px.bottom) / 2.) as i32, scale), Some(hit));
+                    assert!(previous.iter().all(|a| a.x + a.w <= r.x || r.x + r.w <= a.x
+                        || a.y + a.h <= r.y || r.y + r.h <= a.y));
+                    previous.push(r);
+                }
+                assert_eq!(previous.len(), 5 + if k == Key::Dock { k.segment_names().len() } else { 3 });
+            }
+        }
     }
 
     #[test]

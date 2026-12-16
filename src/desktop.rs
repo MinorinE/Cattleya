@@ -8,19 +8,19 @@ use crate::{
     log, reload, render::{self, ActiveModule, Pace}, reposition_dock, set_click_through, settings, smtc,
     sync_audio, warn, CONFIG, MAIN_HWND, RENDERER,
 };
-use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path};
+use std::{cell::Cell, io, os::windows::ffi::OsStrExt, path::Path, sync::{Mutex, MutexGuard}};
 use windows::{
     core::{w, Error, Result, PCWSTR, PWSTR},
     Win32::{
-        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA, ERROR_PATH_NOT_FOUND,
-            ERROR_SUCCESS, ERROR_UNSUPPORTED_TYPE, HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
+        Foundation::{CloseHandle, ERROR_FILE_NOT_FOUND, ERROR_PATH_NOT_FOUND,
+            ERROR_SUCCESS, HANDLE, HINSTANCE, HWND, LPARAM, POINT, RECT, WPARAM},
         Graphics::Gdi::{
             CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        System::Registry::{RegCloseKey, RegDeleteKeyValueW, RegGetValueW, RegOpenKeyExW,
+        System::Registry::{RegCloseKey, RegDeleteKeyValueW, RegOpenKeyExW,
             RegQueryValueExW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
-            REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ},
+            REG_SZ, REG_VALUE_TYPE},
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::GetDpiForWindow,
@@ -80,25 +80,34 @@ type HotkeyBinding = Option<(Shortcut, u32)>;
 // Up to four existing chords plus four new chords staged before Apply commits.
 const HOTKEY_SLOTS: usize = 8;
 
+// Keep outbound player keys out of our own global shortcuts even during a
+// settings preview. The worker can skip a send during a registration change;
+// WM_HOTKEY dispatch uses only the committed UI-thread snapshot.
+static RESERVED: Mutex<[u32; HOTKEY_SLOTS]> = Mutex::new([0; HOTKEY_SLOTS]);
+
 thread_local! {
-    // Store only successful registrations, including the chord for queued WM_HOTKEYs.
     static REGISTERED: Cell<[HotkeyBinding; HOTKEY_SLOTS]> = const { Cell::new([None; HOTKEY_SLOTS]) };
     static HIDDEN_BY_TOGGLE: Cell<bool> = const { Cell::new(false) };
 }
 
 fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
-    let chord = parse_hotkey(spec)?;
-    let mut flags = HOT_KEY_MODIFIERS::default();
-    for vk in chord.modifiers {
-        flags |= match vk {
-            VK_CONTROL => MOD_CONTROL,
-            VK_MENU => MOD_ALT,
-            VK_SHIFT => MOD_SHIFT,
-            VK_LWIN => MOD_WIN,
-            _ => return None,
-        };
+    parse_hotkey(spec)?.chord()
+}
+
+impl Hotkey {
+    fn chord(&self) -> Option<(HOT_KEY_MODIFIERS, u32)> {
+        let mut flags = HOT_KEY_MODIFIERS::default();
+        for &vk in &self.modifiers {
+            flags |= match vk {
+                VK_CONTROL => MOD_CONTROL,
+                VK_MENU => MOD_ALT,
+                VK_SHIFT => MOD_SHIFT,
+                VK_LWIN => MOD_WIN,
+                _ => return None,
+            };
+        }
+        Some((flags, u32::from(self.key.0)))
     }
-    Some((flags, u32::from(chord.key.0)))
 }
 
 fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[HotkeyBinding; 4]> {
@@ -110,14 +119,16 @@ fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[
         (Shortcut::Open(ActiveModule::Todo), "Todo", &c.hotkey_todo),
         (Shortcut::Open(ActiveModule::Clipboard), "Clips", &c.hotkey_clipboard),
     ];
-    let mut seen = [None; 4];
+    let favorite = global_chord(&c.favorite_hotkey);
     for (index, (action, name, spec)) in bindings.into_iter().enumerate() {
-        if spec.is_empty() { continue; }
+        if spec.is_empty() || matches!(action, Shortcut::Open(module) if !module.enabled(c)) {
+            continue;
+        }
         let Some((flags, key)) = global_chord(spec) else {
             return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("{name}: invalid shortcut {spec}")));
         };
         let chord = (key << 16) | flags.0;
-        if seen.contains(&Some(chord)) {
+        if favorite == Some((flags, key)) || requested.iter().flatten().any(|&(_, k)| k == chord) {
             if startup {
                 log(format_args!("WARN {name}: duplicate shortcut"));
                 continue;
@@ -125,16 +136,14 @@ fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[
             return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG,
                 format!("{name}: shortcut {spec} is assigned more than once")));
         }
-        seen[index] = Some(chord);
-        if !matches!(action, Shortcut::Open(module) if !module.enabled(c)) {
-            requested[index] = Some((action, chord));
-        }
+        requested[index] = Some((action, chord));
     }
     Ok(requested)
 }
 
 pub(crate) struct HotkeyChange {
     hwnd: HWND,
+    reserved: MutexGuard<'static, [u32; HOTKEY_SLOTS]>,
     next: [HotkeyBinding; HOTKEY_SLOTS],
     added: u8,
 }
@@ -142,6 +151,7 @@ pub(crate) struct HotkeyChange {
 impl HotkeyChange {
     pub(crate) unsafe fn commit(mut self) {
         let old = REGISTERED.replace(self.next);
+        *self.reserved = self.next.map(|v| v.map_or(0, |(_, chord)| chord));
         self.added = 0;
         for (id, previous) in old.into_iter().enumerate() {
             if previous.is_some() && self.next[id].is_none() {
@@ -149,8 +159,10 @@ impl HotkeyChange {
             }
         }
         let has_toggle = self.next.iter().flatten().any(|(action, _)| matches!(action, Shortcut::Toggle));
+        let hwnd = self.hwnd;
+        drop(self);
         if !has_toggle && HIDDEN_BY_TOGGLE.replace(false) {
-            warn("restore card", sync_fullscreen(self.hwnd));
+            warn("restore card", sync_fullscreen(hwnd));
         }
     }
 }
@@ -166,8 +178,10 @@ impl Drop for HotkeyChange {
 }
 
 pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>, startup: bool) -> Result<HotkeyChange> {
+    let reserved = RESERVED.try_lock().map_err(|_| Error::new(
+        windows::Win32::Foundation::E_FAIL, "Shortcuts busy, try again"))?;
     let old = REGISTERED.get();
-    let mut change = HotkeyChange { hwnd, next: [None; HOTKEY_SLOTS], added: 0 };
+    let mut change = HotkeyChange { hwnd, reserved, next: [None; HOTKEY_SLOTS], added: 0 };
     for (action, chord) in requested_hotkeys(config, startup)?.into_iter().flatten() {
         // Keep previously registered chords reserved, even when two actions swap.
         if let Some(id) = old.iter().position(|v| v.is_some_and(|(_, key)| key == chord)) {
@@ -266,6 +280,10 @@ pub(crate) unsafe fn send_hotkey(spec: &str) -> bool {
     for key in [VK_CONTROL, VK_MENU, VK_SHIFT, VK_LWIN, VK_RWIN, hotkey.key] {
         if GetAsyncKeyState(i32::from(key.0)) < 0 { return false; }
     }
+    let Ok(keys) = RESERVED.try_lock() else { return false };
+    let Some((flags, key)) = hotkey.chord() else { return false };
+    let chord = (key << 16) | flags.0;
+    if keys.contains(&chord) { return false; }
     hotkey.dispatch(|events| SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize)
 }
 
@@ -334,6 +352,22 @@ mod hotkey_tests {
     }
 
     #[test]
+    fn disabled_modules_do_not_claim_keys_and_favorite_cannot_loop_back() {
+        let mut c = config::Config {
+            hotkey_todo: "Ctrl+Alt+X".into(), hotkey_clipboard: "Alt+Ctrl+x".into(),
+            enable_todo: false, enable_clipboard: true, ..Default::default()
+        };
+        for startup in [true, false] {
+            let Ok(keys) = requested_hotkeys(Some(&c), startup) else { panic!("inactive conflict") };
+            assert!(keys[2].is_none());
+            assert!(matches!(keys[3], Some((Shortcut::Open(ActiveModule::Clipboard), _))));
+        }
+        c.favorite_hotkey = " CTRL + alt + X ".into();
+        assert!(requested_hotkeys(Some(&c), false).is_err());
+        assert!(requested_hotkeys(Some(&c), true).is_ok_and(|keys| keys[3].is_none()));
+    }
+
+    #[test]
     fn rejects_disabled_incomplete_or_ambiguous_chords() {
         for spec in ["", " ", "Ctrl", "Ctrl+", "L", "+L", "Ctrl++L", "Ctrl+L+X",
             "Ctrl+ctrl+L", "Ctrl+Alt", "Meta+A", "Alt+F0", "Win+F13", "Alt+F01", "Alt+中"] {
@@ -373,29 +407,22 @@ mod hotkey_tests {
 const RUN_KEY: PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
 const RUN_NAME: PCWSTR = w!("Cattleya");
 
-fn autostart_command(exe: &Path) -> Vec<u16> {
-    std::iter::once(b'"' as u16).chain(exe.as_os_str().encode_wide())
-        .chain([b'"' as u16, 0]).collect()
+#[derive(PartialEq, Eq)]
+struct AutostartValue {
+    kind: REG_VALUE_TYPE,
+    data: Vec<u8>,
 }
 
-pub(crate) fn autostart_enabled() -> io::Result<bool> {
-    let expected = autostart_command(&std::env::current_exe()?);
-    let mut data = vec![0u16; expected.len()];
-    let mut bytes = (data.len() * 2) as u32;
-    let status = unsafe {
-        RegGetValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, RRF_RT_REG_SZ, None,
-            Some(data.as_mut_ptr().cast()), Some(&mut bytes))
-    };
-    match status {
-        ERROR_SUCCESS => Ok(bytes as usize == expected.len() * 2 && data == expected),
-        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND | ERROR_MORE_DATA | ERROR_UNSUPPORTED_TYPE => Ok(false),
-        err => Err(io::Error::from_raw_os_error(err.0 as i32)),
+impl AutostartValue {
+    fn command(exe: &Path) -> Self {
+        let data = std::iter::once(b'"' as u16).chain(exe.as_os_str().encode_wide())
+            .chain([b'"' as u16, 0]).flat_map(u16::to_le_bytes).collect();
+        Self { kind: REG_SZ, data }
     }
 }
 
-pub(crate) struct AutostartValue {
-    kind: REG_VALUE_TYPE,
-    data: Vec<u8>,
+pub(crate) fn autostart_enabled() -> io::Result<bool> {
+    Ok(autostart_value()? == Some(AutostartValue::command(&std::env::current_exe()?)))
 }
 
 fn autostart_value() -> io::Result<Option<AutostartValue>> {
@@ -429,34 +456,51 @@ fn autostart_value() -> io::Result<Option<AutostartValue>> {
     Ok(Some(AutostartValue { kind, data }))
 }
 
-pub(crate) fn change_autostart(enabled: bool) -> io::Result<Option<AutostartValue>> {
-    let previous = autostart_value()?;
-    set_autostart(enabled)?;
-    Ok(previous)
+pub(crate) struct AutostartChange {
+    previous: Option<AutostartValue>,
+    written: Option<AutostartValue>,
 }
 
-pub(crate) fn restore_autostart(previous: Option<AutostartValue>) -> io::Result<()> {
-    let Some(previous) = previous else { return set_autostart(false) };
-    let status = unsafe {
-        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, previous.kind.0,
-            Some(previous.data.as_ptr().cast()), previous.data.len() as u32)
-    };
-    if status == ERROR_SUCCESS { Ok(()) }
-    else { Err(io::Error::from_raw_os_error(status.0 as i32)) }
+impl AutostartChange {
+    fn plan(previous: Option<AutostartValue>, command: AutostartValue, enabled: bool) -> io::Result<Self> {
+        // Enabling explicitly adopts this executable. Disabling never removes another copy.
+        if !enabled && previous.as_ref().is_some_and(|v| *v != command) {
+            return Err(io::Error::other("Startup entry belongs to another executable"));
+        }
+        Ok(Self { previous, written: enabled.then_some(command) })
+    }
+
+    fn rollback_target(&self, current: Option<AutostartValue>) -> io::Result<Option<&AutostartValue>> {
+        if current != self.written {
+            return Err(io::Error::other("Startup entry changed; rollback cancelled"));
+        }
+        Ok(self.previous.as_ref())
+    }
 }
 
-fn set_autostart(enabled: bool) -> io::Result<()> {
-    let status = if enabled {
-        let command = autostart_command(&std::env::current_exe()?);
+pub(crate) fn change_autostart(enabled: bool) -> io::Result<AutostartChange> {
+    let command = AutostartValue::command(&std::env::current_exe()?);
+    let change = AutostartChange::plan(autostart_value()?, command, enabled)?;
+    if change.previous != change.written { set_autostart(change.written.as_ref())?; }
+    Ok(change)
+}
+
+pub(crate) fn restore_autostart(change: AutostartChange) -> io::Result<()> {
+    if change.previous == change.written { return Ok(()); }
+    set_autostart(change.rollback_target(autostart_value()?)?)
+}
+
+fn set_autostart(value: Option<&AutostartValue>) -> io::Result<()> {
+    let status = if let Some(v) = value {
         unsafe {
-            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, REG_SZ.0,
-                Some(command.as_ptr().cast()), (command.len() * 2) as u32)
+            RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, v.kind.0,
+                Some(v.data.as_ptr().cast()), v.data.len() as u32)
         }
     } else {
         unsafe { RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME) }
     };
     if status == ERROR_SUCCESS
-        || (!enabled && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
+        || (value.is_none() && matches!(status, ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND)) {
         Ok(())
     } else {
         Err(io::Error::from_raw_os_error(status.0 as i32))
@@ -471,7 +515,24 @@ mod autostart_tests {
     fn quotes_unicode_executable_and_terminates_reg_sz() {
         let path = Path::new(r"C:\音乐 播放\cattleya.exe");
         let expected: Vec<u16> = "\"C:\\音乐 播放\\cattleya.exe\"\0".encode_utf16().collect();
-        assert_eq!(autostart_command(path), expected);
+        let command = AutostartValue::command(path);
+        assert_eq!(command.kind, REG_SZ);
+        assert_eq!(command.data, expected.into_iter().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn stale_autostart_disable_and_rollback_never_own_a_different_value() -> io::Result<()> {
+        let ours = || AutostartValue::command(Path::new("our.exe"));
+        let other = || AutostartValue::command(Path::new("other.exe"));
+        assert!(AutostartChange::plan(Some(other()), ours(), false).is_err());
+        let disabled = AutostartChange::plan(Some(ours()), ours(), false)?;
+        assert!(disabled.written.is_none());
+        assert!(disabled.rollback_target(None)? == Some(&ours()));
+        assert!(disabled.rollback_target(Some(other())).is_err());
+        let enabled = AutostartChange::plan(None, ours(), true)?;
+        assert!(enabled.rollback_target(Some(other())).is_err());
+        assert!(enabled.rollback_target(Some(ours()))?.is_none());
+        Ok(())
     }
 }
 
@@ -710,7 +771,25 @@ unsafe extern "system" fn on_win_event(_: HANDLE, event: u32, target: HWND, obje
 }
 
 #[derive(Clone, Copy)]
-struct Tray { icon: HICON, owned: bool }
+struct Tray { icon: HICON, owned: bool, registered: bool, retries: u8 }
+
+pub(crate) const TRAY_RETRY: usize = 44;
+
+pub(crate) fn click_through_allowed(requested: bool) -> bool {
+    requested && TRAY.get().is_some_and(|tray| tray.registered)
+}
+
+#[test]
+fn click_through_requires_a_working_tray() {
+    let mut tray = Tray { icon: HICON::default(), owned: false, registered: false, retries: 3 };
+    TRAY.set(Some(tray));
+    assert!(!click_through_allowed(true));
+    tray.registered = true;
+    TRAY.set(Some(tray));
+    assert!(click_through_allowed(true));
+    assert!(!click_through_allowed(false));
+    TRAY.set(None);
+}
 
 // Both window classes borrow this handle until shutdown. LoadIconW returns a
 // shared resource, while CreateIconIndirect transfers ownership to us.
@@ -796,26 +875,44 @@ unsafe fn notify(hwnd: HWND, tray: Tray, operation: NOTIFY_ICON_MESSAGE) -> bool
     Shell_NotifyIconW(operation, &nid).as_bool()
 }
 
+// If Explorer isn't ready yet, leave the card's right-click menu accessible.
+// Keep the requested click-through setting intact and restore it on success.
+unsafe fn register_tray(hwnd: HWND, mut tray: Tray, retries: u8) -> Result<bool> {
+    if tray.retries != 0 { warn("cancel tray retry", KillTimer(hwnd, TRAY_RETRY)); }
+    tray.registered = notify(hwnd, tray, NIM_ADD) || notify(hwnd, tray, NIM_MODIFY);
+    tray.retries = 0;
+    if !tray.registered {
+        log(format_args!("WARN tray unavailable; keeping card menu accessible"));
+        if retries > 0 && SetTimer(hwnd, TRAY_RETRY, 1000, None) != 0 { tray.retries = retries; }
+    }
+    TRAY.set(Some(tray));
+    set_click_through(hwnd, CONFIG.with(|slot| slot.borrow().click_through))?;
+    Ok(tray.registered)
+}
+
+pub(crate) unsafe fn retry_tray(hwnd: HWND) {
+    if let Some(tray) = TRAY.get().filter(|t| t.retries > 0) {
+        warn("retry tray", register_tray(hwnd, tray, tray.retries - 1).map(|_| ()));
+    }
+}
+
 pub(crate) unsafe fn install_tray(hwnd: HWND) -> Result<bool> {
     TASKBAR_CREATED.set(RegisterWindowMessageW(w!("TaskbarCreated")));
-    let tray = match badge() {
-        Ok(icon) => Tray { icon, owned: true },
+    let (icon, owned) = match badge() {
+        Ok(icon) => (icon, true),
         Err(err) => {
             log(format_args!("WARN custom tray badge: {err}"));
-            Tray { icon: LoadIconW(None, IDI_APPLICATION)?, owned: false }
+            (LoadIconW(None, IDI_APPLICATION)?, false)
         }
     };
-    TRAY.set(Some(tray));
-    let registered = notify(hwnd, tray, NIM_ADD);
-    if !registered { log(format_args!("WARN tray registration failed")); }
-    Ok(registered)
+    register_tray(hwnd, Tray { icon, owned, registered: false, retries: 0 }, 3)
 }
 
 pub(crate) unsafe fn on_taskbar_created(hwnd: HWND, message: u32) -> bool {
     if message == 0 || message != TASKBAR_CREATED.get() { return false; }
     warn("taskbar position", reposition_dock(hwnd));
     if let Some(tray) = TRAY.get() {
-        if !notify(hwnd, tray, NIM_ADD) { log(format_args!("WARN tray re-registration failed")); }
+        warn("restore tray", register_tray(hwnd, tray, 3).map(|_| ()));
     }
     true
 }
@@ -830,11 +927,16 @@ pub(crate) unsafe fn on_tray(hwnd: HWND, wparam: WPARAM, lparam: LPARAM) {
 }
 
 pub(crate) unsafe fn update_tray(hwnd: HWND) {
-    if let Some(tray) = TRAY.get() { notify(hwnd, tray, NIM_MODIFY); }
+    if let Some(tray) = TRAY.get() {
+        if tray.registered && !notify(hwnd, tray, NIM_MODIFY) {
+            warn("update tray", register_tray(hwnd, tray, 3).map(|_| ()));
+        }
+    }
 }
 
 pub(crate) unsafe fn remove_tray(hwnd: HWND) {
     if let Some(tray) = TRAY.take() {
+        if tray.retries != 0 { warn("cancel tray retry", KillTimer(hwnd, TRAY_RETRY)); }
         notify(hwnd, tray, NIM_DELETE);
         if tray.owned { warn("destroy tray icon", DestroyIcon(tray.icon)); }
     }

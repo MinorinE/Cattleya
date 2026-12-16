@@ -284,8 +284,15 @@ impl Page {
             let mut gfx = self.graphics.borrow_mut();
             let size = self.client_size()?;
             if size.cx != gfx.dib.size.cx || size.cy != gfx.dib.size.cy {
-                gfx.dib = Dib::new(size)?;
-                gfx.has_frame = false;
+                let scale = layout::settings_scale(size, GetDpiForWindow(self.hwnd).max(96));
+                if scale != self.scale.get() {
+                    *gfx = Graphics::new(scale, size)?;
+                    self.scale.set(scale);
+                    self.new_font()?;
+                } else {
+                    gfx.dib = Dib::new(size)?;
+                    gfx.has_frame = false;
+                }
             }
             self.ui.borrow_mut().bounds = area(
                 0.,
@@ -482,7 +489,7 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
         } else {
             size
         };
-        let s = window_dpi as f32 / 96.;
+        let s = layout::settings_scale(size, window_dpi);
         let edits = input::create_edits(hwnd, instance)?;
         let p = Rc::new(Page {
             dirty: Cell::new(false),
@@ -714,9 +721,10 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         }
         WM_DPICHANGED => {
             if let Some(rect) = (l.0 as *const RECT).as_ref() {
-                let s = (w.0 & 0xffff) as f32 / 96.;
+                let dpi = (w.0 & 0xffff) as u32;
                 let size = Dib::fit_size(SIZE { cx: rect.right - rect.left, cy: rect.bottom - rect.top },
-                    (MIN_SETTINGS_HEIGHT as f32 * s).round() as i32);
+                    (MIN_SETTINGS_HEIGHT as f32 * dpi as f32 / 96.).round() as i32);
+                let s = layout::settings_scale(size, dpi);
                 p.blur();
                 let result = (|| -> Result<()> {
                     p.rebuild_graphics(s, size)?;
