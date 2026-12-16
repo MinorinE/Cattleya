@@ -1,12 +1,13 @@
 //! Demand-driven usage: official clients handle their login state.
 use std::{
+    cell::Cell,
     ffi::c_void,
     fs,
     io,
     path::PathBuf,
     ptr::{null, null_mut},
     rc::Rc,
-    sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc},
+    sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -41,6 +42,7 @@ const NETWORK: &str = "请求失败";
 const TIMEOUT: &str = "请求超时";
 const BAD_RESPONSE: &str = "响应格式不符";
 const LIMITED: &str = "限流中";
+const NOT_DUE: &str = "尚在冷却";
 type Checked<T> = Result<T, &'static str>;
 
 #[derive(Clone, Debug, PartialEq)]
@@ -175,7 +177,7 @@ fn merge_row(row: &mut QuotaRow, result: Checked<QuotaRow>) {
     }
 }
 
-type Reply = (u64, QuotaSnapshot);
+type Reply = (u64, Option<QuotaRow>); // None completes the batch.
 
 // A cancelled synchronous WinHTTP call may still be unwinding. Allow one
 // replacement without letting rapid disable/enable cycles spawn an army.
@@ -193,9 +195,29 @@ impl Drop for Permit {
     fn drop(&mut self) { WORKERS.fetch_sub(1, Ordering::AcqRel); }
 }
 
-// The UI thread owns the cooldown even if the module is disabled and re-created.
+fn ready_at(last: Option<Instant>, now: Instant, i: usize, manual: bool) -> bool {
+    let cooldown = if manual && i == DEEPSEEK { MANUAL_COOLDOWN } else { AUTO_COOLDOWN };
+    last.is_none_or(|at| now.saturating_duration_since(at) >= cooldown)
+}
+
+#[derive(Default)]
+struct Requests(Mutex<[Option<Instant>; 4]>);
+
+impl Requests {
+    fn start(&self, now: Instant, i: usize, manual: bool, current: &dyn Fn() -> bool) -> Checked<()> {
+        let mut last = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        if !current() || !ready_at(last[i], now, i, manual) { return Err(NOT_DUE); }
+        // Another generation may have just received a 429.
+        if unix_now() < BACKOFF[i].load(Ordering::Relaxed) { return Err(LIMITED); }
+        last[i] = Some(now);
+        Ok(())
+    }
+}
+
+// The UI thread owns the clock; only workers actually sending a request set it.
+// It survives replacing the quota engine and remains isolated between test threads.
 thread_local! {
-    static LAST_REQUEST: std::cell::Cell<[Option<Instant>; 4]> = const { std::cell::Cell::new([None; 4]) };
+    static REQUESTS: Arc<Requests> = Arc::default();
 }
 
 #[derive(Default)]
@@ -236,12 +258,11 @@ impl Quota {
     }
 
     fn due(&self, now: Instant, manual: bool) -> [bool; 4] {
-        let last = LAST_REQUEST.get();
+        let last = REQUESTS.with(|r| *r.0.lock().unwrap_or_else(|e| e.into_inner()));
         let mut due = [false; 4];
         for row in &self.snapshot.rows {
             let i = row.id as usize;
-            let cooldown = if manual && i == DEEPSEEK { MANUAL_COOLDOWN } else { AUTO_COOLDOWN };
-            due[i] = last[i].is_none_or(|at| now.saturating_duration_since(at) >= cooldown);
+            due[i] = ready_at(last[i], now, i, manual);
         }
         due
     }
@@ -250,11 +271,6 @@ impl Quota {
         if self.snapshot.loading { return None; }
         let due = self.due(now, manual);
         if !due.contains(&true) { return None; }
-        let mut last = LAST_REQUEST.get();
-        for (i, refresh) in due.into_iter().enumerate() {
-            if refresh { last[i] = Some(now); }
-        }
-        LAST_REQUEST.set(last);
         let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
         let (tx, rx) = mpsc::channel();
         let view = Rc::make_mut(&mut self.snapshot);
@@ -268,29 +284,44 @@ impl Quota {
     pub(crate) fn refresh(&mut self, hwnd: HWND, manual: bool) -> bool {
         if self.snapshot.rows.is_empty() { return false; }
         let Some(permit) = Permit::acquire() else { return false };
-        let previous = LAST_REQUEST.get();
         let Some((id, tx, due)) = self.begin(Instant::now(), manual) else { return false };
         let generation = self.generation.clone();
         let target = hwnd.0 as isize;
-        let mut snapshot = QuotaSnapshot { rows: self.snapshot.rows.clone(), ..Default::default() };
+        let rows = self.snapshot.rows.clone();
+        let requests = REQUESTS.with(Arc::clone);
         let sealed = self.sealed.clone();
         let job = std::thread::Builder::new().name("quota".into()).spawn(move || {
             let _permit = permit;
             let current = || generation.load(Ordering::Acquire) == id;
-            for row in &mut snapshot.rows {
+            let publish = |row| {
+                if current() && tx.send((id, row)).is_ok() {
+                    unsafe { let _ = PostMessageW(HWND(target as _), WM_QUOTA_READY, WPARAM(0), LPARAM(0)); }
+                }
+            };
+            for mut row in rows {
                 if !current() { return; }
                 let i = row.id as usize;
                 if !due[i] { continue; }
+                let started = Cell::new(false);
+                let start = || {
+                    if !current() { return Err(NOT_DUE); }
+                    if !started.get() {
+                        requests.start(Instant::now(), i, manual, &current)?;
+                        started.set(true);
+                    }
+                    Ok(())
+                };
                 let retry_at = BACKOFF[i].load(Ordering::Relaxed);
-                merge_row(row, http::fetch(i, &sealed, retry_at, &current));
+                let result = http::fetch(i, &sealed, retry_at, &current, &start);
+                if result != Err(NOT_DUE) {
+                    merge_row(&mut row, result);
+                    publish(Some(row));
+                }
             }
-            if current() && tx.send((id, snapshot)).is_ok() {
-                unsafe { let _ = PostMessageW(HWND(target as _), WM_QUOTA_READY, WPARAM(0), LPARAM(0)); }
-            }
+            publish(None);
         });
         if job.is_err() {
             self.inbox = None;
-            LAST_REQUEST.set(previous);
             let view = Rc::make_mut(&mut self.snapshot);
             view.loading = false;
             view.error = Some("无法启动刷新");
@@ -299,20 +330,26 @@ impl Quota {
     }
 
     pub(crate) fn take_ready(&mut self) -> bool {
-        let Some((id, mut snapshot)) = self.inbox.as_ref().and_then(|rx| rx.try_recv().ok())
-        else { return false };
-        if self.generation.load(Ordering::Acquire) != id { return false; }
-        self.inbox = None;
-        snapshot.epoch = id;
-        self.snapshot = Rc::new(snapshot);
-        true
-    }
-
-    pub(crate) fn cancel_pending(&mut self) {
-        if self.inbox.take().is_none() { return; }
-        let view = Rc::make_mut(&mut self.snapshot);
-        view.epoch = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        view.loading = false;
+        let Some(inbox) = self.inbox.as_ref() else { return false };
+        let generation = self.generation.load(Ordering::Acquire);
+        let mut changed = false;
+        let mut done = false;
+        for (id, result) in inbox.try_iter() {
+            if id != generation { continue; }
+            let view = Rc::make_mut(&mut self.snapshot);
+            if let Some(row) = result {
+                if let Some(slot) = view.rows.iter_mut().find(|slot| slot.id == row.id) {
+                    *slot = row;
+                    changed = true;
+                }
+            } else {
+                view.loading = false;
+                done = true;
+                break;
+            }
+        }
+        if done { self.inbox = None; }
+        changed || done
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {
@@ -497,7 +534,7 @@ mod tests {
         assert!(Settings::decode("[deepseek]\nenabled=true").is_err());
         let mut s = Settings::default();
         assert!(s.rows().is_empty());
-        assert_eq!(http::fetch(DEEPSEEK, &[], 0, &|| true), Err("请配置密钥"));
+        assert_eq!(http::fetch(DEEPSEEK, &[], 0, &|| true, &|| panic!("sent without a key")), Err("请配置密钥"));
         s.enabled[DEEPSEEK] = true;
         assert!(s.bind_key(b"bad\r\nheader").is_err());
         s.bind_key(b"fixture-only")?;
@@ -539,14 +576,19 @@ mod tests {
         rows[0].windows.push(Window { label: "5h".into(), remaining: 82., reset_at: Some(777) });
         rows[0].updated = "04:30".into();
         let codex = rows[0].clone();
-        assert!(tx.send((id, QuotaSnapshot { rows, ..Default::default() })).is_ok());
+        REQUESTS.with(|r| assert_eq!(r.start(now, CODEX, false, &|| true), Ok(())));
+        assert!(tx.send((id, rows.pop())).is_ok());
         assert!(q.take_ready());
+        assert!(q.snapshot.loading);
+        assert!(tx.send((id, None)).is_ok());
+        assert!(q.take_ready());
+        assert!(!q.snapshot.loading);
         q.apply_profile(Ok(profile(true)));
         assert_eq!(q.snapshot.rows[0], codex);
         assert_eq!(q.due(now, false), [false, false, true, false]);
         let Some((id, late, _)) = q.begin(now, false) else { panic!("new source blocked") };
         q.apply_profile(Ok(profile(false)));
-        assert!(late.send((id, QuotaSnapshot::default())).is_err());
+        assert!(late.send((id, None)).is_err());
         assert_eq!(q.snapshot.rows, [codex]);
         assert!(q.begin(now, false).is_none());
         assert!(q.begin(now + AUTO_COOLDOWN, false).is_some());
@@ -557,16 +599,17 @@ mod tests {
         let mut q = Quota::default();
         let now = Instant::now();
         q.apply_profile(Ok(Settings { enabled: [true; 4], ..Default::default() }));
-        let Some((id, stale, _)) = q.begin(now, false) else { panic!("initial refresh") };
+        let Some((id, tx, _)) = q.begin(now, false) else { panic!("initial refresh") };
         let next = now + Duration::from_secs(5);
         assert!(q.begin(next, true).is_none()); // no overlapping worker
-        q.cancel_pending();
+        REQUESTS.with(|r| for i in 0..4 { assert_eq!(r.start(now, i, false, &|| true), Ok(())); });
+        assert!(tx.send((id, None)).is_ok() && q.take_ready());
         assert!(q.begin(next - Duration::from_millis(1), true).is_none());
         assert!(q.begin(next, false).is_none());
-        let Some((_, _, due)) = q.begin(next, true) else { panic!("manual refresh blocked") };
+        let Some((id, tx, due)) = q.begin(next, true) else { panic!("manual refresh blocked") };
         assert_eq!(due, [false, false, false, true]);
-        assert!(stale.send((id, QuotaSnapshot::default())).is_err());
-        q.cancel_pending();
+        REQUESTS.with(|r| assert_eq!(r.start(next, DEEPSEEK, true, &|| true), Ok(())));
+        assert!(tx.send((id, None)).is_ok() && q.take_ready());
         assert_eq!(q.due(now + Duration::from_secs(300), false), [true, true, true, false]);
         assert!(q.due(next + Duration::from_secs(300), false)[DEEPSEEK]);
     }
@@ -597,26 +640,29 @@ mod tests {
         crate::select_module(Music);
         crate::select_module(Page);
         let Some(mut q) = crate::QUOTA.take() else { panic!("quota engine dropped") };
-        assert!(!q.snapshot().loading && old.send((id, QuotaSnapshot::default())).is_err());
+        assert!(q.snapshot().loading);
+        REQUESTS.with(|r| assert_eq!(r.start(now, CODEX, false, &|| true), Ok(())));
+        let result = QuotaRow { id: CODEX as u64, updated: "04:30".into(), ..Default::default() };
+        assert!(old.send((id, Some(result))).is_ok() && q.take_ready());
+        assert_eq!(q.snapshot().rows[0].updated, "04:30");
         q.apply_profile(Ok(profile(false)));
+        assert!(old.send((id, None)).is_err());
         assert!(q.begin(now + AUTO_COOLDOWN - Duration::from_millis(1), false).is_none());
         let Some((current, tx, _)) = q.begin(now + AUTO_COOLDOWN, false) else { panic!("cooldown stuck") };
-        assert!(tx.send((id, QuotaSnapshot::default())).is_ok() && !q.take_ready());
-        let result = QuotaSnapshot { rows: vec![QuotaRow { id: CODEX as u64, ..Default::default() }], ..Default::default() };
-        assert!(tx.send((current, result)).is_ok() && q.take_ready());
+        assert!(tx.send((id, None)).is_ok() && !q.take_ready());
+        assert!(tx.send((current, None)).is_ok() && q.take_ready());
         assert_eq!((q.snapshot().rows[0].id, q.epoch()), (CODEX as u64, current));
         let later = now + AUTO_COOLDOWN * 2;
         let Some((pending, late, _)) = q.begin(later, false) else { panic!("missing request before disable") };
-        let queued = QuotaSnapshot { rows: vec![QuotaRow::default()], ..Default::default() };
-        assert!(late.send((pending, queued)).is_ok());
+        assert!(late.send((pending, Some(QuotaRow::default()))).is_ok());
         q.clear_and_shrink();
         assert!(!q.take_ready());
         assert_eq!(q.snapshot().rows.capacity(), 0);
-        assert!(late.send((pending, QuotaSnapshot::default())).is_err());
+        assert!(late.send((pending, None)).is_err());
         let mut replacement = Quota::default();
         replacement.apply_profile(Ok(profile(false)));
-        assert!(replacement.begin(later, false).is_none());
-        assert!(replacement.begin(later + AUTO_COOLDOWN, false).is_some());
+        // The cancelled generation never sent a request, so it cannot consume cooldown.
+        assert!(replacement.begin(later, false).is_some());
         let mut bytes = *b"temporary";
         wipe(&mut bytes);
         assert!(bytes.iter().all(|b| *b == 0));

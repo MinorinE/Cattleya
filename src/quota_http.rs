@@ -97,23 +97,24 @@ enum Endpoint<'a> {
     DeepSeek(&'a [u8]),
 }
 
-pub(super) fn fetch(i: usize, sealed: &[u8], retry_at: u64, current: &dyn Fn() -> bool) -> Checked<QuotaRow> {
+pub(super) fn fetch(i: usize, sealed: &[u8], retry_at: u64, current: &dyn Fn() -> bool,
+    start: &dyn Fn() -> Checked<()>) -> Checked<QuotaRow> {
     if unix_now() < retry_at { return Err(LIMITED); }
     let until = Instant::now() + Duration::from_secs(if i == DEEPSEEK { 15 } else { 9 });
     let active = || if current() && Instant::now() < until { Ok(()) } else { Err(TIMEOUT) };
     match i {
-        CODEX => request(Endpoint::Codex, &active),
-        CLAUDE => request(Endpoint::Claude, &active),
+        CODEX => request(Endpoint::Codex, &active, start),
+        CLAUDE => request(Endpoint::Claude, &active, start),
         DEEPSEEK if sealed.is_empty() => Err("请配置密钥"),
-        DEEPSEEK => request(Endpoint::DeepSeek(sealed), &active),
+        DEEPSEEK => request(Endpoint::DeepSeek(sealed), &active, start),
         _ => {
             let mut result = Err(NETWORK);
             let running = probe::visit(|port, csrf| {
-                result = request(Endpoint::Local { port, tls: true, csrf }, &active);
+                result = request(Endpoint::Local { port, tls: true, csrf }, &active, start);
                 if result == Err(NETWORK) {
-                    result = request(Endpoint::Local { port, tls: false, csrf }, &active);
+                    result = request(Endpoint::Local { port, tls: false, csrf }, &active, start);
                 }
-                result.is_ok() || result == Err(LIMITED) || active().is_err()
+                result.is_ok() || matches!(result, Err(LIMITED | NOT_DUE)) || active().is_err()
             });
             if running { result } else { Err("未运行") }
         }
@@ -131,7 +132,8 @@ fn transport(i: usize) -> (u32, [i32; 4]) {
     }
 }
 
-fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>) -> Checked<QuotaRow> {
+fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>,
+    start: &dyn Fn() -> Checked<()>) -> Checked<QuotaRow> {
     let (i, host, port, tls, path) = match endpoint {
         Endpoint::Codex => (CODEX, "chatgpt.com", 443, true, "/backend-api/wham/usage"),
         Endpoint::Claude => (CLAUDE, "api.anthropic.com", 443, true, "/api/oauth/usage"),
@@ -170,6 +172,7 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>) -> Checked<
         let n = body.len() as u32;
         let data = if n == 0 { null_mut() } else { body.as_ptr().cast_mut().cast() };
         active()?;
+        start()?;
         check(WinHttpSendRequest(req.0, headers.as_ptr(), (headers.len() - 1) as u32, data, n, n, 0))?;
         check(WinHttpReceiveResponse(req.0, null_mut()))?;
         let (mut status, mut len) = (0u32, 4u32);
@@ -218,7 +221,7 @@ mod tests {
         let retry_at = deadline.load(Ordering::Relaxed);
         assert_eq!(retry_at - now, 300);
         // Even a missing key is checked after backoff. No worker, network or shared test state.
-        assert_eq!(fetch(DEEPSEEK, &[], retry_at, &|| true), Err(LIMITED));
+        assert_eq!(fetch(DEEPSEEK, &[], retry_at, &|| true, &|| panic!("started a backed-off request")), Err(LIMITED));
     }
 
     #[test]

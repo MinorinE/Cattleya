@@ -284,9 +284,6 @@ pub(crate) fn select_module(requested: ActiveModule) {
         });
     }
     if MODULE.replace(module) != module {
-        QUOTA.with(|slot| {
-            if let Some(engine) = slot.borrow_mut().as_mut() { engine.cancel_pending(); }
-        });
         interaction::list_changed(true);
         interaction::HOVER.set(None);
         sync_audio();
