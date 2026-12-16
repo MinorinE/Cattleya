@@ -545,16 +545,11 @@ pub(super) fn draw_horizontal_dynamic(
     music: &CompactMusic,
     include_controls: bool,
 ) {
-    let h = music.size.cy as f32;
-    let left = 98.0 * s;
     if c.spectrum_enabled {
-        let controls = music.buttons().next().map_or(music.size.cx as f32, |(_, (_, r))| r.left);
-        let pitch = ((controls - left - 9.0 * s) / 11.5).min(6.0 * s);
-        let cy = h - 29.0 * s;
-        // Keep the meter on the controls' centerline; never draw under a button.
-        if pitch >= 3.0 * s {
+        if let Some((left, right)) = super::layout::horizontal_meter(c) {
+            let cy = music.size.cy as f32 - 29.0 * s;
             super::spectrum::draw(surf, c.spectrum_style, a,
-                rect(left, cy - 11.0 * s, left + pitch * 11.5, cy + 11.0 * s), tokens.ac, 0.50);
+                rect(left * s, cy - 11.0 * s, right * s, cy + 11.0 * s), tokens.ac, 0.50);
         }
     }
     let track = music.track;

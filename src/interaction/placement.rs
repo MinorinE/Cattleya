@@ -5,7 +5,7 @@ use windows::Win32::Foundation::{HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MonitorFromPoint, MonitorFromWindow, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST,
 };
-use windows::Win32::UI::HiDpi::GetDpiForWindow;
+use windows::Win32::UI::HiDpi::{GetDpiForMonitor, GetDpiForWindow, MDT_EFFECTIVE_DPI};
 use windows::Win32::UI::WindowsAndMessaging::*;
 
 use crate::config::{self, DockMode};
@@ -306,6 +306,19 @@ fn save_mini_anchor(c: &mut config::Config, y: i32, work: RECT, dpi: u32) {
     c.y = saved_axis(y.clamp(top, bottom) - delta.y, top - delta.y, bottom - delta.y, dpi);
 }
 
+// The saved MiniRight x is the expanded canvas origin, not the visible
+// edge. Recompute it after a width/style change before persisting settings.
+pub(crate) unsafe fn normalize_mini_anchor(hwnd: HWND, c: &mut config::Config) -> Result<()> {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(Error::from_win32()); }
+    if c.dock_mode.is_mini() {
+        let y = saved_origin(c, dpi).y;
+        save_mini_anchor(c, y, monitor_bounds(hwnd)?.rcWork, dpi);
+    }
+    c.display_anchor_dpi = Some(dpi);
+    Ok(())
+}
+
 fn place_drop(
     c: &mut config::Config, visible: RECT, monitor: &MONITORINFO, dpi: u32,
     morph: f32, depth: f32, now: Instant,
@@ -314,8 +327,8 @@ fn place_drop(
     let expanded = morph == 1.0 || source.is_free();
     let work = monitor.rcWork;
     let from = POINT { x: visible.left, y: visible.top };
-    let s = render::effective_scale(c, dpi);
     let to = if !expanded && source == DockMode::Strip {
+        let s = render::effective_scale(c, dpi);
         let strip = render::card_rect(c, 0.0, s);
         let origin = POINT { x: from.x - strip.left, y: from.y - strip.top };
         save_strip_anchor(c, origin, work, monitor.rcMonitor, dpi);
@@ -326,6 +339,11 @@ fn place_drop(
         c.dock_mode = if c.edge_snap_enabled {
             snap_mode(visible, work, physical(c.edge_snap_distance, dpi))
         } else { DockMode::Floating };
+        // Mini adds a gutter even when Floating uses the entire DIB budget.
+        if c.dock_mode.is_mini() && !render::card_size_within_budget(c, dpi) {
+            c.dock_mode = DockMode::Floating;
+        }
+        let s = render::effective_scale(c, dpi);
         if c.dock_mode.is_mini() {
             let folded = render::card_rect(c, 0.0, s);
             let y = visible.top + (visible.bottom - visible.top - (folded.bottom - folded.top)) / 2 - folded.top;
@@ -362,26 +380,27 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
         if dpi == 0 { return Err(Error::from_win32()); }
         let mut cursor = POINT::default();
         GetCursorPos(&mut cursor)?;
-        let monitor = monitor_info(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST))?;
+        let target = MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST);
+        let monitor = monitor_info(target)?;
         let depth = DEEP_T.get();
         let m = MORPH.get();
         let r = render::card_rect_at(&c, m, depth, render::effective_scale(&c, dpi));
         let visible = RECT { left: bounds.left + r.left, right: bounds.left + r.right,
             top: bounds.top + r.top, bottom: bounds.top + r.bottom };
-        LANDING.set(place_drop(&mut c, visible, &monitor, dpi, m, depth, Instant::now()));
+        // A transparent canvas may still straddle the old monitor on button-up.
+        let mut target_dpi = dpi;
+        if target != MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST) {
+            let mut y = 0;
+            GetDpiForMonitor(target, MDT_EFFECTIVE_DPI, &mut target_dpi, &mut y)?;
+        }
+        LANDING.set(place_drop(&mut c, visible, &monitor, target_dpi, m, depth, Instant::now()));
         if !c.dock_mode.is_free() { DEEP.set(false); list_changed(true); }
         clear_dock_hover();
         DOCK.with(|slot| slot.borrow_mut().wait_for_leave = true);
     }
     let mode = c.dock_mode;
     if !snap && (mode.is_free() || mode.can_drag_folded()) {
-        let dpi = GetDpiForWindow(hwnd);
-        if dpi == 0 { return Err(Error::from_win32()); }
-        if mode.is_mini() {
-            let y = saved_origin(&c, dpi).y;
-            save_mini_anchor(&mut c, y, monitor_bounds(hwnd)?.rcWork, dpi);
-        }
-        c.display_anchor_dpi = Some(dpi);
+        normalize_mini_anchor(hwnd, &mut c)?;
     }
     let x = c.x.to_string();
     let y = c.y.to_string();

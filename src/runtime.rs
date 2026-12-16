@@ -125,7 +125,7 @@ pub(crate) fn sync_audio() {
     let active = !FULLSCREEN_HIDDEN.get()
         && CONFIG.with(|slot| {
             let c = slot.borrow();
-            c.spectrum_enabled && (MORPH.get() < 1.0
+            render::spectrum_visible(&c, MORPH.get(), interaction::DEEP_T.get()) && (MORPH.get() < 1.0
                 || interaction::shown_page().0 == ActiveModule::Music && !crate::notice::active())
                 && (MORPH.get() > 0.0 || match c.dock_mode {
                 DockMode::Strip => c.strip_spectrum,

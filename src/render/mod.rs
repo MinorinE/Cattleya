@@ -41,7 +41,7 @@ pub(crate) use self::notifications::{island_badge, notice_back_hit, Notification
 pub(crate) use self::quota::QuotaHit;
 pub(crate) use self::layout::{
     anchor_delta, card_rect, card_rect_at, card_size_within_budget, contains_at as contains, effective_scale,
-    contains_card, island_effective_scale,
+    contains_card, island_effective_scale, spectrum_visible,
     mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT, TASKBAR_TOP,
 };
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};

@@ -502,7 +502,8 @@ impl Animation {
         }
         self.playing = playing;
         let flag = |v: bool| if v { 1.0 } else { 0.0 };
-        let steady = playing && c.spectrum_enabled && crate::audio::has_signal();
+        let meter = super::layout::spectrum_visible(c, morph, self.deep_t);
+        let steady = playing && meter && crate::audio::has_signal();
         let mut tween = self.text_start.is_some();
         tween |= self.dot.update(flag(playing), 22.0, now);
         tween |= self.glyph.update(1.0, 36.0, now);
@@ -526,7 +527,7 @@ impl Animation {
             tween |= self.hover[i].update(flag(hot), if hot { 50.0 } else { 40.0 }, now);
             tween |= self.press[i].update(flag(down), if down { 70.0 } else { 40.0 }, now);
         }
-        tween |= self.update_bands(steady.then(crate::audio::levels), c.spectrum_enabled, now);
+        tween |= self.update_bands(steady.then(crate::audio::levels), meter, now);
         (tween, steady)
     }
 

@@ -34,6 +34,34 @@ fn saved_dpi_seeds_the_monitor_for_floating_and_both_mini_edges() {
 }
 
 #[test]
+fn drop_rejects_only_the_snap_that_would_exceed_the_target_bitmap_budget() {
+    let work = RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
+    let monitor = MONITORINFO { rcMonitor: work, rcWork: work, ..Default::default() };
+    for (dpi, expected) in [(192, DockMode::Floating), (144, DockMode::MiniRight)] {
+        let mut c = config::Config { width: 1200, height: 400, enable_shelf: true, edge_snap_enabled: true,
+            dock_mode: DockMode::Floating, ..Default::default() };
+        assert!(render::card_size_within_budget(&c, dpi));
+        let visible = RECT { left: -2400, top: 200, right: 0, bottom: 1060 };
+        place_drop(&mut c, visible, &monitor, dpi, 1.0, 0.0, Instant::now());
+        assert_eq!(c.dock_mode, expected);
+        assert!(render::card_size_within_budget(&c, dpi));
+        assert_eq!(c.display_anchor_dpi, Some(dpi));
+    }
+}
+
+#[test]
+fn right_mini_reanchors_after_changing_the_expanded_width() {
+    let work = RECT { left: -1920, top: -1080, right: 0, bottom: 0 };
+    let mut c = config::Config { dock_mode: DockMode::MiniRight, display_anchor_dpi: Some(144),
+        ..Default::default() };
+    save_mini_anchor(&mut c, -800, work, 144);
+    c.width = 640;
+    let y = saved_origin(&c, 144).y;
+    save_mini_anchor(&mut c, y, work, 144);
+    assert!(startup_monitor_point(&c).is_some_and(|p| p.x < 0 && p.x >= work.left && p.y < 0));
+}
+
+#[test]
 fn taskbar_island_expands_inward_and_keeps_the_known_folded_anchor() {
     let c = config::Config { dock_mode: DockMode::Island, ..Default::default() };
     let screen = RECT { left: -1920, top: -120, right: 0, bottom: 960 };

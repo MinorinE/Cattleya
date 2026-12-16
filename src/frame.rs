@@ -148,12 +148,13 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             let volume = renderer.volume.deadline.filter(|_| frame.is_ok() && !FULLSCREEN_HIDDEN.get());
             sync_dock_timer(hwnd, deadline.into_iter().chain(peek_end).chain(pixel).chain(volume).min())?;
             let previous_morph = MORPH.replace(renderer.morph());
-            DEEP_T.set(renderer.deep_t());
+            let previous_depth = DEEP_T.replace(renderer.deep_t());
             if !show_main && renderer.morph() == 0.0 && notice.is_none() {
                 interaction::folded(&config);
             }
             if (previous_morph == 0.0) != (renderer.morph() == 0.0)
-                || (previous_morph == 1.0) != (renderer.morph() == 1.0) {
+                || (previous_morph == 1.0) != (renderer.morph() == 1.0)
+                || (previous_depth >= 0.5) != (renderer.deep_t() >= 0.5) {
                 sync_audio();
             }
             let pace = match &frame {

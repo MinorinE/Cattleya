@@ -43,7 +43,18 @@ fn card_scale(c: &Config) -> f32 {
 
 // The canvas uses expanded-card coordinates; folded endpoints convert from their own scale.
 pub(crate) fn effective_scale(c: &Config, dpi: u32) -> f32 {
-    dpi as f32 / 96.0 * card_scale(c)
+    let requested = dpi as f32 / 96.0 * card_scale(c);
+    // A saved size can outgrow the bitmap on a different monitor. Keep the
+    // preference untouched: both input and paint use just this monitor's fit.
+    let fits = |s| check_dib_budget(physical_size(c, s), MAX_CARD_DIB_BYTES).is_some();
+    if requested <= 1.0 || fits(requested) { return requested; }
+    // Even the largest allowed card plus Mini gutter fits at 1 pixel per DIP.
+    let (mut lo, mut hi) = (1.0, requested);
+    for _ in 0..12 {
+        let mid = (lo + hi) * 0.5;
+        if fits(mid) { lo = mid; } else { hi = mid; }
+    }
+    lo
 }
 
 fn island_pixels_per_dip(c: &Config, dpi_scale: f32) -> f32 {
@@ -56,7 +67,7 @@ fn island_pixels_per_dip(c: &Config, dpi_scale: f32) -> f32 {
 }
 
 pub(crate) fn island_effective_scale(c: &Config, dpi: u32) -> f32 {
-    island_pixels_per_dip(c, dpi as f32 / 96.0)
+    island_pixels_per_dip(c, effective_scale(c, dpi) / card_scale(c))
 }
 
 pub(super) fn island_scale_ratio(c: &Config, s: f32) -> f32 {
@@ -176,10 +187,8 @@ pub(crate) fn card_size_within_budget(c: &Config, dpi: u32) -> bool {
     if dpi == 0 {
         return false;
     }
-    let scale = effective_scale(c, dpi);
-    if !scale.is_finite() || scale <= 0.0 {
-        return false;
-    }
+    // Validate edits and snap destinations before the display-only fallback.
+    let scale = dpi as f32 / 96.0 * card_scale(c);
     check_dib_budget(physical_size(c, scale), MAX_CARD_DIB_BYTES).is_some()
 }
 
@@ -359,6 +368,21 @@ pub(super) fn buttons(size: SIZE, s: f32, outer: f32) -> impl Iterator<Item = (u
             // Reserve the spectrum and its clearance on custom narrow cards.
             *button != ControlButton::Order || area.left + 0.5 >= 178.0 * s
         })
+}
+
+// Decide whether the meter fits in logical units, before starting WASAPI.
+// Drawing uses the same interval so fractional DPI cannot change the cutoff.
+pub(super) fn horizontal_meter(c: &Config) -> Option<(f32, f32)> {
+    let size = scaled_size(expanded_size(c), 1.0);
+    let (_, (_, first)) = buttons(size, 1.0, c.corner_radius).next()?;
+    let left = 98.0;
+    let width = (first.left - left - 9.0).min(69.0);
+    (width >= 11.5 * 3.0).then_some((left, left + width))
+}
+
+pub(crate) fn spectrum_visible(c: &Config, morph: f32, depth: f32) -> bool {
+    c.spectrum_enabled && (morph < 1.0 || depth >= 0.5
+        || c.card_style == CardStyle::Portrait || horizontal_meter(c).is_some())
 }
 
 pub(super) fn favorite_rect(size: SIZE, s: f32, outer: f32) -> Option<RectF> {
@@ -610,6 +634,40 @@ mod tests {
                     _ => assert_eq!(r.left + delta.x, (old.cx - (r.right - r.left)) / 2),
                 }
             }
+        }
+    }
+
+    #[test]
+    fn narrow_horizontal_card_sleeps_until_a_meter_can_be_shown() {
+        let mut c = Config { width: MIN_WIDTH, ..Config::default() };
+        assert!(horizontal_meter(&c).is_none());
+        assert!(!spectrum_visible(&c, 1.0, 0.0));
+        assert!(spectrum_visible(&c, 1.0, 1.0));
+        assert!(spectrum_visible(&c, 0.0, 0.0));
+        c.card_style = CardStyle::Portrait;
+        assert!(spectrum_visible(&c, 1.0, 0.0));
+        c.card_style = CardStyle::Horizontal;
+        c.width = 336;
+        assert_eq!(horizontal_meter(&c), Some((98.0, 167.0)));
+        assert!(spectrum_visible(&c, 1.0, 0.0));
+        c.spectrum_enabled = false;
+        assert!(!spectrum_visible(&c, 1.0, 1.0));
+    }
+
+    #[test]
+    fn oversized_saved_card_shrinks_only_on_the_high_dpi_monitor() {
+        for dock_mode in DockMode::ALL {
+            let c = Config { width: 1280, height: 400, enable_shelf: true, dock_mode, ..Default::default() };
+            assert!(card_size_within_budget(&c, 96));
+            for dpi in [192, 240, 480] {
+                assert!(!card_size_within_budget(&c, dpi));
+                let scale = effective_scale(&c, dpi);
+                let canvas = physical_size(&c, scale);
+                assert!(check_dib_budget(canvas, MAX_CARD_DIB_BYTES).is_some());
+                let r = card_rect_at(&c, 1.0, 1.0, scale);
+                assert!(r.left >= 0 && r.top >= 0 && r.right <= canvas.cx && r.bottom <= canvas.cy);
+            }
+            assert_eq!(effective_scale(&c, 96), 1.0);
         }
     }
 

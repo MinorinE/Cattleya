@@ -469,7 +469,7 @@ pub(super) struct MusicLayout {
     buttons: [RectF; 4],
     favorite: RectF,
     text_size: (f32, f32),
-    s: f32,
+    unit: f32,
 }
 
 impl MusicLayout {
@@ -480,7 +480,9 @@ impl MusicLayout {
             let available = h.min(490.0 * s);
             let extra = if c.enable_lyrics { (available - 300.0 * s).clamp(0.0, 68.0 * s) } else { 0.0 };
             let height = available - extra;
-            let u = s.min(height / 300.0).min(w / 212.0);
+            // Transport masks stay at device scale. Reserve their row before
+            // fitting the remaining 268 units to a bitmap-limited L3.
+            let u = s.min((height - 32.0 * s).max(0.0) / 268.0).min(w / 212.0);
             let half = (w * 0.5 - 22.0 * u).min(230.0 * u);
             (height, extra, u, half)
         };
@@ -488,8 +490,9 @@ impl MusicLayout {
         // Shape masks at the destination size; moving labels only change their clip.
         let (_, _, em, width) = measure(deep_content_size(c, s));
         let text_size = (2.0 * width, em);
-        let side = (height - 162.0 * u).min(2.0 * half);
-        let top = cy - (side + 162.0 * u + extra) * 0.5 + 12.0 * u;
+        let chrome = 130.0 * u + 32.0 * s;
+        let side = (height - chrome).max(0.0).min(2.0 * half);
+        let top = cy - (side + chrome + extra) * 0.5 + 12.0 * u;
         let y = top + side;
         let cover = rect(cx - side * 0.5, top, cx + side * 0.5, y);
         let band = |a: f32, b: f32| rect(cx - half, y + a * u, cx + half, y + b * u);
@@ -507,7 +510,7 @@ impl MusicLayout {
             rect(x - 16.0 * s, top, x + 16.0 * s, top + 32.0 * s)
         };
         let buttons = std::array::from_fn(slot);
-        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), text_size, s }
+        Self { body, cover, title, artist, lyrics, time, track, buttons, favorite: slot(4), text_size, unit: u }
     }
 
     pub(super) fn hit_test(&self, x: i32, y: i32) -> Option<ControlHit> {
@@ -517,12 +520,12 @@ impl MusicLayout {
     }
 
     pub(super) fn progress_rect(&self) -> RECT {
-        let pad = 5.0 * self.s;
+        let pad = 5.0 * self.unit;
         pixels(RectF { top: self.track.top - pad, bottom: self.track.bottom + pad, ..self.track })
     }
 
     pub(super) fn draw_dynamic(&self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, a: &Animation) {
-        let s = self.s;
+        let s = self.unit;
         surf.reset_transform();
         surf.set_clip(self.body);
         if c.spectrum_enabled {
@@ -562,7 +565,7 @@ impl Cache {
         fonts: &Fonts, s: f32, a: &Animation, g: &MusicLayout, write: &IDWriteFactory2, include_dynamic: bool,
     ) -> Result<()> {
         let art = g.cover;
-        let radius = c.corner_radius.clamp(4.0, 18.0) * s;
+        let radius = c.corner_radius.clamp(4.0, 18.0) * g.unit;
         surf.reset_transform();
         surf.set_clip(g.body);
         if let Some(image) = self.cover.as_ref().or(self.placeholder.as_ref()) {
@@ -577,7 +580,7 @@ impl Cache {
             surf.draw_mask(&fonts.note_mask, x - 36.0 * s, y - 36.0 * s, art, t.mut_fg, 0.75);
         }
         if c.spectrum_enabled {
-            let y = art.bottom - 45.0 * s;
+            let y = art.bottom - 45.0 * g.unit;
             surf.fill_linear_gradient(RectF { top: y - radius, ..art }, radius,
                 (art.left, y), (art.left, art.bottom), &[(t.card, 0.0), (t.card, 0.70)], 1.0);
         }
@@ -598,7 +601,7 @@ impl Cache {
         for (slot, (r, height, text, fmt, size, color)) in self.deep_labels.iter_mut().zip(labels) {
             let text = preview(text);
             if !slot.as_ref().is_some_and(|v| v.text == text && v.width == width && v.height == height) {
-                let mask = mask(write, fmt, &text, rect(0.0, 0.0, width, height), size * s, true)?;
+                let mask = mask(write, fmt, &text, rect(0.0, 0.0, width, height), size * u, true)?;
                 *slot = Some(LabelMask { text, width, height, mask });
             }
             if let Some(label) = slot {
@@ -709,6 +712,25 @@ mod tests {
         assert_eq!(g.rows.len(), 1);
         assert_eq!(g.max_scroll(), 2);
         assert_eq!(at(&g, g.rows[0].primary), Some(ModuleHit::TodoToggle(1)));
+    }
+
+    #[test]
+    fn bitmap_limited_deep_music_keeps_the_full_transport_row() {
+        let c = Config { width: 1024, height: 96, card_scale: 1.60, ..sample() };
+        let s = super::super::effective_scale(&c, 240);
+        let music = CardManifest::sample(&c, ActiveModule::Music, s, 1.0, 1.0, ModuleView::default());
+        let Body::DeepMusic(g) = &music.body else { panic!("deep player") };
+        assert!(g.cover.top >= g.body.top && g.cover.bottom < g.title.top);
+        assert!(g.time.bottom < g.track.top && g.track.bottom < g.favorite.top);
+        assert!(g.favorite.bottom <= g.body.bottom);
+        assert_eq!(music.progress, Some(g.progress_rect()));
+        let (fx, fy) = point(g.favorite);
+        assert_eq!(music.control(fx, fy), Some(ControlHit::Favorite));
+        for (b, r) in CONTROL_ORDER.into_iter().zip(g.buttons) {
+            assert!(r.bottom <= g.body.bottom);
+            let (x, y) = point(r);
+            assert_eq!(music.control(x, y), Some(ControlHit::Playback(b)));
+        }
     }
 
     #[test]
