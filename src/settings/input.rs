@@ -299,12 +299,7 @@ impl Page {
                 let now = Instant::now();
                 if u.reset_armed.is_some_and(|end| end > now) {
                     let all = GetKeyState(VK_SHIFT.0 as i32) < 0;
-                    let page = u.page;
-                    let defaults = Config::default();
-                    for r in ROWS.iter().filter(|r| all || r.page == page) {
-                        copy_field(&mut u.draft, &defaults, r.key);
-                        u.raw.remove(&r.key);
-                    }
+                    u.reset_fields(all);
                     u.reset_armed = None;
                     u.error = u.invalid(self.main_dpi());
                 } else {
@@ -614,6 +609,18 @@ impl Page {
 }
 
 impl Ui {
+    fn reset_fields(&mut self, all: bool) {
+        let page = self.page;
+        let defaults = Config::default();
+        if all || page == ThemeKey.row().page {
+            self.set(ThemeKey, ThemeKey.value(&defaults));
+        }
+        for r in ROWS.iter().filter(|r| all || r.page == page) {
+            copy_field(&mut self.draft, &defaults, r.key);
+            self.raw.remove(&r.key);
+        }
+    }
+
     fn merge_external(&mut self, c: &Config, now: Instant) -> (bool, Option<(Key, String)>) {
         let mut replace_edit = None;
         let mut should_redraw = false;
@@ -719,6 +726,20 @@ pub(crate) unsafe fn is_dialog_message(msg: &MSG) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reset_appearance_restores_the_theme_and_its_linked_colors() {
+        let defaults = Config::default();
+        let mut u = Ui::new(defaults.clone());
+        u.set(ThemeKey, (crate::config::Theme::Paper as usize).to_string());
+        u.set(Width, "500".into());
+        assert_ne!(u.draft.bg_color, defaults.bg_color);
+        u.reset_fields(false);
+        assert_eq!(u.draft.theme, defaults.theme);
+        assert!(!u.draft.has_custom_colors());
+        assert_eq!(u.draft.width, 500);
+        assert_eq!(u.dirty(), 1);
+    }
 
     #[test]
     fn offscreen_edit_is_tabbable_but_not_clickable_until_revealed() {
