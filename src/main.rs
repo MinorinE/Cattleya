@@ -134,6 +134,7 @@ fn main() -> ExitCode {
         // Installation folders are often read-only. Logging is never required.
         let _ = init_log();
     }
+    let recovery = backup.as_ref().map(|backup| backup.path().to_owned());
     match unsafe { run(backup) } {
         Ok(()) => {
             log(format_args!("Clean exit: window class unregistered and GDI resources released"));
@@ -141,6 +142,16 @@ fn main() -> ExitCode {
         }
         Err(error) => {
             log(format_args!("Startup or message loop failed: {error}"));
+            if let Some(path) = recovery.filter(|p| p.is_file()) {
+                let text: Vec<u16> = format!(
+                    "更新后启动失败：{error}\n\n旧版备份：{}\n关闭此窗口后，先移开新版 EXE，再把备份改回原 EXE 文件名。",
+                    path.display(),
+                ).encode_utf16().chain([0]).collect();
+                unsafe {
+                    let _ = MessageBoxW(HWND::default(), windows::core::PCWSTR(text.as_ptr()),
+                        w!("Cattleya 更新"), MB_ICONERROR | MB_SETFOREGROUND);
+                }
+            }
             ExitCode::FAILURE
         }
     }

@@ -9,7 +9,7 @@ use std::os::windows::{
     fs::OpenOptionsExt,
     io::{AsRawHandle, FromRawHandle, OwnedHandle},
 };
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::Instant;
 use windows::{
     core::{PCWSTR, PWSTR},
@@ -205,11 +205,16 @@ fn launch(live: &Path, old: &File, key: &str) -> Result<()> {
     Ok(())
 }
 
-pub(crate) struct Backup(File);
+pub(crate) struct Backup {
+    file: File,
+    path: PathBuf,
+}
 
 impl Backup {
+    pub(crate) fn path(&self) -> &Path { &self.path }
+
     pub(crate) fn cleanup(self) -> Result<()> {
-        dispose(&self.0)
+        dispose(&self.file)
     }
 }
 
@@ -247,11 +252,12 @@ fn accept(packet: &str, live: &Path) -> Result<Backup> {
         let parent = OwnedHandle::from_raw_handle(process.0);
         let ready = OwnedHandle::from_raw_handle(event.0);
         let file = File::from_raw_handle(image.0);
+        // This acknowledges the handoff, not successful application startup.
         SetEvent(raw(&ready))?;
         if WaitForSingleObject(raw(&parent), 25_000) != WAIT_OBJECT_0 {
             return Err(io::Error::other("原程序尚未退出，保留备份"));
         }
-        Ok(Backup(file))
+        Ok(Backup { file, path: name })
     }
 }
 
@@ -271,7 +277,6 @@ const RELAUNCH_TEST: &str = "updater::swap::tests::replacement_relaunch";
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::path::PathBuf;
 
     fn scratch(key: &str) -> PathBuf {
         std::env::temp_dir().join(format!("cattleya-ci-{key}"))
@@ -346,7 +351,11 @@ mod tests {
         let label = "Cattleya portable.exe";
         let mode = std::env::args().find_map(|s| s.strip_prefix("--skip=").map(str::to_owned));
         if let Some(packet) = mode.as_deref().and_then(|s| s.strip_prefix("resume-")) {
-            accept(packet, &image)?.cleanup()?;
+            let backup = accept(packet, &image)?;
+            let key = packet.split_once('.').ok_or_else(invalid)?.0;
+            assert_eq!(backup.path(), image.with_file_name(format!(".cattleya-{key}.old")));
+            assert!(backup.path().is_file());
+            backup.cleanup()?;
             File::create_new(image.with_file_name("ready"))?;
             return Ok(());
         }
