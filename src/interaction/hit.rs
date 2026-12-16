@@ -8,7 +8,7 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{GetCapture, ReleaseCapture};
 use windows::Win32::UI::WindowsAndMessaging::GetCursorPos;
 
 use crate::config::{
-    self, DockMode, MAX_CARD_SCALE, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MIN_CARD_SCALE,
+    self, CardStyle, DockMode, MAX_CARD_SCALE, MAX_ISLAND_WIDTH, MAX_MINI_SCALE, MIN_CARD_SCALE,
     MIN_ISLAND_WIDTH, MIN_MINI_SCALE,
 };
 use crate::frame::redraw;
@@ -185,7 +185,26 @@ pub(super) unsafe fn resize_origin(hwnd: HWND, edge: ResizeEdge) -> Option<Resiz
     })
 }
 
+fn budgeted_card_scale(c: &config::Config, dpi: u32, requested: f32) -> Option<f32> {
+    let step = |scale: f32| (scale * 100.0).round() as i32;
+    let mut candidate = c.clone();
+    // As in Settings, keep the horizontal geometry valid even while showing a portrait.
+    for n in (step(MIN_CARD_SCALE)..=step(requested.clamp(MIN_CARD_SCALE, MAX_CARD_SCALE))).rev() {
+        let scale = n as f32 / 100.0;
+        candidate.card_scale = scale;
+        candidate.card_style = CardStyle::Horizontal;
+        if !render::card_size_within_budget(&candidate, dpi) { continue; }
+        candidate.card_style = c.card_style;
+        if candidate.card_style == CardStyle::Horizontal || render::card_size_within_budget(&candidate, dpi) {
+            return Some(scale);
+        }
+    }
+    None
+}
+
 pub(super) unsafe fn update_resize(hwnd: HWND, drag: ResizeDrag) -> Result<bool> {
+    let dpi = GetDpiForWindow(hwnd);
+    if dpi == 0 { return Err(windows::core::Error::from_win32()); }
     let mut point = POINT::default();
     GetCursorPos(&mut point)?;
     let dx = point.x as f32 - drag.origin.x as f32;
@@ -197,7 +216,7 @@ pub(super) unsafe fn update_resize(hwnd: HWND, drag: ResizeDrag) -> Result<bool>
         match drag.target {
             ResizeTarget::Main { scale, width, height } => {
                 let delta = (dx * width + dy * height) / (width * width + height * height);
-                let next = hundredths((scale + delta).clamp(MIN_CARD_SCALE, MAX_CARD_SCALE));
+                let Some(next) = budgeted_card_scale(&c, dpi, scale + delta) else { return false; };
                 std::mem::replace(&mut c.card_scale, next) != next
             }
             ResizeTarget::Island { width, offset, scale, dpi_scale, centered } => {
@@ -246,7 +265,12 @@ pub(crate) unsafe fn finish_resize(hwnd: HWND) {
     CONFIG.with(|slot| {
         let c = slot.borrow();
         match drag.target {
-            ResizeTarget::Main { .. } => config::update_keys(&[("card_scale", &format!("{:.2}", c.card_scale))]),
+            ResizeTarget::Main { .. } => {
+                let dpi = GetDpiForWindow(hwnd);
+                if budgeted_card_scale(&c, dpi, c.card_scale) == Some(c.card_scale) {
+                    config::update_keys(&[("card_scale", &format!("{:.2}", c.card_scale))]);
+                }
+            }
             ResizeTarget::Mini { .. } => config::update_keys(&[("mini_scale", &format!("{:.2}", c.mini_scale))]),
             ResizeTarget::Island { centered, .. } => {
                 let width = c.island_width.to_string();
@@ -285,6 +309,16 @@ mod tests {
                 assert!(!hit(0.0, (r.left + r.right) / 2));
                 assert!(!hit(0.1, r.left + (5 * dpi / 96) as i32));
             }
+        }
+    }
+
+    #[test]
+    fn corner_scale_preserves_bitmap_budget_for_both_card_styles() {
+        for card_style in [CardStyle::Horizontal, CardStyle::Portrait] {
+            let c = config::Config { width: 1024, height: 500, enable_shelf: false, card_style, ..Default::default() };
+            assert_eq!(budgeted_card_scale(&c, 192, 1.60), Some(1.01));
+            assert_eq!(budgeted_card_scale(&c, 192, 0.90), Some(0.90));
+            assert_eq!(budgeted_card_scale(&c, 0, 1.60), None);
         }
     }
 
