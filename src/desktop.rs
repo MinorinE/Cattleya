@@ -73,12 +73,16 @@ pub(crate) fn parse_hotkey(spec: &str) -> Option<Hotkey> {
     Some(Hotkey { modifiers, key })
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum Shortcut { Toggle, PlayPause, Open(ActiveModule) }
+
+type HotkeyBinding = Option<(Shortcut, u32)>;
+// Up to four existing chords plus four new chords staged before Apply commits.
+const HOTKEY_SLOTS: usize = 8;
 
 thread_local! {
     // Store only successful registrations, including the chord for queued WM_HOTKEYs.
-    static REGISTERED: Cell<[Option<(Shortcut, u32)>; 4]> = const { Cell::new([None; 4]) };
+    static REGISTERED: Cell<[HotkeyBinding; HOTKEY_SLOTS]> = const { Cell::new([None; HOTKEY_SLOTS]) };
     static HIDDEN_BY_TOGGLE: Cell<bool> = const { Cell::new(false) };
 }
 
@@ -97,31 +101,90 @@ fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     Some((flags, u32::from(chord.key.0)))
 }
 
-pub(crate) unsafe fn sync_hotkeys(hwnd: HWND, config: Option<&config::Config>) {
-    // Release the entire old set first so two actions can exchange shortcuts.
-    for (id, binding) in REGISTERED.take().into_iter().enumerate() {
-        if binding.is_some() { warn("unregister hotkey", UnregisterHotKey(hwnd, id as i32)); }
-    }
-    let Some(c) = config else { return };
+fn requested_hotkeys(config: Option<&config::Config>) -> Result<[HotkeyBinding; 4]> {
+    let mut requested = [None; 4];
+    let Some(c) = config else { return Ok(requested); };
     let bindings = [
-        (Shortcut::Toggle, &c.hotkey_toggle),
-        (Shortcut::PlayPause, &c.hotkey_play_pause),
-        (Shortcut::Open(ActiveModule::Todo), &c.hotkey_todo),
-        (Shortcut::Open(ActiveModule::Clipboard), &c.hotkey_clipboard),
+        (Shortcut::Toggle, "Toggle", &c.hotkey_toggle),
+        (Shortcut::PlayPause, "Play-Pause", &c.hotkey_play_pause),
+        (Shortcut::Open(ActiveModule::Todo), "Todo", &c.hotkey_todo),
+        (Shortcut::Open(ActiveModule::Clipboard), "Clips", &c.hotkey_clipboard),
     ];
-    let mut registered = [None; 4];
-    for (id, (action, spec)) in bindings.into_iter().enumerate() {
-        if matches!(action, Shortcut::Open(module) if !module.enabled(c)) { continue; }
-        let Some((flags, key)) = global_chord(spec) else { continue };
-        if RegisterHotKey(hwnd, id as i32, flags | MOD_NOREPEAT, key).is_ok() {
-            registered[id] = Some((action, (key << 16) | flags.0));
+    let mut seen = [None; 4];
+    for (index, (action, name, spec)) in bindings.into_iter().enumerate() {
+        if spec.is_empty() { continue; }
+        let Some((flags, key)) = global_chord(spec) else {
+            return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("{name}: invalid shortcut {spec}")));
+        };
+        let chord = (key << 16) | flags.0;
+        if seen.contains(&Some(chord)) {
+            return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG,
+                format!("{name}: shortcut {spec} is assigned more than once")));
+        }
+        seen[index] = Some(chord);
+        if !matches!(action, Shortcut::Open(module) if !module.enabled(c)) {
+            requested[index] = Some((action, chord));
         }
     }
-    REGISTERED.set(registered);
-    // A cleared or conflicting toggle must not strand a hidden floating card.
-    if registered[0].is_none() && HIDDEN_BY_TOGGLE.replace(false) {
-        warn("restore card", sync_fullscreen(hwnd));
+    Ok(requested)
+}
+
+pub(crate) struct HotkeyChange {
+    hwnd: HWND,
+    next: [HotkeyBinding; HOTKEY_SLOTS],
+    added: u8,
+}
+
+impl HotkeyChange {
+    pub(crate) unsafe fn commit(mut self) {
+        let old = REGISTERED.replace(self.next);
+        self.added = 0;
+        for (id, previous) in old.into_iter().enumerate() {
+            if previous.is_some() && self.next[id].is_none() {
+                warn("unregister old hotkey", UnregisterHotKey(self.hwnd, id as i32));
+            }
+        }
+        let has_toggle = self.next.iter().flatten().any(|(action, _)| matches!(action, Shortcut::Toggle));
+        if !has_toggle && HIDDEN_BY_TOGGLE.replace(false) {
+            warn("restore card", sync_fullscreen(self.hwnd));
+        }
     }
+}
+
+impl Drop for HotkeyChange {
+    fn drop(&mut self) {
+        for id in 0..HOTKEY_SLOTS {
+            if self.added & (1 << id) != 0 {
+                unsafe { warn("discard new hotkey", UnregisterHotKey(self.hwnd, id as i32)); }
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>) -> Result<HotkeyChange> {
+    let old = REGISTERED.get();
+    let mut change = HotkeyChange { hwnd, next: [None; HOTKEY_SLOTS], added: 0 };
+    for (action, chord) in requested_hotkeys(config)?.into_iter().flatten() {
+        // Keep previously registered chords reserved, even when two actions swap.
+        if let Some(id) = old.iter().position(|v| v.is_some_and(|(_, key)| key == chord)) {
+            change.next[id] = Some((action, chord));
+        } else {
+            let Some(id) = (0..HOTKEY_SLOTS).find(|&i| old[i].is_none() && change.next[i].is_none()) else {
+                return Err(Error::from(windows::Win32::Foundation::E_FAIL));
+            };
+            let flags = HOT_KEY_MODIFIERS(chord & 0xffff);
+            RegisterHotKey(hwnd, id as i32, flags | MOD_NOREPEAT, chord >> 16)
+                .map_err(|err| Error::new(err.code(), format!("{action:?}: cannot register shortcut ({err})")))?;
+            change.added |= 1 << id;
+            change.next[id] = Some((action, chord));
+        }
+    }
+    Ok(change)
+}
+
+pub(crate) unsafe fn sync_hotkeys(hwnd: HWND, config: Option<&config::Config>) -> Result<()> {
+    prepare_hotkeys(hwnd, config)?.commit();
+    Ok(())
 }
 
 pub(crate) unsafe fn on_hotkey(hwnd: HWND, id: usize, chord: LPARAM) -> Result<()> {
@@ -226,6 +289,16 @@ mod hotkey_tests {
         for bad in ["", "X", "Alt+Alt+C", "Win+F13", "Ctrl++P"] {
             assert_eq!(global_chord(bad), None);
         }
+    }
+
+    #[test]
+    fn settings_reject_duplicate_chords_independent_of_modifier_order() {
+        let mut c = config::Config { hotkey_toggle: "Ctrl+Alt+P".into(),
+            hotkey_play_pause: "alt+CTRL+p".into(), ..Default::default() };
+        assert!(requested_hotkeys(Some(&c)).is_err());
+        c.hotkey_play_pause = "Ctrl+Alt+Q".into();
+        let Ok(requested) = requested_hotkeys(Some(&c)) else { panic!("distinct chords rejected"); };
+        assert_eq!(requested.into_iter().flatten().count(), 2);
     }
 
     #[test]

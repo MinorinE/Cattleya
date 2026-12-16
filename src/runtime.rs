@@ -163,7 +163,7 @@ pub(super) fn stop_lyrics() {
 // even pinned entries before unregistering, including on unregistration failure.
 pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
     // Global bindings, like module permissions, change on startup, Apply or reload only.
-    crate::desktop::sync_hotkeys(hwnd, Some(c));
+    warn("register hotkeys", crate::desktop::sync_hotkeys(hwnd, Some(c)));
     // Preview isolates module permissions. Enabling lyrics can therefore
     // change the folded Strip for the first time only on Apply.
     let resize_strip = CONFIG.with(|slot| {

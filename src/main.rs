@@ -641,7 +641,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         }
         WM_CLOSE => (),
         WM_DESTROY => {
-            desktop::sync_hotkeys(hwnd, None);
+            warn("remove hotkeys", desktop::sync_hotkeys(hwnd, None));
             stop_notifications();
             inline_edit::shutdown();
             stop_lyrics();
