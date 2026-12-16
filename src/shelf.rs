@@ -34,15 +34,14 @@ impl Item {
 
     fn text(words: impl Iterator<Item = u16>) -> Option<Self> {
         let mut text = String::new();
-        let mut chars = char::decode_utf16(words);
-        while text.len() < MAX_BYTES {
-            // A short, unterminated medium is malformed. At the limit the
-            // rest of the medium never has to be scanned or allocated.
-            let ch = chars.next()?.ok()?;
-            if ch == '\0' || text.len() + ch.len_utf8() > MAX_BYTES { break; }
+        for ch in char::decode_utf16(words) {
+            let ch = ch.ok()?;
+            if ch == '\0' { return (!text.trim().is_empty()).then_some(Self::Text(text)); }
+            // Reject rather than mark an incomplete copy as successful.
+            if text.len() + ch.len_utf8() > MAX_BYTES { return None; }
             text.push(ch);
         }
-        (!text.trim().is_empty()).then_some(Self::Text(text))
+        None
     }
 
     // Keep Windows paths lossless, including non-Unicode filenames.
@@ -102,13 +101,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn truncate_on_scalar_boundaries_preserve_spaces_and_stop_at_nul() {
-        for (prefix, tail, keep) in [(MAX_BYTES - 3, "🎶", ""), (MAX_BYTES - 4, "🎶z", "🎶"),
-            (MAX_BYTES - 2, "中文", ""), (MAX_BYTES, "!", "")] {
+    fn reject_oversized_text_preserve_spaces_and_require_nul() {
+        for (prefix, tail) in [(MAX_BYTES - 3, "🎶"), (MAX_BYTES - 4, "🎶z"),
+            (MAX_BYTES - 2, "中文"), (MAX_BYTES, "!")] {
             let start = "x".repeat(prefix);
-            let Some(Item::Text(text)) = Item::text(format!("{start}{tail}\0").encode_utf16()) else { panic!("text") };
-            assert_eq!(text, start + keep);
+            assert!(Item::text(format!("{start}{tail}\0").encode_utf16()).is_none());
         }
+        let exact = format!("{}🎶", "x".repeat(MAX_BYTES - 4));
+        assert!(matches!(Item::text(exact.encode_utf16().chain([0])), Some(Item::Text(s)) if s == exact));
+        assert!(Item::text(exact.encode_utf16()).is_none());
         assert!(matches!(Item::text("  a\n\0b".encode_utf16()), Some(Item::Text(s)) if s == "  a\n"));
         assert!(Item::text(" \n\0".encode_utf16()).is_none());
         assert!(Item::text("unterminated".encode_utf16()).is_none());

@@ -10,8 +10,8 @@ use windows::{core::{imp::RefCount, Interface, IUnknown, IUnknown_Vtbl, GUID, HR
     System::{Com::{IDataObject, IDataObject_Vtbl, DATADIR_GET, DVASPECT_CONTENT, FORMATETC,
         STGMEDIUM, STGMEDIUM_0, TYMED_HGLOBAL}, Ole::{DoDragDrop, IDropSource, IDropSource_Vtbl,
         IDropTarget, IDropTarget_Vtbl, ReleaseStgMedium, CF_HDROP, CF_UNICODETEXT, DROPEFFECT,
-        DROPEFFECT_COPY, DROPEFFECT_NONE}, SystemServices::{MK_LBUTTON, MODIFIERKEYS_FLAGS}},
-    UI::{Input::KeyboardAndMouse::{GetKeyState, VK_CONTROL}, Shell::{DragQueryFileW, SHCreateStdEnumFmtEtc, DROPFILES, HDROP}},
+        DROPEFFECT_COPY, DROPEFFECT_NONE}, SystemServices::{MK_CONTROL, MK_LBUTTON, MODIFIERKEYS_FLAGS}},
+    UI::Shell::{DragQueryFileW, SHCreateStdEnumFmtEtc, DROPFILES, HDROP},
 }};
 
 type Raw = *mut c_void;
@@ -278,29 +278,34 @@ unsafe extern "system" fn advisories(_: Raw, out: *mut Raw) -> HRESULT {
     OLE_E_ADVISENOTSUPPORTED
 }
 
-unsafe extern "system" fn continue_drag(_: Raw, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
-    if escape.as_bool() { DRAGDROP_S_CANCEL }
-    else if keys.0 & MK_LBUTTON.0 == 0 { DRAGDROP_S_DROP }
-    else { S_OK }
+type Source = Object<IDropSource, Rc<Cell<bool>>>;
+
+unsafe extern "system" fn continue_drag(this: Raw, escape: BOOL, keys: MODIFIERKEYS_FLAGS) -> HRESULT {
+    if escape.as_bool() { return DRAGDROP_S_CANCEL; }
+    if keys.0 & MK_LBUTTON.0 != 0 { return S_OK; }
+    // Latch the modifier before the receiving app gets control.
+    (*this.cast::<Source>()).state.set(keys.0 & MK_CONTROL.0 != 0);
+    DRAGDROP_S_DROP
 }
 unsafe extern "system" fn feedback(_: Raw, _: DROPEFFECT) -> HRESULT { DRAGDROP_S_USEDEFAULTCURSORS }
 
-fn consume(status: HRESULT, effect: DROPEFFECT, control: i16) -> bool {
-    status == DRAGDROP_S_DROP && effect != DROPEFFECT_NONE && control >= 0
+static SOURCE_TABLE: IDropSource_Vtbl = IDropSource_Vtbl {
+    base__: Source::BASE, QueryContinueDrag: continue_drag, GiveFeedback: feedback,
+};
+
+fn consume(status: HRESULT, effect: DROPEFFECT, keep: bool) -> bool {
+    status == DRAGDROP_S_DROP && effect == DROPEFFECT_COPY && !keep
 }
 
 pub(crate) unsafe fn drag(hwnd: HWND, row: &Row) {
-    type Source = Object<IDropSource, ()>;
-    static TABLE: IDropSource_Vtbl = IDropSource_Vtbl {
-        base__: Source::BASE, QueryContinueDrag: continue_drag, GiveFeedback: feedback,
-    };
     if OUTGOING.replace(true) { return; }
     let data = Data::new(&row.item).object();
-    let source = Source::create(&TABLE, ());
+    let keep = Rc::new(Cell::new(false));
+    let source = Source::create(&SOURCE_TABLE, keep.clone());
     let mut effect = DROPEFFECT_NONE;
     let done = frame::modal(hwnd, || {
         let status = DoDragDrop(&data, &source, DROPEFFECT_COPY, &mut effect);
-        consume(status, effect, GetKeyState(i32::from(VK_CONTROL.0)))
+        consume(status, effect, keep.get())
     });
     OUTGOING.set(false);
     if done && super::remove(row.id) && interaction::MODULE.get() == crate::ActiveModule::Shelf {
@@ -315,19 +320,25 @@ mod tests {
 
     #[test]
     fn only_an_accepted_drop_without_ctrl_consumes_the_source() {
-        for (hr, effect, key, removed) in [
-            (DRAGDROP_S_DROP, DROPEFFECT_COPY, 0, true),
-            (DRAGDROP_S_DROP, DROPEFFECT_COPY, 1, true),
-            (DRAGDROP_S_DROP, DROPEFFECT_COPY, i16::MIN, false),
-            (DRAGDROP_S_DROP, DROPEFFECT_NONE, 0, false),
-            (DRAGDROP_S_CANCEL, DROPEFFECT_COPY, 0, false),
-            (S_OK, DROPEFFECT_COPY, 0, false),
-            (E_FAIL, DROPEFFECT_COPY, 0, false),
-        ] { assert_eq!(consume(hr, effect, key), removed); }
+        for (hr, effect, keep, removed) in [
+            (DRAGDROP_S_DROP, DROPEFFECT_COPY, false, true),
+            (DRAGDROP_S_DROP, DROPEFFECT_COPY, true, false),
+            (DRAGDROP_S_DROP, DROPEFFECT_NONE, false, false),
+            (DRAGDROP_S_CANCEL, DROPEFFECT_COPY, false, false),
+            (S_OK, DROPEFFECT_COPY, false, false),
+            (E_FAIL, DROPEFFECT_COPY, false, false),
+        ] { assert_eq!(consume(hr, effect, keep), removed); }
         unsafe {
-            assert_eq!(continue_drag(ptr::null_mut(), true.into(), MK_LBUTTON), DRAGDROP_S_CANCEL);
-            assert_eq!(continue_drag(ptr::null_mut(), false.into(), MK_LBUTTON), S_OK);
-            assert_eq!(continue_drag(ptr::null_mut(), false.into(), Default::default()), DRAGDROP_S_DROP);
+            let keep = Rc::new(Cell::new(false));
+            let source = Source::create(&SOURCE_TABLE, keep.clone());
+            let raw = source.as_raw();
+            assert_eq!(continue_drag(raw, true.into(), MK_LBUTTON), DRAGDROP_S_CANCEL);
+            assert_eq!(continue_drag(raw, false.into(), MK_LBUTTON | MK_CONTROL), S_OK);
+            assert!(!keep.get());
+            assert_eq!(continue_drag(raw, false.into(), MK_CONTROL), DRAGDROP_S_DROP);
+            assert!(!consume(DRAGDROP_S_DROP, DROPEFFECT_COPY, keep.get()));
+            assert_eq!(continue_drag(raw, false.into(), Default::default()), DRAGDROP_S_DROP);
+            assert!(consume(DRAGDROP_S_DROP, DROPEFFECT_COPY, keep.get()));
         }
     }
 
