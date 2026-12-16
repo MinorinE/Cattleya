@@ -757,7 +757,7 @@ fn norm_title(s: &str) -> String {
 }
 
 fn artist_matches(candidate: &str, expected: &str) -> bool {
-    let norm = |s: &str| s.trim().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let (c, e) = (norm(candidate), norm(expected));
     if c == e { return true; }
     fn first(s: &str) -> &str { s.split(['/', ',', '&', '、']).next().map(str::trim).unwrap_or(s) }
