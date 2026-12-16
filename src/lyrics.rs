@@ -252,7 +252,10 @@ impl Track {
         let artist = m.artist.trim();
         // Never forward a player URL or a filesystem path as track metadata.
         if [title, artist].iter().any(|s| s.is_empty() || s.len() > 512
-            || s.contains("://") || s.contains('\\') || s.chars().any(char::is_control))
+            || s.contains("://") || s.contains('\\') || s.starts_with("//")
+            || s.get(..5).is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+            || s.as_bytes().get(..3).is_some_and(|p| p[0].is_ascii_alphabetic() && p[1] == b':' && p[2] == b'/')
+            || s.chars().any(char::is_control))
         {
             return None;
         }
@@ -267,11 +270,12 @@ impl Track {
     }
 
     fn cache_path(&self) -> Option<std::path::PathBuf> {
-        // Stable file names without trusting any part of the metadata as a path.
+        // The previous LRCLIB matcher could persist a different recording.
+        // Its files have no provenance; do not read them or delete them here.
         let bytes = self.title.bytes().chain([0]).chain(self.artist.bytes())
             .chain([0]).chain(self.seconds.to_le_bytes());
         let hash = bytes.fold(0xcbf29ce484222325u64, |h, b| (h ^ b as u64).wrapping_mul(0x100000001b3));
-        Some(config::app_data_dir().ok()?.join("lyrics").join(format!("{hash:016x}.lrc")))
+        Some(config::app_data_dir().ok()?.join("lyrics").join(format!("lrclib-v2-{hash:016x}.lrc")))
     }
 }
 
@@ -299,12 +303,9 @@ impl Lyrics {
         }
         let media = media.filter(|m| m.advancing());
         let selected = media.and_then(Track::from_media);
-        if let (Some(old), Some(new)) = (&self.selected, &selected) {
-            if old.same_song(new) {
-                self.track_id = media.map(|m| m.track_id);
-                return;
-            }
-            self.clear_and_shrink();
+        if self.selected.as_ref().zip(selected.as_ref()).is_some_and(|(old, new)| old.same_song(new)) {
+            self.track_id = media.map(|m| m.track_id);
+            return;
         }
         self.track_id = media.map(|m| m.track_id);
         if self.selected.is_none() && selected.is_none() { return; }
@@ -502,8 +503,16 @@ impl Mailbox {
                 Err(Miss::Temporary) => "temporary_failure",
             };
             state.ready = Some(Entry { track, result, stored: Instant::now() });
-            unsafe {
-                let _ = PostMessageW(HWND(target as *mut c_void), WM_LYRICS_READY, WPARAM(0), LPARAM(0));
+            // Retry a full UI message queue without posting stale generations.
+            for attempt in 0..3 {
+                if state.stopped || generation != state.generation || state.ready.is_none() { break; }
+                if unsafe { PostMessageW(HWND(target as *mut c_void), WM_LYRICS_READY, WPARAM(0), LPARAM(0)) }.is_ok() {
+                    break;
+                }
+                if attempt < 2 {
+                    state = self.wake.wait_timeout(state, Duration::from_millis(100))
+                        .unwrap_or_else(|e| e.into_inner()).0;
+                }
             }
             drop(state);
             crate::log(format_args!("lyrics: {category}"));
@@ -657,11 +666,11 @@ fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> 
         if !current() { return Err(Miss::Temporary); }
         let body = download("lrclib.net", &path_and_query, throttle, &current).ok_or(Miss::Temporary)?;
         if !current() { return Err(Miss::Temporary); }
-        if let Some((text, lines)) = response(&body, track)? {
-            if let Some(path) = &path {
-                if current() { let _ = config::write_atomic(path, &text, true); }
+        if let Some(found) = response(&body, track)? {
+            if let Some(path) = path.as_ref().filter(|_| found.exact && current()) {
+                let _ = config::write_atomic(path, &found.raw, true);
             }
-            return Ok(lines);
+            return Ok(found.lines);
         }
         if path_and_query.starts_with("/api/get?") {
             std::thread::sleep(Duration::from_millis(230));
@@ -685,9 +694,12 @@ fn encode(s: &str) -> String {
     out
 }
 
+#[derive(Debug, PartialEq)]
+struct LrcMatch { raw: String, lines: Lines, exact: bool }
+
 // LRCLIB v1 returns a flat record (/get) or an array of those records (/search).
 // Parse quoted fields, not substring matches inside plainLyrics or YAML.
-fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> {
+fn response(body: &str, track: &Track) -> Result<Option<LrcMatch>, Miss> {
     use Miss::Temporary;
     let mut src = body.trim();
     let array = src.starts_with('[');
@@ -697,6 +709,10 @@ fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> 
     }
     let mut best = None;
     let mut closest = f64::INFINITY;
+    let expected_title = track.title.to_lowercase();
+    let expected_artist = track.artist.to_lowercase();
+    let normalized_title = normalize_title(&expected_title);
+    let normalized_artist = normalize_artist(&expected_artist);
     loop {
         src = src.strip_prefix('{').ok_or(Temporary)?.trim_start();
         let (mut name, mut artist, mut duration, mut lrc) = (None, None, None, None);
@@ -730,15 +746,15 @@ fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> 
         if let (Some(title), Some(artist), Some(duration), Some(lrc)) = (name, artist, duration, lrc) {
             let delta = (duration - track.seconds as f64).abs();
             if delta <= 4.0 {
-                let exact = title.trim().to_lowercase() == track.title.to_lowercase()
-                    && artist.trim().to_lowercase() == track.artist.to_lowercase();
-                let relaxed = !exact
-                    && norm_title(&title) == norm_title(&track.title)
-                    && artist_matches(&artist, &track.artist);
+                let title = title.trim().to_lowercase();
+                let artist = artist.trim().to_lowercase();
+                let exact = title == expected_title && artist == expected_artist;
+                let equivalent = !exact && normalize_title(&title) == normalized_title
+                    && normalize_artist(&artist) == normalized_artist;
                 let score = delta + if exact { 0.0 } else { 10.0 };
-                if (exact || relaxed) && score < closest {
+                if (exact || equivalent) && score < closest {
                     if let Some(lines) = parse_lrc(&lrc) {
-                        best = Some((lrc, lines));
+                        best = Some(LrcMatch { raw: lrc, lines, exact });
                         closest = score;
                     }
                 }
@@ -750,18 +766,15 @@ fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> 
     }
 }
 
-fn norm_title(s: &str) -> String {
-    let trimmed = s.trim();
-    let base = trimmed.find(['(', '（']).map(|i| trimmed[..i].trim()).filter(|p| !p.is_empty()).unwrap_or(trimmed);
-    base.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+fn normalize_title(s: &str) -> String {
+    s.replace('（', "(").replace('）', ")").split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
-fn artist_matches(candidate: &str, expected: &str) -> bool {
-    let norm = |s: &str| s.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
-    let (c, e) = (norm(candidate), norm(expected));
-    if c == e { return true; }
-    fn first(s: &str) -> &str { s.split(['/', ',', '&', '、']).next().map(str::trim).unwrap_or(s) }
-    !first(&c).is_empty() && first(&c) == first(&e)
+fn normalize_artist(s: &str) -> String {
+    // Only normalize explicit list separators, preserving every artist and
+    // literal slashes in names such as AC/DC.
+    let collapsed = s.split_whitespace().collect::<Vec<_>>().join(" ");
+    collapsed.replace('、', " / ").split(" / ").map(str::trim).collect::<Vec<_>>().join(" / ")
 }
 
 fn string<'a>(src: &mut &'a str) -> Option<String> {
@@ -1104,14 +1117,34 @@ mod tests {
             {"artistName":"B","trackName":"A \u661f","duration":118.1,"lyricsfile":"\"syncedLyrics\": }",
               "syncedLyrics":"[00:01.12]A\uD83D\uDE00\n[00:01.12]\u4e2d"}
         ]"#;
-        let Ok(Some((_, lines))) = response(data, &track) else { panic!("expected matching record") };
-        assert_eq!(lines[0].text.as_ref(), "A😀");
-        assert_eq!(lines[0].translation.as_deref(), Some("中"));
+        let Ok(Some(found)) = response(data, &track) else { panic!("expected matching record") };
+        assert!(found.exact);
+        assert_eq!(found.lines[0].text.as_ref(), "A😀");
+        assert_eq!(found.lines[0].translation.as_deref(), Some("中"));
         assert_eq!(response(&data.replace("118.1", "140").replace("119", "112"), &track), Ok(None));
-        let relaxed = r#"[{"artistName":"B / Guest","trackName":"A 星 (Live)","duration":121,"syncedLyrics":"[00:01.00]live"}]"#;
-        assert!(matches!(response(relaxed, &track), Ok(Some((_, l))) if l[0].text.as_ref() == "live"));
         assert_eq!(response(r#"{"syncedLyrics":"\ud800"}"#, &track), Err(Miss::Temporary));
         assert_eq!(encode("A +&星"), "A%20%2B%26%E6%98%9F");
+    }
+
+    #[test]
+    fn lrclib_preserves_versions_and_all_artist_names() {
+        let track = Track { title: "Suite (I) Dawn".into(), artist: "A / B".into(), ..test_track() };
+        let record = |title, artist| format!(
+            r#"{{"artistName":"{artist}","trackName":"{title}","duration":118,"syncedLyrics":"[00:01.00]example"}}"#
+        );
+        for candidate in [
+            record("Suite (II) Night", "A / B"),
+            record("Suite (I) Dawn", "A / C"),
+            record("Suite (I) Dawn", "A"),
+            record("Suite", "A / B"),
+        ] {
+            assert_eq!(response(&candidate, &track), Ok(None));
+        }
+        let normalized = record("Suite （I）  Dawn", "A、B");
+        assert!(matches!(response(&normalized, &track), Ok(Some(m)) if !m.exact));
+        let exact = record("Suite (I) Dawn", "A / B").replace("118", "121");
+        assert!(matches!(response(&format!("[{normalized},{exact}]"), &track), Ok(Some(m)) if m.exact));
+        assert_ne!(normalize_artist("ac/dc"), normalize_artist("ac / dc"));
     }
 
     #[test]
@@ -1121,8 +1154,13 @@ mod tests {
         m.track_id += 1;
         assert!(Track::from_media(&m).is_none());
         m.track_id -= 1;
-        m.title = "https://localhost/secret".into();
-        assert!(Track::from_media(&m).is_none());
+        for path in ["https://localhost/example", "C:/Music/track.mp3", "//media/music/track.mp3", "FILE:/track.mp3"] {
+            m.title = path.into();
+            assert!(Track::from_media(&m).is_none());
+        }
+        m.title = "Song".into();
+        m.artist = "AC/DC".into();
+        assert!(Track::from_media(&m).is_some());
         m.timeline = None;
         assert!(Track::from_media(&m).is_none());
     }
@@ -1163,6 +1201,32 @@ mod tests {
         assert_eq!(engine.cache.capacity(), 0);
         let state = worker.lock();
         assert!(state.pending.is_none() && state.ready.is_none() && state.stopped);
+    }
+
+    #[test]
+    fn switching_tracks_reuses_worker_and_recent_cache() {
+        let worker = Arc::new(Mailbox::default());
+        let mut engine = Lyrics::default();
+        engine.worker = Some(worker.clone());
+        let mut song = test_media();
+        let first = song.clone();
+        engine.sync(HWND::default(), Some(&song));
+        let entry = Entry { track: test_track(), result: Err(Miss::NoMatch), stored: Instant::now() };
+        {
+            let mut st = worker.lock();
+            st.pending = None;
+            st.ready = Some(entry);
+        }
+        assert!(engine.take_ready());
+        let generation = worker.lock().generation;
+        song.title = "Other song".into();
+        engine.sync(HWND::default(), Some(&song));
+        assert!(engine.worker.as_ref().is_some_and(|w| Arc::ptr_eq(w, &worker)));
+        assert!(!worker.current(generation));
+        assert_eq!(worker.lock().pending.as_ref().map(|p| p.1.title.as_str()), Some("Other song"));
+        engine.sync(HWND::default(), Some(&first));
+        assert_eq!(engine.result, Some(Err(Miss::NoMatch)));
+        assert!(worker.lock().pending.is_none());
     }
 
     #[test]
