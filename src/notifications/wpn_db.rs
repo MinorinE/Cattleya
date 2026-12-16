@@ -38,6 +38,7 @@ use windows::{
 };
 
 const PROBE_INTERVAL: Duration = Duration::from_millis(1500);
+const RETRY_INTERVAL: Duration = Duration::from_secs(5);
 const DB: &str = "wpndatabase.db";
 const WAL: &str = "wpndatabase.db-wal";
 const SHM: &str = "wpndatabase.db-shm";
@@ -163,20 +164,21 @@ enum Probe {
     #[default]
     Initial,
     Settled(Fingerprint),
-    Retry(Fingerprint),
+    Retry(Fingerprint, Instant),
 }
 
 impl Probe {
-    fn needs_read(&self, current: &Fingerprint) -> bool {
-        !matches!(self, Self::Settled(previous) if previous == current)
+    fn needs_read(&self, current: &Fingerprint, now: Instant) -> bool {
+        match self {
+            Self::Initial => true,
+            Self::Settled(previous) => previous != current,
+            Self::Retry(previous, retry_at) => previous != current || now >= *retry_at,
+        }
     }
 
-    fn finish(&mut self, current: Fingerprint, transient: bool) {
-        *self = if transient && !matches!(self, Self::Retry(prior) if *prior == current) {
-            Self::Retry(current)
-        } else {
-            Self::Settled(current)
-        };
+    fn finish(&mut self, current: Fingerprint, transient: bool, now: Instant) {
+        *self = if transient { Self::Retry(current, now + RETRY_INTERVAL) }
+            else { Self::Settled(current) };
     }
 }
 
@@ -189,7 +191,7 @@ fn monitor(dir: &Path, stop: &Event, show: bool, post: impl Fn(Update)) -> ReadR
     loop {
         if wait(stop, None, 0) == Wake::Stop { return Ok(()); }
         let result = match probe_files(dir) {
-            Ok(before) if dirty || probe.needs_read(&before) => {
+            Ok(before) if dirty || probe.needs_read(&before, Instant::now()) => {
                 let sql = Sqlite::load().ok_or("系统 SQLite 不可用")?;
                 let mut rows = sql.read(dir, before.file, &mut base, show);
                 for _ in 0..2 {
@@ -197,7 +199,7 @@ fn monitor(dir: &Path, stop: &Event, show: bool, post: impl Fn(Update)) -> ReadR
                     if wait(stop, None, 40) == Wake::Stop { return Ok(()); }
                     rows = sql.read(dir, before.file, &mut base, show);
                 }
-                probe.finish(before, matches!(rows, Err(BUSY | UNAVAILABLE)));
+                probe.finish(before, matches!(rows, Err(BUSY | UNAVAILABLE)), Instant::now());
                 Some(rows)
             }
             Ok(_) => None,
@@ -603,6 +605,24 @@ mod tests {
         let mut code = unsafe { (sql.step)(stmt.0) };
         while code == 100 { code = unsafe { (sql.step)(stmt.0) }; }
         assert_eq!(code, 101);
+    }
+
+    #[test]
+    fn transient_failures_retry_even_if_file_headers_do_not_change() {
+        let now = Instant::now();
+        let fp = Fingerprint { file: (1, 2, 3), db: [0; 100], wal: None, shm: None };
+        let changed = Fingerprint { file: (1, 2, 4), ..fp };
+        let mut probe = Probe::default();
+        assert!(probe.needs_read(&fp, now));
+        for n in 0..3 {
+            let attempt = now + RETRY_INTERVAL * n;
+            probe.finish(fp, true, attempt);
+            assert!(!probe.needs_read(&fp, attempt));
+            assert!(probe.needs_read(&changed, attempt));
+            assert!(probe.needs_read(&fp, attempt + RETRY_INTERVAL));
+        }
+        probe.finish(fp, false, now + RETRY_INTERVAL * 3);
+        assert!(!probe.needs_read(&fp, now + RETRY_INTERVAL * 4));
     }
 
     #[test]

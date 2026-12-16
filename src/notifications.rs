@@ -243,10 +243,7 @@ impl Notifications {
             }
             Event::Shell { hook, source, flash } => {
                 if !self.hook.as_ref().is_some_and(|h| h.window == hook) { return false; }
-                if !flash {
-                    self.forget_window(source.0 as isize);
-                    return false;
-                }
+                if !flash { return self.forget_window(source.0 as isize); }
                 let Some(key) = Window::identify(source) else { return false; };
                 if unsafe { GetForegroundWindow() } == source || self.repeated(key, Instant::now()) {
                     return false;
@@ -281,15 +278,16 @@ impl Notifications {
         false
     }
 
-    fn forget_window(&mut self, handle: isize) {
+    fn forget_window(&mut self, handle: isize) -> bool {
         self.recent.retain(|(k, _)| k.handle != handle);
         let lost = |r: &Entry| matches!(&r.target, Some(Target::Flash(w)) if w.handle == handle);
-        if !self.snapshot.rows.iter().any(lost) { return; }
+        if !self.snapshot.rows.iter().any(lost) { return false; }
         let snapshot = Rc::make_mut(&mut self.snapshot);
         for row in &mut snapshot.rows {
             if lost(row) { row.target = None; }
         }
         snapshot.revision = snapshot.revision.wrapping_add(1);
+        true
     }
 
     fn push(&mut self, app: String, body: Option<String>, target: Option<Target>) {
@@ -381,7 +379,10 @@ mod tests {
         n.repeated(key(1), now);
         n.push("chat".into(), None, Some(Target::Flash(key(1))));
         n.push("chat".into(), None, Some(Target::Flash(key(2))));
-        n.forget_window(1);
+        let revision = n.snapshot.revision;
+        assert!(n.forget_window(1));
+        assert_eq!(n.snapshot.revision, revision + 1);
+        assert!(!n.forget_window(1));
         assert_eq!(n.snapshot.rows[0].target, Some(Target::Flash(key(2))));
         assert_eq!(n.snapshot.rows[1].target, None);
         assert!(!n.repeated(key(1), now));
