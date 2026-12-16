@@ -240,7 +240,7 @@ impl Cache {
             } else if g.deep { surf.fill_rounded_rect(row.tile, 11.0 * s, t.fg, 0.052 * background); }
             let mark = row.mark;
             let radius = (mark.right - mark.left) * 0.5;
-            if let Some(icon) = entry.target.as_ref().and_then(|key| self.notification_icons.image(key)) {
+            if let Some(icon) = entry.target.as_ref().and_then(|key| self.notification_icons.value(key)) {
                 surf.blit_cover(icon, mark, radius * 0.4, 1.0);
             } else {
                 let (initial, color) = app_mark(&entry.app);

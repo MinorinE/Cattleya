@@ -320,8 +320,9 @@ pub(super) unsafe fn draw_list(
             surf.fill_rounded_rect(g.footer, 10. * s, tokens.ac, background * if hot(ShelfClear) { 0.2 } else { 0.1 });
             label(surf, "清空", g.footer, 12., true, tokens.ac, 1.)?;
         }
+        if crate::shelf::take_icon_invalidation() { icons.clear(); }
         icons.prepare(g.rows.iter().filter_map(|row| match &view.shelf[row.index].item {
-            Item::File { path, .. } => Some(path), _ => None,
+            Item::File(path) => Some(path), _ => None,
         }));
     } else if g.deep && g.todo && view.save_failed {
         let area = RectF { left: g.list.left, right: g.list.right, ..g.footer };
@@ -382,13 +383,18 @@ pub(super) unsafe fn draw_list(
             if g.shelf {
                 let mark = rect(text.left, y - 10. * s, text.left + 20. * s, y + 10. * s);
                 let (title, subtitle, symbol) = match &view.shelf[i].item {
-                    Item::File { path, directory } => {
+                    Item::File(path) => {
                         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
-                        let kind = if *directory { "文件夹" } else { "文件" };
-                        let symbol = if let Some(icon) = icons.image(path) {
+                        let info = icons.value(path);
+                        let (kind, mut symbol) = match info.map(|value| value.directory) {
+                            Some(true) => ("文件夹", "目"),
+                            Some(false) => ("文件", "文"),
+                            None => ("路径", "文"),
+                        };
+                        if let Some(icon) = info.and_then(|value| value.image.as_ref()) {
                             surf.blit_cover(icon, mark, 0., 1.);
-                            ""
-                        } else if *directory { "目" } else { "文" };
+                            symbol = "";
+                        }
                         (preview(&name), kind, symbol)
                     }
                     Item::Text(text) => match domain(text) {

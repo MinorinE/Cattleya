@@ -2,7 +2,7 @@
 mod ole;
 pub(crate) use ole::{drag, target, OUTGOING, REGISTERED};
 
-use std::{cell::RefCell, os::windows::ffi::OsStrExt, path::PathBuf, rc::Rc};
+use std::{cell::{Cell, RefCell}, os::windows::ffi::OsStrExt, path::PathBuf, rc::Rc};
 
 const LIMIT: usize = 30;
 const MAX_BYTES: usize = 64 * 1024;
@@ -15,18 +15,19 @@ pub(crate) struct Row {
 
 #[derive(Clone)]
 pub(crate) enum Item {
-    File { path: PathBuf, directory: bool },
+    File(PathBuf),
     Text(String),
 }
 
 thread_local! {
     pub(crate) static ROWS: RefCell<Rc<Vec<Row>>> = RefCell::default();
+    static ICONS_INVALID: Cell<bool> = const { Cell::new(false) };
 }
 
 impl Item {
     fn same(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::File { path: a, .. }, Self::File { path: b, .. }) => a == b,
+            (Self::File(a), Self::File(b)) => a == b,
             (Self::Text(a), Self::Text(b)) => a == b,
             _ => false,
         }
@@ -48,7 +49,7 @@ impl Item {
     pub(crate) fn unicode(&self) -> Vec<u8> {
         match self {
             Self::Text(text) => text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect(),
-            Self::File { path, .. } => path.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect(),
+            Self::File(path) => path.as_os_str().encode_wide().chain([0]).flat_map(u16::to_le_bytes).collect(),
         }
     }
 }
@@ -87,13 +88,34 @@ fn push(rows: &mut Vec<Row>, item: Item) {
     rows.truncate(LIMIT);
 }
 
+// Clear even if the Shelf is not the active page. If a COM callback re-enters
+// paint, its next Shelf frame will apply the deferred invalidation.
+fn invalidate_icons() {
+    ICONS_INVALID.set(true);
+    crate::runtime::try_update_renderer(crate::render::Renderer::invalidate_shelf_icons);
+}
+
+pub(crate) fn take_icon_invalidation() -> bool { ICONS_INVALID.replace(false) }
+
+fn accept(incoming: Vec<Row>) {
+    ROWS.with(|slot| merge(Rc::make_mut(&mut *slot.borrow_mut()), incoming));
+    invalidate_icons();
+}
+
+pub(crate) fn clear() -> bool {
+    if ROWS.take().is_empty() { return false; }
+    invalidate_icons();
+    true
+}
+
 pub(crate) fn remove(id: u64) -> bool {
-    ROWS.with(|slot| {
+    let row = ROWS.with(|slot| {
         let mut rows = slot.borrow_mut();
-        let Some(i) = rows.iter().position(|r| r.id == id) else { return false };
-        Rc::make_mut(&mut *rows).remove(i);
-        true
-    })
+        let i = rows.iter().position(|r| r.id == id)?;
+        Some(Rc::make_mut(&mut *rows).remove(i))
+    });
+    if row.as_ref().is_some_and(|r| matches!(r.item, Item::File(_))) { invalidate_icons(); }
+    row.is_some()
 }
 
 #[cfg(test)]
@@ -145,9 +167,28 @@ mod tests {
     }
 
     #[test]
+    fn clearing_and_removing_file_rows_invalidates_shelf_icons() {
+        let mut rows = Vec::new();
+        push(&mut rows, Item::File(r"C:\file".into()));
+        let id = rows[0].id;
+        ROWS.set(rows.into());
+        assert!(remove(id));
+        assert!(take_icon_invalidation());
+
+        let mut rows = Vec::new();
+        push(&mut rows, Item::File(r"C:\file".into()));
+        accept(rows);
+        assert!(take_icon_invalidation());
+        assert!(clear());
+        assert!(take_icon_invalidation());
+        assert!(!clear());
+        assert!(!take_icon_invalidation());
+    }
+
+    #[test]
     fn newest_first_dedup_by_kind_and_evict_oldest() {
         let mut rows = Vec::new();
-        let file = |path: &str| Item::File { path: path.into(), directory: true };
+        let file = |path: &str| Item::File(path.into());
         push(&mut rows, file(r"C:\a"));
         let old = rows[0].id;
         push(&mut rows, Item::Text(r"C:\a".into()));
@@ -155,7 +196,7 @@ mod tests {
         push(&mut rows, file(r"C:\a"));
         assert_eq!(rows.len(), 3);
         assert!(!rows.iter().any(|r| r.id == old));
-        assert!(matches!(&rows[0].item, Item::File { path, directory: true } if path == std::path::Path::new(r"C:\a")));
+        assert!(matches!(&rows[0].item, Item::File(path) if path == std::path::Path::new(r"C:\a")));
         for i in 0..30 { push(&mut rows, Item::Text(i.to_string())); }
         push(&mut rows, Item::Text("0".into()));
         assert_eq!(rows.len(), 30);

@@ -1,5 +1,7 @@
 //! OLE callbacks run on the window STA. Never borrow a UI store across COM calls.
-use super::{push, Item, Row, ROWS};
+use super::{push, Item, Row};
+#[cfg(test)]
+use super::ROWS;
 use crate::{clipboard::{Allocation, GlobalSize, Locked}, frame, interaction, warn, CONFIG};
 use std::{cell::{Cell, RefCell}, ffi::{c_void, OsString}, mem::size_of, os::windows::ffi::OsStringExt,
     path::PathBuf, ptr, rc::Rc};
@@ -104,9 +106,6 @@ impl Target {
                 }
                 if generation != self.generation.get() { return S_OK; }
                 if !items.is_empty() {
-                    for row in &mut items {
-                        if let Item::File { path, directory } = &mut row.item { *directory = path.is_dir(); }
-                    }
                     accepted = true;
                     break;
                 }
@@ -116,7 +115,7 @@ impl Target {
         if accepted {
             effect.write(DROPEFFECT_COPY);
             if dropping {
-                ROWS.with(|slot| super::merge(Rc::make_mut(&mut *slot.borrow_mut()), items));
+                super::accept(items);
             }
         }
         if interaction::shelf_hover(accepted && !dropping, accepted && dropping) && REGISTERED.get() == Some(self.hwnd) {
@@ -191,7 +190,7 @@ unsafe fn decode(medium: &STGMEDIUM, cf: u16) -> Vec<Row> {
             if i - first < 32768 {
                 let name = std::slice::from_raw_parts(words.add(first), i - first);
                 let path = PathBuf::from(OsString::from_wide(name));
-                push(&mut rows, Item::File { directory: false, path });
+                push(&mut rows, Item::File(path));
             }
             first = i + 1;
         }
@@ -205,7 +204,7 @@ unsafe fn decode(medium: &STGMEDIUM, cf: u16) -> Vec<Row> {
             let mut name = vec![0; n as usize + 1];
             if DragQueryFileW(files, i, Some(&mut name)) == n {
                 let path = PathBuf::from(OsString::from_wide(&name[..n as usize]));
-                push(&mut rows, Item::File { directory: false, path });
+                push(&mut rows, Item::File(path));
             }
         }
     }
@@ -284,7 +283,8 @@ unsafe extern "system" fn continue_drag(this: Raw, escape: BOOL, keys: MODIFIERK
     if escape.as_bool() { return DRAGDROP_S_CANCEL; }
     if keys.0 & MK_LBUTTON.0 != 0 { return S_OK; }
     // Latch the modifier before the receiving app gets control.
-    (*this.cast::<Source>()).state.set(keys.0 & MK_CONTROL.0 != 0);
+    let source = &*this.cast::<Source>();
+    source.state.set(keys.0 & MK_CONTROL.0 != 0);
     DRAGDROP_S_DROP
 }
 unsafe extern "system" fn feedback(_: Raw, _: DROPEFFECT) -> HRESULT { DRAGDROP_S_USEDEFAULTCURSORS }
@@ -349,14 +349,14 @@ mod tests {
         assert_eq!(data.bytes, "a🎶中文\n\0".encode_utf16().flat_map(u16::to_le_bytes).collect::<Vec<_>>());
         let folder = std::env::temp_dir();
         let path = folder.join("🎶.txt");
-        let file = Item::File { path: path.clone(), directory: false };
+        let file = Item::File(path.clone());
         let mut files = Data::new(&file);
         let offset = size_of::<DROPFILES>();
         assert_eq!(&files.bytes[..4], &(offset as u32).to_le_bytes());
         assert_eq!(&files.bytes[offset..files.bytes.len() - 2], file.unicode());
         assert!(files.bytes.ends_with(&[0; 4]));
         files.bytes.truncate(files.bytes.len() - 2);
-        files.bytes.extend(Item::File { path: folder.clone(), directory: true }.unicode());
+        files.bytes.extend(Item::File(folder.clone()).unicode());
         files.bytes.extend([0, 0]);
         unsafe {
             for data in [files, data] {
@@ -377,8 +377,8 @@ mod tests {
                 ReleaseStgMedium(&mut medium);
                 if cf == CF_HDROP.0 {
                     assert_eq!(rows.len(), 2);
-                    assert!(matches!(&rows[0].item, Item::File { path, .. } if path == &folder));
-                    assert!(matches!(&rows[1].item, Item::File { path: p, .. } if p == &path));
+                    assert!(matches!(&rows[0].item, Item::File(path) if path == &folder));
+                    assert!(matches!(&rows[1].item, Item::File(p) if p == &path));
                 } else {
                     assert_eq!(rows.len(), 1);
                     assert!(matches!(&rows[0].item, Item::Text(t) if t == "a🎶中文\n"));
@@ -390,7 +390,7 @@ mod tests {
 
     #[test]
     fn malformed_file_medium_never_yields_a_partial_path() -> windows::core::Result<()> {
-        let file = Item::File { path: r"C:\test.txt".into(), directory: false };
+        let file = Item::File(r"C:\test.txt".into());
         for offset in [0u32, 21, u32::MAX] {
             let mut data = Data::new(&file);
             data.bytes[..4].copy_from_slice(&offset.to_le_bytes());
@@ -445,11 +445,19 @@ mod tests {
             assert_eq!(interaction::shown_page(), (ActiveModule::Shelf, false));
             assert!(!interaction::DROP_HOVER.get());
             assert_eq!(ROWS.take().len(), 1);
-            let folder = Item::File { path: std::env::temp_dir(), directory: false };
-            let files = Data::new(&folder).object();
+            // Paths do not have to exist or be inspected to go on the Shelf.
+            let path = std::env::temp_dir().join("shelf-path-only");
+            let files = Data::new(&Item::File(path.clone())).object();
             target.DragEnter(&files, keys, pt, &mut effect)?;
             target.Drop(&files, keys, pt, &mut effect)?;
-            assert!(matches!(&ROWS.take()[0].item, Item::File { directory: true, .. }));
+            assert!(matches!(&ROWS.take()[0].item, Item::File(saved) if saved == &path));
+
+            let large = Data::new(&Item::Text("x".repeat(super::super::MAX_BYTES + 1))).object();
+            effect = DROPEFFECT_COPY;
+            target.DragEnter(&large, keys, pt, &mut effect)?;
+            target.Drop(&large, keys, pt, &mut effect)?;
+            assert_eq!(effect, DROPEFFECT_NONE);
+            assert!(ROWS.with(|slot| slot.borrow().is_empty()));
             REGISTERED.take();
             DestroyWindow(hwnd)?;
         }

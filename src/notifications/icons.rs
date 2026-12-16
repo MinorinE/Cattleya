@@ -1,7 +1,7 @@
 //! Shell icons only. Never read toast content or invoke launch verbs.
 use super::{activation::registered_app, image_path, open_process, Target, Window};
 use crate::render::Image;
-use std::{mem::size_of, os::windows::{fs::MetadataExt, io::AsRawHandle}, path::Path};
+use std::{mem::size_of, os::windows::{fs::MetadataExt, io::AsRawHandle}, path::{Component, Path, Prefix}};
 use windows::{
     core::{Interface, PCWSTR},
     Win32::{
@@ -89,16 +89,39 @@ unsafe fn file_factory(path: &str) -> Option<IShellItemImageFactory> {
     SHCreateItemFromParsingName(PCWSTR(name.as_ptr()), None).ok()
 }
 
-pub(crate) unsafe fn shelf_icon(wic: &IWICImagingFactory, path: &std::path::Path) -> Option<Image> {
+pub(crate) struct ShelfIcon {
+    pub(crate) image: Option<Image>,
+    pub(crate) directory: bool,
+}
+
+fn disk_path(path: &Path) -> Option<u8> {
+    let Component::Prefix(prefix) = path.components().next()? else { return None };
+    let Prefix::Disk(drive) = prefix.kind() else { return None; };
+    path.is_absolute().then_some(drive)
+}
+
+// Worker only. Keep UNC/mapped paths without resolving them for a preview.
+pub(crate) unsafe fn shelf_icon(wic: &IWICImagingFactory, path: &Path) -> Option<ShelfIcon> {
     use windows::Win32::UI::Shell::{SHGetFileInfoW, SHFILEINFOW, SHGFI_ICON, SHGFI_LARGEICON};
+    let drive = disk_path(path)?;
+    let root = [u16::from(drive), 58, 92, 0];
+    if GetDriveTypeW(PCWSTR(root.as_ptr())) != 3 { return None; }
+    let mut directory = false;
+    for ancestor in path.ancestors().collect::<Vec<_>>().into_iter().rev() {
+        let metadata = ancestor.symlink_metadata().ok()?;
+        if metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 != 0 { return None; }
+        directory = metadata.is_dir();
+    }
     let name = windows::core::HSTRING::from(path.as_os_str());
     let mut info = SHFILEINFOW::default();
-    if SHGetFileInfoW(&name, Default::default(), Some(&mut info), size_of::<SHFILEINFOW>() as u32,
-        SHGFI_ICON | SHGFI_LARGEICON) == 0 { return None; }
-    let icon = info.hIcon;
-    let bitmap = wic.CreateBitmapFromHICON(icon);
-    let _ = DestroyIcon(icon);
-    pixels(wic, bitmap.ok()?)
+    let image = if SHGetFileInfoW(&name, Default::default(), Some(&mut info), size_of::<SHFILEINFOW>() as u32,
+        SHGFI_ICON | SHGFI_LARGEICON) == 0 { None } else {
+        let icon = info.hIcon;
+        let bitmap = wic.CreateBitmapFromHICON(icon);
+        let _ = DestroyIcon(icon);
+        bitmap.ok().and_then(|bitmap| pixels(wic, bitmap))
+    };
+    Some(ShelfIcon { image, directory })
 }
 
 pub(crate) unsafe fn extract(wic: &IWICImagingFactory, target: &Target) -> Option<Image> {
@@ -137,6 +160,14 @@ mod tests {
         for name in [r"Editor.exe", r"\\host\share\app.exe", r"\\?\C:\file.exe", "shell:AppsFolder",
             "https://host/app.exe", r"C:\file.exe:alt.exe", r"C:\..\folder\file.exe"] {
             assert!(local_exe(name).is_none());
+        }
+    }
+
+    #[test]
+    fn shelf_shell_lookup_requires_a_drive_absolute_path() {
+        assert_eq!(disk_path(Path::new(r"C:\folder\file.txt")), Some(b'C'));
+        for bad in [r"C:file.txt", r"\file.txt", r"\\host\share\file.txt", r"\\?\C:\file.txt"] {
+            assert!(disk_path(Path::new(bad)).is_none());
         }
     }
 

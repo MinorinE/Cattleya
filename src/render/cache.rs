@@ -24,37 +24,40 @@ use windows::Win32::{Foundation::{HWND, LPARAM, WPARAM},
     System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER}, UI::WindowsAndMessaging::PostMessageW};
 
 const ICON_LIMIT: usize = 16;
-type Icon<K> = (K, Option<super::Image>);
+type Icon<K> = (K, Option<<K as IconKey>::Value>);
 
 pub(super) trait IconKey: Clone + Send + 'static {
+    type Value: Send + 'static;
     const SAME: fn(&Self, &Self) -> bool;
-    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image>;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<Self::Value>;
 }
 
 impl IconKey for Target {
+    type Value = super::Image;
     const SAME: fn(&Self, &Self) -> bool = Self::same_app;
-    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> = icons::extract;
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<Self::Value> = icons::extract;
 }
 
 impl IconKey for std::path::PathBuf {
+    type Value = icons::ShelfIcon;
     const SAME: fn(&Self, &Self) -> bool = <Self as PartialEq>::eq;
-    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<super::Image> =
+    const EXTRACT: unsafe fn(&IWICImagingFactory, &Self) -> Option<Self::Value> =
         |wic, path| unsafe { icons::shelf_icon(wic, path) };
 }
 
-pub(super) struct IconCache<K> {
+pub(super) struct IconCache<K: IconKey> {
     entries: Vec<Icon<K>>, // None also caches an unsuccessful query.
     pending: Option<mpsc::Receiver<Icon<K>>>,
     // Keep the busy flag across release: a Shell call cannot be interrupted.
     worker: Option<Weak<mpsc::Sender<Icon<K>>>>,
 }
 
-impl<K> Default for IconCache<K> {
+impl<K: IconKey> Default for IconCache<K> {
     fn default() -> Self { Self { entries: Vec::new(), pending: None, worker: None } }
 }
 
 impl<K: IconKey> IconCache<K> {
-    pub(super) fn image(&self, target: &K) -> Option<&super::Image> {
+    pub(super) fn value(&self, target: &K) -> Option<&K::Value> {
         self.entries.iter().find(|(key, _)| K::SAME(key, target))?.1.as_ref()
     }
 
@@ -102,7 +105,7 @@ impl<K: IconKey> IconCache<K> {
         if jobs.is_empty() { return; }
         let hwnd = hwnd.0 as isize;
         let tx = self.begin();
-        // One transient STA for visible misses. Only the pixels cross threads.
+        // One transient STA for visible misses. No Shell objects cross threads.
         let _ = std::thread::Builder::new().spawn(move || unsafe {
             let apartment = super::Apartment::enter().ok();
             let wic: Option<IWICImagingFactory> = apartment.as_ref().and_then(|_|
@@ -117,6 +120,15 @@ impl<K: IconKey> IconCache<K> {
             let _ = PostMessageW(HWND(hwnd as _), icons::READY, WPARAM(0), LPARAM(0));
         });
         // If spawning fails, dropping the sender also leaves finish() ready.
+    }
+}
+
+impl super::Renderer {
+    pub(crate) fn invalidate_shelf_icons(&mut self) {
+        if crate::shelf::take_icon_invalidation() {
+            self.cache.shelf_icons.clear();
+            self.cache.list_key = None;
+        }
     }
 }
 
@@ -438,7 +450,11 @@ mod tests {
         assert!(cache.reserve(paths[..ICON_LIMIT].iter()).is_empty());
         assert_eq!(cache.reserve(paths[ICON_LIMIT..].iter()), paths[ICON_LIMIT..]);
         assert_eq!(cache.entries.len(), 2 * ICON_LIMIT - paths.len());
+        let tx = cache.begin();
         cache.clear();
+        assert!(tx.send((paths[0].clone(), None)).is_err());
+        drop(tx);
+        assert!(cache.finish());
         assert!(cache.entries.is_empty());
     }
 
@@ -460,7 +476,7 @@ mod tests {
         drop(tx);
         assert!(cache.finish());
         assert_eq!(cache.entries.len(), ICON_LIMIT);
-        assert!(cache.image(&key(16)).is_some());
+        assert!(cache.value(&key(16)).is_some());
         let tx = cache.begin();
         r.release_modules();
         let cache = &mut r.cache.notification_icons;

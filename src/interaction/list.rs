@@ -277,7 +277,7 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
         }
         ShelfDelete(i) => crate::shelf::ROWS.with(|slot| slot.borrow().get(i).map(|r| r.id))
             .is_some_and(crate::shelf::remove),
-        ShelfClear => !crate::shelf::ROWS.take().is_empty(),
+        ShelfClear => crate::shelf::clear(),
         ClipPin(i) => CLIPBOARD.with(|slot| slot.borrow_mut().toggle_pin(i)),
         ClipDelete(i) => CLIPBOARD.with(|slot| slot.borrow_mut().remove(i)),
         ClipClearUnpinned => CLIPBOARD.with(|slot| slot.borrow_mut().clear_unpinned()),
