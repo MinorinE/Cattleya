@@ -1041,8 +1041,15 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             let mut c = CONFIG.with(|slot| slot.borrow().clone());
             c.card_style = styles[(id - 20) as usize].0;
             crate::preview_settings(hwnd, &c)?;
-            config::update_keys(&[("card_style", c.card_style.as_str())]);
-            settings::sync_external();
+            let style = ("card_style", c.card_style.as_str());
+            if c.dock_mode == DockMode::MiniRight {
+                crate::interaction::normalize_mini_anchor(hwnd, &mut c)?;
+                CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
+                let dpi = c.display_anchor_dpi.map_or_else(String::new, |v| v.to_string());
+                settings::save_changes(&[style, ("x", &c.x.to_string()), ("y", &c.y.to_string()), ("display_anchor_dpi", &dpi)]);
+            } else {
+                settings::save_changes(&[style]);
+            }
         }
         1 => {
             if let Err(err) = reload(hwnd) {
@@ -1056,20 +1063,17 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             set_click_through(hwnd, locked)?;
             CONFIG.with(|slot| slot.borrow_mut().click_through = locked);
             sync_fullscreen(hwnd)?;
-            config::update_keys(&[("click_through", if locked { "true" } else { "false" })]);
-            settings::sync_external();
+            settings::save_changes(&[("click_through", if locked { "true" } else { "false" })]);
             redraw(hwnd)?;
         }
         5 => {
             apply_topmost(hwnd, !topmost)?;
             CONFIG.with(|slot| slot.borrow_mut().always_on_top = !topmost);
-            config::update_keys(&[("always_on_top", if topmost { "false" } else { "true" })]);
-            settings::sync_external();
+            settings::save_changes(&[("always_on_top", if topmost { "false" } else { "true" })]);
         }
         6 => {
             CONFIG.with(|slot| slot.borrow_mut().hide_on_fullscreen = !hide);
-            config::update_keys(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
-            settings::sync_external();
+            settings::save_changes(&[("hide_on_fullscreen", if hide { "false" } else { "true" })]);
             sync_fullscreen(hwnd)?;
         }
         3 if !crate::updater::installing() && crate::inline_edit::prepare_exit(hwnd) => crate::destroy_main(hwnd)?,

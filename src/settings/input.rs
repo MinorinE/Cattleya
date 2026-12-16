@@ -210,7 +210,10 @@ impl Page {
             self.request();
             return;
         }
-        let draft = self.ui.borrow().draft.clone();
+        let (base, mut draft) = {
+            let ui = self.ui.borrow();
+            (ui.base.clone(), ui.draft.clone())
+        };
         let hotkeys = match crate::desktop::prepare_hotkeys(self.main, Some(&draft), false) {
             Ok(change) => change,
             Err(err) => {
@@ -225,16 +228,24 @@ impl Page {
             self.request();
             return;
         }
-        let previous = self.ui.borrow().base.autostart;
+        let anchor = |c: &Config| (c.dock_mode, c.width, c.height, c.card_scale, c.card_style, c.mini_scale, c.mini_style);
+        let reanchor = draft.dock_mode == DockMode::MiniRight && anchor(&draft) != anchor(&base);
+        let previous = base.autostart;
         let toggled = draft.autostart != previous;
         let result = crate::preview_settings(self.main, &draft)
             .map_err(|err| (Width, err.to_string()))
             .and_then(|_| {
+                if reanchor {
+                    crate::interaction::normalize_mini_anchor(self.main, &mut draft)
+                        .map_err(|err| (Dock, err.to_string()))?;
+                }
+                let save = crate::config::ConfigSave::prepare(&base, &draft)
+                    .map_err(|err| (Width, err.to_string()))?;
                 let autostart = if toggled {
                     Some(crate::desktop::change_autostart(draft.autostart)
                         .map_err(|err| (Autostart, format!("无法更改开机自启：{err}")))?)
                 } else { None };
-                draft.save().map_err(|err| {
+                save.write().map_err(|err| {
                     if let Some(original) = autostart {
                         if let Err(rollback) = crate::desktop::restore_autostart(original) {
                             return (Autostart, format!("配置保存失败：{err}；恢复开机自启失败：{rollback}"));
@@ -254,6 +265,13 @@ impl Page {
             return;
         }
         hotkeys.commit();
+        if reanchor {
+            crate::CONFIG.with(|slot| {
+                let mut c = slot.borrow_mut();
+                (c.x, c.y, c.display_anchor_dpi) = (draft.x, draft.y, draft.display_anchor_dpi);
+            });
+            self.ui.borrow_mut().draft.clone_from(&draft);
+        }
         let modules = crate::apply_modules(self.main, &draft);
         self.ui.borrow_mut().mark_saved(draft);
         if let Err(err) = modules {
@@ -636,7 +654,6 @@ impl Ui {
             let draft_val = k.value(&self.draft);
             let same_as_draft = !has_raw && draft_val == ext_val;
             let field_dirty = has_raw || draft_val != base_val;
-            copy_field(&mut self.base, c, k);
             should_redraw = true;
             if same_as_draft {
                 continue;
@@ -651,7 +668,6 @@ impl Ui {
                 replace_edit = Some((k, ext_val));
             }
         }
-        self.base.display_anchor_dpi = c.display_anchor_dpi;
         if (self.draft.x, self.draft.y) == (c.x, c.y) {
             self.draft.display_anchor_dpi = c.display_anchor_dpi;
         }
@@ -665,9 +681,13 @@ impl Ui {
             } else if self.draft.settings_advanced != c.settings_advanced {
                 conflicts += 1;
             }
-            self.base.settings_advanced = c.settings_advanced;
             should_redraw = true;
         }
+        self.base.clone_from(c);
+        self.draft.settings_w = c.settings_w;
+        self.draft.settings_h = c.settings_h;
+        self.draft.settings_x = c.settings_x;
+        self.draft.settings_y = c.settings_y;
         if conflicts > 0 {
             self.notice = format!("外部配置已变更，已保留 {conflicts} 项未保存草稿。");
         }
@@ -675,24 +695,28 @@ impl Ui {
     }
 }
 
-pub(crate) unsafe fn sync_external() {
+// Drag/tray writes commit only these keys. Reading the entire file here could
+// silently accept unrelated edits that failed an explicit reload.
+pub(crate) unsafe fn save_changes(pairs: &[(&str, &str)]) {
+    if let Err(err) = crate::config::write_keys(pairs) {
+        crate::log(format_args!("WARN saving config.ini: {err}"));
+        return;
+    }
     let Some(p) = page() else { return };
-    let c = match Config::read_saved() {
-        Ok(c) => crate::with_system_autostart(c),
-        Err(e) => {
-            crate::log(format_args!("WARN reading saved settings: {e}"));
-            p.push_draft();
-            p.request();
-            return;
-        }
-    };
+    let mut saved = p.ui.borrow().base.clone();
+    for &(key, value) in pairs { let _ = saved.set_ini(key, value, true); }
+    sync_external(&saved);
+}
+
+pub(crate) unsafe fn sync_external(c: &Config) {
+    let Some(p) = page() else { return };
     if p.ui.borrow().page == QUOTA_PAGE && !c.enable_quota
         && (p.ui.borrow().base.enable_quota || !c.settings_advanced && p.ui.borrow().base.settings_advanced)
     {
         p.discard_quota();
         p.ui.borrow_mut().change_page(0);
     }
-    let (should_redraw, replace_edit) = p.ui.borrow_mut().merge_external(&c, Instant::now());
+    let (should_redraw, replace_edit) = p.ui.borrow_mut().merge_external(c, Instant::now());
     if let Some((k, value)) = replace_edit {
         if let Some(h) = p.edit(k) {
             p.programmatic.set(true);
@@ -784,6 +808,19 @@ mod tests {
             assert_eq!(u.merge_external(&Config::default(), Instant::now()).1, None);
             assert!(u.value(key).is_empty());
         }
+    }
+
+    #[test]
+    fn accepted_changes_preserve_drafts_but_cancel_restores_only_live_values() {
+        let live = Config { width: 540, enable_clipboard: true, ..Config::default() };
+        let mut ui = Ui::new(live.clone());
+        ui.set(Width, "670".into());
+        let mut accepted = live;
+        accepted.always_on_top = false;
+        accepted.settings_w = 890;
+        ui.merge_external(&accepted, Instant::now());
+        assert_eq!((ui.draft.width, ui.draft.settings_w), (670, 890));
+        assert!(ui.reset_to_saved() == accepted);
     }
 
     #[test]

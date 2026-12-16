@@ -1,5 +1,5 @@
 use std::{
-    fs, io::{self, Write}, path::{Path, PathBuf},
+    fs, io::{self, Write}, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf},
     sync::atomic::{AtomicU64, Ordering},
 };
 use windows::{core::HSTRING, Win32::Storage::FileSystem::MoveFileW};
@@ -274,11 +274,11 @@ macro_rules! config_fields {
         autostart: bool = false, value => (Autostart, "开机自启", 2, Switch, 17);
         hide_on_fullscreen: bool = true, value => (HideOnFullscreen, "全屏时隐藏", 2, Switch, 19);
 
-        "\n# 工具抽屉（剪贴板历史只保存在内存中，保留条数 10 至 100）\n"
+        "\n# 工具抽屉（剪贴板文本和图片只保存在内存中，保留条数 10 至 100）\n"
         enable_todo: bool = false, value => (EnableTodo, "待办清单", 2, Switch, 22);
         "# 暂存架 / Shelf：仅在内存中保留最近 30 条文件路径或文本\n"
         enable_shelf: bool = true, value => (EnableShelf, "暂存架 / Shelf", 2, Switch, 62);
-        enable_clipboard: bool = false, value => (EnableClipboard, "剪贴板历史", 2, Switch, 23);
+        enable_clipboard: bool = false, value => (EnableClipboard, "剪贴板（文本和图片）", 2, Switch, 23);
         clipboard_limit: u32 = 30, (limit, MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT)
             => (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.), 24);
 
@@ -325,6 +325,16 @@ macro_rules! ini_value {
 pub(crate) use ini_value;
 
 macro_rules! read_ini {
+    // Legacy startup clamps preferences. An explicit reload must reject an
+    // invalid limit rather than silently trimming the live clipboard history.
+    ($strict:expr; $v:expr, $t:ty, (scale, $lo:expr, $hi:expr)) => {
+        $v.parse::<$t>().ok().filter(|n| n.is_finite() && (!$strict || ($lo..=$hi).contains(n)))
+            .map(|n| n.clamp($lo, $hi))
+    };
+    ($strict:expr; $v:expr, $t:ty, (limit, $lo:expr, $hi:expr)) => {
+        $v.parse::<$t>().ok().filter(|n| !$strict || ($lo..=$hi).contains(n)).map(|n| n.clamp($lo, $hi))
+    };
+    ($strict:expr; $v:expr, $t:ty, $codec:tt) => { read_ini!($v, $t, $codec) };
     ($v:expr, $t:ty, choice) => { <$t>::ALL.into_iter().find(|item| item.as_str() == $v) };
     ($v:expr, $t:ty, rgb) => { color($v) };
     ($v:expr, $t:ty, app) => { Some((!$v.is_empty()).then(|| $v.to_owned())) };
@@ -337,12 +347,6 @@ macro_rules! read_ini {
     ($v:expr, $t:ty, port) => { parse_netease_cdp_port($v) };
     ($v:expr, $t:ty, (range, $lo:expr, $hi:expr)) => {
         $v.parse::<$t>().ok().filter(|n| ($lo..=$hi).contains(n))
-    };
-    ($v:expr, $t:ty, (scale, $lo:expr, $hi:expr)) => {
-        $v.parse::<$t>().ok().filter(|n| n.is_finite()).map(|n| n.clamp($lo, $hi))
-    };
-    ($v:expr, $t:ty, (limit, $lo:expr, $hi:expr)) => {
-        $v.parse::<$t>().ok().map(|n| n.clamp($lo, $hi))
     };
     ($v:expr, $t:ty, value) => { $v.parse::<$t>().ok() };
 }
@@ -374,10 +378,10 @@ macro_rules! configuration {
                 text
             }
 
-            fn set_ini(&mut self, key: &str, value: &str) -> Option<bool> {
+            pub(crate) fn set_ini(&mut self, key: &str, value: &str, strict: bool) -> Option<bool> {
                 match key {
                     $(stringify!($name) => {
-                        let parsed: Option<$ty> = read_ini!(value, $ty, $codec);
+                        let parsed: Option<$ty> = read_ini!(strict; value, $ty, $codec);
                         let valid = parsed.is_some();
                         self.$name = parsed.unwrap_or_else(|| $default);
                         Some(valid)
@@ -404,8 +408,12 @@ pub(crate) fn app_data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))
 }
 
+fn config_path() -> io::Result<PathBuf> {
+    Ok(app_data_dir()?.join("config.ini"))
+}
+
 fn config_text() -> io::Result<(PathBuf, String)> {
-    let path = app_data_dir()?.join("config.ini");
+    let path = config_path()?;
     let text = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
     Ok((path, text))
 }
@@ -426,6 +434,14 @@ fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
         Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(path),
         Err(err) => Err(err),
     }
+}
+
+pub(crate) fn lock_file(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    // Keep this separate file in place: replacing the data file must not release
+    // the lock. Windows releases the exclusive handle even if the process exits.
+    fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .share_mode(0).open(path.with_extension("lock"))
 }
 
 // Publish only complete files. Unlike an ordinary save, the first migration must never replace a winner.
@@ -539,33 +555,47 @@ impl Config {
         }
     }
 
-    pub fn save(&self) -> io::Result<()> {
-        let (path, original) = config_text()?;
-        write_atomic(&path, &self.serialize(&original), true)
-    }
-
-    pub(crate) fn read_saved() -> io::Result<Self> {
-        let (_, text) = config_text()?;
-        Ok(Self::parse(&text, crate::log).0)
-    }
-
     pub fn load() -> Self {
-        Self::reload().unwrap_or_else(|err| {
-            crate::log(format_args!("WARN config.ini: {err}; using defaults"));
-            Self::default()
-        })
-    }
-
-    pub(crate) fn reload() -> io::Result<Self> {
-        let (_, text) = config_text()?;
+        let (path, text) = match config_text() {
+            Ok(file) => file,
+            Err(err) => {
+                crate::log(format_args!("WARN config.ini: {err}; using defaults"));
+                return Self::default();
+            }
+        };
         let (config, legacy_portrait) = Self::parse(&text, crate::log);
         if legacy_portrait {
-            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
+            let pairs = [("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())];
+            if let Err(err) = write_keys_at(&path, &pairs, Some(&text)) {
+                crate::log(format_args!("WARN migrating config.ini: {err}"));
+            }
         }
-        Ok(config)
+        config
     }
 
-    fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
+    // Reload must not create, migrate or repair a file that may still be in an editor.
+    pub(crate) fn reload() -> io::Result<Self> {
+        Self::read_checked(&config_path()?).map(|(config, _)| config)
+    }
+
+    fn read_checked(path: &Path) -> io::Result<(Self, String)> {
+        let text = fs::read_to_string(path)?;
+        let (config, _, valid) = Self::decode(&text, true, crate::log);
+        if !valid {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "config.ini 为空或格式有误"));
+        }
+        Ok((config, text))
+    }
+
+    fn parse(text: &str, warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
+        let (config, legacy, _) = Self::decode(text, false, warn);
+        (config, legacy)
+    }
+
+    // Returns the preferences, legacy portrait migration flag, and reload validity.
+    fn decode(text: &str, strict: bool, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool, bool) {
+        let mut known = false;
+        let mut malformed = false;
         // A legacy INI with no Shelf key keeps its old modules and canvas.
         // New installs use template(), which writes the explicit default.
         let mut config = Self { enable_shelf: false, ..Self::default() };
@@ -583,9 +613,11 @@ impl Config {
             let line = line.trim();
             if line.is_empty() || line.starts_with('#') || line.starts_with(';') { continue; }
             let Some((key, value)) = line.split_once('=') else {
+                malformed = true;
                 warn(format_args!("WARN config.ini line {}: expected key=value", index + 1));
                 continue;
             };
+            malformed |= key.trim().is_empty() || line.starts_with('[') || line.contains('\0');
             let value = value.trim();
             let key = match key.trim() {
                 "scale" | "ui_scale" if has_card_scale => continue,
@@ -598,10 +630,13 @@ impl Config {
                 legacy_portrait = value == "portrait";
                 if legacy_portrait { "floating" } else { value }
             } else { value };
-            let Some(valid) = config.set_ini(key, value) else {
+            let Some(valid) = config.set_ini(key, value, strict) else {
                 warn(format_args!("WARN config.ini line {}: unknown key {key}", index + 1));
                 continue;
             };
+            known = true;
+            malformed |= !valid || (strict && key == "favorite_hotkey" && !value.is_empty()
+                && crate::desktop::parse_hotkey(value).is_none());
             if !valid {
                 warn(format_args!("WARN config.ini line {}: invalid {key}; using default", index + 1));
             }
@@ -646,7 +681,7 @@ impl Config {
         if legacy_portrait && !has_card_style {
             config.card_style = CardStyle::Portrait;
         }
-        (config, legacy_portrait)
+        (config, legacy_portrait, known && !malformed)
     }
 }
 
@@ -660,9 +695,46 @@ impl FpsMode {
     }
 }
 
+// Hold the same per-file lock through the registry change, save and possible rollback.
+pub(crate) struct ConfigSave {
+    _lock: fs::File,
+    path: PathBuf,
+    text: String,
+}
+
+impl ConfigSave {
+    pub(crate) fn prepare(base: &Config, draft: &Config) -> io::Result<Self> {
+        Self::at(config_path()?, base, draft)
+    }
+
+    fn at(path: PathBuf, base: &Config, draft: &Config) -> io::Result<Self> {
+        let lock = lock_file(&path)?;
+        let (mut current, text) = Config::read_checked(&path)?;
+        // HKCU is authoritative; don't overwrite another installation's mirror
+        // if the user hasn't touched the switch.
+        let mut next = draft.clone();
+        if draft.autostart == base.autostart { next.autostart = current.autostart; }
+        current.autostart = base.autostart;
+        if &current != base {
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "config.ini 已被修改，请从托盘重载后核对草稿。"));
+        }
+        Ok(Self { _lock: lock, path, text: next.serialize(&text) })
+    }
+
+    pub(crate) fn write(&self) -> io::Result<()> {
+        write_atomic(&self.path, &self.text, true)
+    }
+}
+
 pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
-    let (path, original) = config_text()?;
-    write_atomic(&path, &replace_keys(&original, pairs), true)
+    write_keys_at(&config_path()?, pairs, None)
+}
+
+fn write_keys_at(path: &Path, pairs: &[(&str, &str)], migration: Option<&str>) -> io::Result<()> {
+    let _lock = lock_file(path)?;
+    let (_, original) = Config::read_checked(path)?;
+    if migration.is_some_and(|before| before != original) { return Ok(()); }
+    write_atomic(path, &replace_keys(&original, pairs), true)
 }
 
 fn replace_keys(original: &str, pairs: &[(&str, &str)]) -> String {
@@ -694,10 +766,6 @@ fn replace_keys(original: &str, pairs: &[(&str, &str)]) -> String {
         updated.push_str(&format!("{key}={value}{newline}"));
     }
     updated
-}
-
-pub(crate) fn update_keys(pairs: &[(&str, &str)]) {
-    if let Err(err) = write_keys(pairs) { crate::log(format_args!("WARN saving config.ini: {err}")); }
 }
 
 #[cfg(test)]
@@ -852,6 +920,55 @@ mod tests {
             let (c, rewrite) = Config::parse(text, |_| {});
             assert_eq!((c.dock_mode, c.card_style, rewrite), (dock, style, migrate));
         }
+    }
+
+    #[test]
+    fn reload_never_initializes_migrates_or_accepts_a_broken_file() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("cattleya-reload-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        let file = root.join("config.ini");
+        assert!(matches!(Config::read_checked(&file), Err(e) if e.kind() == io::ErrorKind::NotFound));
+        assert!(!root.exists());
+        fs::create_dir(&root)?;
+        for text in ["", "  \n# comment", "future=value", "x=2\n[main]", "x=2\nbroken",
+            "width=300\nenable_clipboard=yes", "x=4\nhotkey_todo=Ctrl++K", "clipboard_limit=0",
+            "x=4\nfavorite_hotkey=Alt++X", "enable_todo=true\nwidth=no", "x=4\n=on"] {
+            fs::write(&file, text)?;
+            assert!(matches!(Config::read_checked(&file), Err(e) if e.kind() == io::ErrorKind::InvalidData));
+            assert!(write_keys_at(&file, &[("x", "44")], None).is_err());
+            assert_eq!(fs::read_to_string(&file)?, text);
+        }
+        let legacy = "\u{feff}future=1\r\ndock_mode=portrait\r\nscale=1.1";
+        fs::write(&file, legacy)?;
+        let (c, _) = Config::read_checked(&file)?;
+        assert_eq!((c.card_style, c.card_scale, c.enable_shelf), (CardStyle::Portrait, 1.1, false));
+        assert_eq!(fs::read_to_string(&file)?, legacy);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn stale_editor_and_partial_writers_cannot_overwrite_each_other() -> io::Result<()> {
+        let root = std::env::temp_dir().join(format!("cattleya-writers-{}-{}",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        let file = root.join("config.ini");
+        let base = Config::default();
+        let first = Config { enable_clipboard: true, ..base.clone() };
+        let stale = Config { width: 520, ..base.clone() };
+        write_atomic(&file, &base.serialize("future=keep\n"), false)?;
+        let save = ConfigSave::at(file.clone(), &base, &first)?;
+        assert!(write_keys_at(&file, &[("x", "67")], None).is_err());
+        save.write()?;
+        drop(save);
+        assert!(matches!(ConfigSave::at(file.clone(), &base, &stale), Err(e) if e.kind() == io::ErrorKind::WouldBlock));
+        assert_eq!(stale.width, 520);
+        write_keys_at(&file, &[("x", "67")], None)?;
+        assert!(ConfigSave::at(file.clone(), &first, &stale).is_err());
+        let (actual, text) = Config::read_checked(&file)?;
+        assert!(actual.enable_clipboard && actual.x == 67 && actual.width == base.width);
+        assert!(text.starts_with("future=keep\n"));
+        fs::remove_dir_all(root)
     }
 
     #[test]

@@ -395,10 +395,10 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     }
     preview_settings(hwnd, &loaded)?;
     hotkeys.commit();
-    warn("reload modules", apply_modules(hwnd, &loaded));
-    // Only explicit external changes are reconciled with an open editor.
-    settings::sync_external();
-    Ok(())
+    let modules = apply_modules(hwnd, &loaded);
+    settings::sync_external(&loaded);
+    modules.map_err(|err| Error::new(err.code(),
+        format!("已应用配置，切换剪贴板监听失败：{err}")))
 }
 
 /// Project a validated draft (or the editor's saved baseline) through the real card.

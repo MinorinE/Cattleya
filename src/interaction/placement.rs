@@ -393,8 +393,7 @@ pub(crate) unsafe fn save_position(hwnd: HWND, snap: bool) -> Result<()> {
         keys.extend([("x", x.as_str()), ("y", y.as_str()), ("display_anchor_dpi", anchor_dpi.as_str())]);
         if mode == DockMode::Strip && snap { keys.push(("island_offset_x", &offset)); }
     }
-    config::update_keys(&keys);
-    settings::sync_external();
+    settings::save_changes(&keys);
     sync_audio();
     Ok(())
 }

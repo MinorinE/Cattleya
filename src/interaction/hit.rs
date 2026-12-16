@@ -262,27 +262,24 @@ pub(crate) unsafe fn rebase_resize(hwnd: HWND) {
 pub(crate) unsafe fn finish_resize(hwnd: HWND) {
     let Some(drag) = RESIZING.take() else { return; };
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
-    CONFIG.with(|slot| {
-        let c = slot.borrow();
-        match drag.target {
-            ResizeTarget::Main { .. } => {
-                let dpi = GetDpiForWindow(hwnd);
-                if budgeted_card_scale(&c, dpi, c.card_scale) == Some(c.card_scale) {
-                    config::update_keys(&[("card_scale", &format!("{:.2}", c.card_scale))]);
-                }
-            }
-            ResizeTarget::Mini { .. } => config::update_keys(&[("mini_scale", &format!("{:.2}", c.mini_scale))]),
-            ResizeTarget::Island { centered, .. } => {
-                let width = c.island_width.to_string();
-                if !centered && drag.edge == ResizeEdge::Left {
-                    config::update_keys(&[("island_width", &width), ("island_offset_x", &c.island_offset_x.to_string())]);
-                } else {
-                    config::update_keys(&[("island_width", &width)]);
-                }
+    let c = CONFIG.with(|slot| slot.borrow().clone());
+    match drag.target {
+        ResizeTarget::Main { .. } => {
+            let dpi = GetDpiForWindow(hwnd);
+            if budgeted_card_scale(&c, dpi, c.card_scale) == Some(c.card_scale) {
+                settings::save_changes(&[("card_scale", &format!("{:.2}", c.card_scale))]);
             }
         }
-    });
-    settings::sync_external();
+        ResizeTarget::Mini { .. } => settings::save_changes(&[("mini_scale", &format!("{:.2}", c.mini_scale))]),
+        ResizeTarget::Island { centered, .. } => {
+            let width = c.island_width.to_string();
+            if !centered && drag.edge == ResizeEdge::Left {
+                settings::save_changes(&[("island_width", &width), ("island_offset_x", &c.island_offset_x.to_string())]);
+            } else {
+                settings::save_changes(&[("island_width", &width)]);
+            }
+        }
+    }
     warn("resize complete", redraw(hwnd));
 }
 

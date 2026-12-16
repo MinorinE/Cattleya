@@ -1,6 +1,6 @@
 //! One UTF-8 record per line: 0 (open) or 1 (done), tab, escaped text.
-use crate::config::{app_data_dir, write_atomic};
-use std::{fs, io, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}, rc::Rc};
+use crate::config::{app_data_dir, lock_file, write_atomic};
+use std::{fs, io, path::{Path, PathBuf}, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TodoItem {
@@ -21,14 +21,6 @@ fn read_saved(path: &Path) -> io::Result<Option<String>> {
         Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
         Err(err) => Err(err),
     }
-}
-
-fn lock(path: &Path) -> io::Result<fs::File> {
-    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
-    // Keep this separate file in place: replacing the data file must not release
-    // the lock. Windows releases the exclusive handle even if the process exits.
-    fs::OpenOptions::new().write(true).create(true).truncate(false)
-        .share_mode(0).open(path.with_extension("lock"))
 }
 
 impl TodoList {
@@ -91,7 +83,7 @@ impl TodoList {
 
     // The UI must not show an edit as successful if the file could not be replaced.
     fn commit(&mut self, next: Vec<TodoItem>) -> io::Result<bool> {
-        let _lock = lock(&self.path)?;
+        let _lock = lock_file(&self.path)?;
         let current = read_saved(&self.path)?;
         if self.saved != current {
             // Indexes from the old view cannot be applied to new rows. Publish
@@ -237,7 +229,7 @@ mod tests {
                 .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
         let mut a = TodoList::open(path.clone())?;
         let mut b = TodoList::open(path.clone())?;
-        let guard = lock(&path)?;
+        let guard = lock_file(&path)?;
         assert!(b.add("blocked").is_err());
         assert!(!path.exists());
         drop(guard);

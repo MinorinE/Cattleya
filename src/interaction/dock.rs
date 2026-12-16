@@ -445,8 +445,7 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
             DragTarget::Island { offset, .. } => {
                 let saved = CONFIG.with(|slot| slot.borrow().island_offset_x);
                 if saved != offset {
-                    config::update_keys(&[("island_offset_x", &saved.to_string())]);
-                    settings::sync_external();
+                    settings::save_changes(&[("island_offset_x", &saved.to_string())]);
                 }
                 DOCK.with(|slot| slot.borrow_mut().wait_for_leave = !press.expanded);
             }

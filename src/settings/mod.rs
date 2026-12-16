@@ -9,7 +9,7 @@ mod widgets;
 
 use input::EditFont;
 use quota_page::Action as QuotaAction;
-pub(super) use input::{is_dialog_message, sync_external};
+pub(super) use input::{is_dialog_message, save_changes, sync_external};
 use scene::{Canvas, Graphics, CENTER, LEFT};
 use state::{Fade, Hit, Motion, Ui};
 pub(crate) use state::media_for_card;
@@ -422,7 +422,6 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
         let _ = ShowWindow(p.hwnd, SW_RESTORE);
         let _ = SetForegroundWindow(p.hwnd);
         let _ = SetFocus(p.hwnd);
-        sync_external();
         if let Some(i) = target {
             p.navigate(i);
         }
@@ -455,8 +454,8 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
         monitor = crate::interaction::monitor_bounds(main)?;
     }
     let work = monitor.rcWork;
-    let config = crate::with_system_autostart(Config::read_saved()
-        .unwrap_or_else(|_| crate::CONFIG.with(|slot| slot.borrow().clone())));
+    // Cancel restores the live card, never an unaccepted or rejected edit on disk.
+    let config = crate::with_system_autostart(crate::CONFIG.with(|slot| slot.borrow().clone()));
     let dpi = GetDpiForWindow(main);
     if dpi == 0 {
         return Err(Error::from_win32());
