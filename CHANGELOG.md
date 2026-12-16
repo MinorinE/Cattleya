@@ -15,7 +15,7 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 - Added four zero-dependency spectrum styles (`Bars`, `Mirror`, `Dots`, `Curve`) and optional lyrics and spectrum toggles for the folded `Strip` mode with background-integrated progress.
 - Added smooth position, size, corner-radius, and cross-fade transitions when switching dock modes or card styles, aligned newly entered `Strip` mode with the current island anchor, trimmed Mini borders, and streamlined Mini-to-Portrait morph rendering.
 - Added configurable global hotkeys (toggle card, play/pause, open To-Do or Clipboard), hover quick controls (middle-click play/pause and `Shift` + wheel system volume), and bounded `CF_DIB` clipboard image capture with rounded thumbnail previews and standard bottom-up `CF_DIB` writeback.
-- Fixed external quota endpoints to honor Windows system proxy settings (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`) while keeping local Antigravity loopback direct, relaxed remote timeouts, and separated manual refresh cooldown from automatic tab-entry cooldown.
+- Fixed the DeepSeek quota endpoint to honor Windows system proxy settings (`WINHTTP_ACCESS_TYPE_AUTOMATIC_PROXY`) while keeping local Antigravity loopback direct, relaxed remote timeouts, and separated manual refresh cooldown from automatic tab-entry cooldown.
 
 ## [v0.4.0] - 2026-12-14
 
