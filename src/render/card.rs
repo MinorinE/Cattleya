@@ -8,6 +8,7 @@ use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, TextStyle};
 use super::theme::ThemePalette;
 use super::{mini, modules::{self, Body}, portrait, Cache, CardManifest, GlyphMask, ModuleView, TitleMask};
+use super::notifications::NoticeFrame;
 #[cfg(test)]
 use super::layout::buttons;
 use crate::config::{CardStyle, Config, DockMode};
@@ -33,6 +34,13 @@ pub(super) struct DrawPass {
     pub(super) dynamic: bool,
     pub(super) controls: bool,
     pub(super) mask: bool,
+}
+
+#[derive(Clone, Copy)]
+struct IslandSpan {
+    right_edge: f32,
+    cover_right: f32,
+    cy: f32,
 }
 
 pub(super) const CONTROL_ORDER: [ControlButton; 4] = [
@@ -295,7 +303,8 @@ impl Cache {
                         surf.fill_rounded_rect(rect(x, anchor.1 - h, x + 2.5 * island_s, anchor.1 + h),
                             1.25 * island_s, tokens.ac, ac);
                     }
-                    self.draw_folded_island(surf, ctx, media.is_some(), island_s, ac, plate.right, anchor);
+                    self.draw_folded_island(surf, ctx, media.is_some(), island_s, ac,
+                        IslandSpan { right_edge: plate.right, cover_right: anchor.0, cy: anchor.1 });
                 }
             }
         }
@@ -306,7 +315,8 @@ impl Cache {
             }
             match &plan.body {
                 Body::Quota(layout) => self.draw_quota(surf, ctx, s, view, layout, ae)?,
-                Body::Notifications(layout) => self.draw_notifications(surf, ctx, s, m, view, layout, ae)?,
+                Body::Notifications(layout) => self.draw_notifications(surf, ctx,
+                    NoticeFrame { s, morph: m, opacity: ae }, view, layout)?,
                 Body::List(layout) => modules::draw_list(surf, ctx, s, view, layout, ae, &mut self.shelf_icons)?,
                 Body::DeepMusic(layout) => {
                     surf.set_opacity(ae * detail);
@@ -319,7 +329,7 @@ impl Cache {
                     surf.set_transform(k, ox, oy);
                     match c.card_style {
                         CardStyle::Horizontal => self.draw_horizontal(surf, ctx, media, s, layout,
-                            include_dynamic, include_controls)?,
+                            DrawPass { dynamic: include_dynamic, controls: include_controls, mask: apply_mask })?,
                         CardStyle::Portrait => self.draw_portrait(surf, ctx, media, s, layout, include_dynamic)?,
                     }
                 }
@@ -399,9 +409,10 @@ impl Cache {
 
     fn draw_folded_island(
         &self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, has_media: bool,
-        s: f32, ac: f32, right_edge: f32, (cover_right, cy): (f32, f32),
+        s: f32, ac: f32, span: IslandSpan,
     ) {
         let DrawCtx { c, tokens, a, .. } = ctx;
+        let IslandSpan { right_edge, cover_right, cy } = span;
         let tx = cover_right + ISLAND_TEXT_GAP * s;
         let text_end = right_edge - island_text_inset(has_media) * s;
         if let Some((_, title_h, title_w, mask)) = &self.island_title {
@@ -446,10 +457,10 @@ impl Cache {
         media: Option<&MediaSnapshot>,
         s: f32,
         music: &CompactMusic,
-        include_dynamic: bool,
-        include_controls: bool,
+        pass: DrawPass,
     ) -> Result<()> {
         let DrawCtx { c, tokens, fonts, write, a } = ctx;
+        let DrawPass { dynamic: include_dynamic, controls: include_controls, .. } = pass;
         let (w, h) = (music.size.cx as f32, music.size.cy as f32);
         let left = 98.0 * s;
         let right = w - 12.0 * s;

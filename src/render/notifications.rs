@@ -167,12 +167,20 @@ pub(crate) fn notice_back_hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) 
     morph >= 0.90 && inside(activity_button(card_rect_at(c, morph, 0.0, s), s), x, y)
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct NoticeFrame {
+    pub(super) s: f32,
+    pub(super) morph: f32,
+    pub(super) opacity: f32,
+}
+
 impl Cache {
     pub(super) unsafe fn draw_notifications(
-        &mut self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, s: f32,
-        morph: f32, view: ModuleView<'_>, g: &NotificationLayout, opacity: f32,
+        &mut self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>,
+        frame: NoticeFrame, view: ModuleView<'_>, g: &NotificationLayout,
     ) -> Result<()> {
         let DrawCtx { c, tokens: t, fonts, write, a } = ctx;
+        let NoticeFrame { s, morph, opacity } = frame;
         use NotificationHit::*;
         if !c.enable_notifications { return Ok(()); }
         let background = c.surface_style.background_alpha(c.bg_alpha);
@@ -466,7 +474,7 @@ mod tests {
             let tokens = ThemePalette::preset(c.theme);
             let ctx = DrawCtx { c, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
             unsafe {
-                r.cache.draw_notifications(&mut surf, ctx, 1.0, 1.0, view, &layout, 1.0)?;
+                r.cache.draw_notifications(&mut surf, ctx, NoticeFrame { s: 1.0, morph: 1.0, opacity: 1.0 }, view, &layout)?;
             }
             Ok(surf.pixels().to_vec())
         };
