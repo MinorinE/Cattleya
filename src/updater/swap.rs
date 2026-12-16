@@ -218,7 +218,7 @@ impl Backup {
     }
 }
 
-fn accept(packet: &str, live: &Path) -> Result<Backup> {
+fn accept(packet: &str, live: &Path) -> Result<(Backup, OwnedHandle)> {
     let mut fields = packet.split('.');
     let key = fields.next().ok_or_else(invalid)?;
     if !lower_hex(key, 32) { return Err(invalid()); }
@@ -254,11 +254,17 @@ fn accept(packet: &str, live: &Path) -> Result<Backup> {
         let file = File::from_raw_handle(image.0);
         // This acknowledges the handoff, not successful application startup.
         SetEvent(raw(&ready))?;
-        if WaitForSingleObject(raw(&parent), 25_000) != WAIT_OBJECT_0 {
-            return Err(io::Error::other("原程序尚未退出，保留备份"));
-        }
-        Ok(Backup { file, path: name })
+        Ok((Backup { file, path: name }, parent))
     }
+}
+
+fn wait_for_exit(parent: OwnedHandle, backup: Backup, timeout_ms: u32) -> Result<Backup> {
+    if unsafe { WaitForSingleObject(raw(&parent), timeout_ms) } != WAIT_OBJECT_0 {
+        return Err(io::Error::other(format!(
+            "未确认原程序退出，新版未启动。请先退出旧进程，再手动启动新版。\n旧版备份：{}", backup.path.display()
+        )));
+    }
+    Ok(backup)
 }
 
 pub(crate) fn resume() -> Result<Option<Backup>> {
@@ -268,7 +274,9 @@ pub(crate) fn resume() -> Result<Option<Backup>> {
         return Ok(None);
     };
     if args.next().is_some() { return Err(invalid()); }
-    accept(packet, &std::env::current_exe()?).map(Some)
+    // Before the ACK the parent owns recovery. Never prompt on an unverified packet.
+    let (backup, parent) = accept(packet, &std::env::current_exe()?)?;
+    wait_for_exit(parent, backup, 25_000).inspect_err(|e| crate::update_error(&e.to_string())).map(Some)
 }
 
 #[cfg(test)]
@@ -344,6 +352,18 @@ mod tests {
     }
 
     #[test]
+    fn handoff_timeout_preserves_backup_and_reports_its_path() -> Result<()> {
+        let path = scratch(&nonce()?);
+        fs::write(&path, b"previous")?;
+        let backup = Backup { file: File::open(&path)?, path: path.clone() };
+        let pending = unsafe { OwnedHandle::from_raw_handle(CreateEventW(None, true, false, None)?.0) };
+        let Err(error) = wait_for_exit(pending, backup, 0) else { panic!("unconfirmed exit") };
+        assert!(error.to_string().contains(path.to_string_lossy().as_ref()));
+        assert_eq!(fs::read(&path)?, b"previous");
+        fs::remove_file(path)
+    }
+
+    #[test]
     fn replacement_relaunch() -> Result<()> {
         use std::process::Command;
         use std::time::Duration;
@@ -351,7 +371,8 @@ mod tests {
         let label = "Cattleya portable.exe";
         let mode = std::env::args().find_map(|s| s.strip_prefix("--skip=").map(str::to_owned));
         if let Some(packet) = mode.as_deref().and_then(|s| s.strip_prefix("resume-")) {
-            let backup = accept(packet, &image)?;
+            let (backup, parent) = accept(packet, &image)?;
+            let backup = wait_for_exit(parent, backup, 25_000)?;
             let key = packet.split_once('.').ok_or_else(invalid)?.0;
             assert_eq!(backup.path(), image.with_file_name(format!(".cattleya-{key}.old")));
             assert!(backup.path().is_file());

@@ -200,18 +200,17 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_wpn_db);
         NOTIFICATIONS.replace(Some(engine));
     }
-    if c.enable_quota {
+    let quota_changed = if c.enable_quota {
         QUOTA.with(|slot| {
-            // The initial CONFIG already contains the saved flags on startup.
-            slot.borrow_mut().get_or_insert_with(|| {
-                let mut engine = quota::Quota::default();
-                engine.invalidate_profile();
-                engine
-            });
-        });
+            let mut engine = slot.borrow_mut();
+            let reloading = engine.is_some();
+            engine.get_or_insert_default().invalidate_profile() && reloading
+        })
     } else {
         stop_quota();
-    }
+        false
+    };
+    if quota_changed { try_update_renderer(render::Renderer::invalidate_quota); }
     if lyrics_changed {
         WORKER.with(|slot| {
             if let Some(worker) = slot.borrow().as_ref() { worker.configure(c); }
@@ -222,7 +221,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     if !c.enable_todo {
         if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
     }
-    if changed {
+    if changed || quota_changed {
         interaction::list_changed(true);
         interaction::discard_pointer(hwnd);
         select_module(MODULE.get());

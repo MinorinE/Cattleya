@@ -4,10 +4,10 @@ use std::{
     ffi::c_void,
     fs,
     io,
-    path::PathBuf,
+    path::{Path, PathBuf},
     ptr::{null, null_mut},
     rc::Rc,
-    sync::{atomic::{AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex},
+    sync::{atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering}, mpsc, Arc, Mutex},
     time::{Duration, Instant},
 };
 use windows::{
@@ -20,7 +20,7 @@ use windows::{
     },
 };
 
-use crate::config::{app_data_dir, write_atomic};
+use crate::config::{app_data_dir, lock_file, write_atomic};
 
 #[path = "quota_local.rs"]
 mod local;
@@ -82,6 +82,7 @@ const BINDING: &str = "Cattleya/4/GET https://api.deepseek.com/user/balance";
 pub(crate) struct Settings {
     pub(crate) enabled: [bool; 4],
     sealed: Vec<u8>,
+    saved: Option<String>, // Exact encrypted profile as opened, not a second copy of the input.
 }
 
 impl Settings {
@@ -95,16 +96,12 @@ impl Settings {
     }
 
     pub(crate) fn load() -> Checked<Self> {
-        let file = profile_path()?;
-        let data = match fs::read_to_string(file) {
-            Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Self::default()),
-            other => other.map_err(|_| INI_ERROR)?,
-        };
+        let Some(data) = read_profile(&profile_path()?)? else { return Ok(Self::default()) };
         Self::decode(&data)
     }
 
     fn decode(data: &str) -> Checked<Self> {
-        let mut settings = Self::default();
+        let mut settings = Self { saved: Some(data.to_owned()), ..Self::default() };
         let mut lines = data.lines();
         for (i, name) in SOURCES.iter().enumerate() {
             let rest = lines.next().and_then(|s| s.strip_prefix(name)).and_then(|s| s.strip_prefix('='))
@@ -134,14 +131,35 @@ impl Settings {
         text
     }
 
-    pub(crate) fn save(&self) -> Checked<()> {
-        write_atomic(&profile_path()?, &self.encode(), true).map_err(|_| STORE_ERROR)
+    pub(crate) fn save(&mut self) -> Checked<()> {
+        self.save_at(&profile_path()?)
+    }
+
+    fn save_at(&mut self, path: &Path) -> Checked<()> {
+        let _lock = lock_file(path).map_err(|_| STORE_ERROR)?;
+        if read_profile(path)? != self.saved {
+            return Err("额度配置已在别处更改，请重新打开额度页");
+        }
+        let text = self.encode();
+        if self.saved.as_deref() != Some(text.as_str()) {
+            write_atomic(path, &text, self.saved.is_some()).map_err(|_| STORE_ERROR)?;
+            self.saved = Some(text);
+        }
+        Ok(())
     }
 
     fn rows(&self) -> Vec<QuotaRow> {
         SOURCES.iter().enumerate().filter(|(i, _)| self.enabled[*i])
             .map(|(i, name)| QuotaRow { id: i as u64, name: name.to_string(), ..Default::default() })
             .collect()
+    }
+}
+
+fn read_profile(path: &Path) -> Checked<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(_) => Err(INI_ERROR),
     }
 }
 
@@ -224,7 +242,9 @@ thread_local! {
 pub(crate) struct Quota {
     snapshot: Rc<QuotaSnapshot>,
     sealed: Vec<u8>,
-    generation: Arc<AtomicU64>,
+    // The card epoch can change while unaffected rows of a batch stay valid.
+    generation: u64,
+    pending: Arc<[AtomicBool; 4]>,
     inbox: Option<mpsc::Receiver<Reply>>,
 }
 
@@ -233,28 +253,41 @@ impl Quota {
     pub(crate) fn snapshot(&self) -> Rc<QuotaSnapshot> { self.snapshot.clone() }
     pub(crate) fn epoch(&self) -> u64 { self.snapshot.epoch }
 
-    pub(crate) fn invalidate_profile(&mut self) {
-        self.apply_profile(Settings::load());
+    pub(crate) fn invalidate_profile(&mut self) -> bool {
+        self.apply_profile(Settings::load())
     }
 
-    fn apply_profile(&mut self, profile: Checked<Settings>) {
-        self.inbox = None;
-        let epoch = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
-        let mut view = QuotaSnapshot { epoch, ..Default::default() };
+    fn apply_profile(&mut self, profile: Checked<Settings>) -> bool {
+        let mut view = QuotaSnapshot { epoch: self.epoch(), ..Default::default() };
+        let mut keep = [false; 4];
+        let mut sealed = Vec::new();
         match profile {
             Ok(settings) => {
                 view.rows = settings.rows();
+                sealed = settings.sealed;
                 for row in &mut view.rows {
-                    if row.id == DEEPSEEK as u64 && self.sealed != settings.sealed { continue; }
+                    if row.id == DEEPSEEK as u64 && self.sealed != sealed { continue; }
                     if let Some(old) = self.snapshot.rows.iter().find(|old| old.id == row.id) {
+                        keep[row.id as usize] = true;
                         *row = old.clone();
                     }
                 }
-                self.sealed = settings.sealed;
             }
             Err(error) => view.error = Some(error),
         }
+        if self.inbox.is_some() {
+            // Never re-arm a cancelled request, even if a source is enabled again.
+            for (pending, valid) in self.pending.iter().zip(keep) {
+                if valid { view.loading |= pending.load(Ordering::Acquire); }
+                else { pending.store(false, Ordering::Release); }
+            }
+            if !view.loading { self.inbox = None; }
+        }
+        if self.epoch() != 0 && self.sealed == sealed && *self.snapshot == view { return false; }
+        self.sealed = sealed;
+        view.epoch = view.epoch.wrapping_add(1);
         self.snapshot = Rc::new(view);
+        true
     }
 
     fn due(&self, now: Instant, manual: bool) -> [bool; 4] {
@@ -271,7 +304,9 @@ impl Quota {
         if self.snapshot.loading { return None; }
         let due = self.due(now, manual);
         if !due.contains(&true) { return None; }
-        let id = self.generation.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        let id = self.epoch().wrapping_add(1);
+        self.generation = id;
+        self.pending = Arc::new(due.map(AtomicBool::new));
         let (tx, rx) = mpsc::channel();
         let view = Rc::make_mut(&mut self.snapshot);
         view.epoch = id;
@@ -282,26 +317,25 @@ impl Quota {
     }
 
     pub(crate) fn refresh(&mut self, hwnd: HWND, manual: bool) -> bool {
-        if self.snapshot.rows.is_empty() { return false; }
-        let Some(permit) = Permit::acquire() else { return false };
-        let Some((id, tx, due)) = self.begin(Instant::now(), manual) else { return false };
-        let generation = self.generation.clone();
+        let changed = self.invalidate_profile();
+        let Some(permit) = Permit::acquire() else { return changed };
+        let Some((id, tx, _)) = self.begin(Instant::now(), manual) else { return changed };
+        let pending = self.pending.clone();
         let target = hwnd.0 as isize;
         let rows = self.snapshot.rows.clone();
         let requests = REQUESTS.with(Arc::clone);
         let sealed = self.sealed.clone();
         let job = std::thread::Builder::new().name("quota".into()).spawn(move || {
             let _permit = permit;
-            let current = || generation.load(Ordering::Acquire) == id;
             let publish = |row| {
-                if current() && tx.send((id, row)).is_ok() {
+                if tx.send((id, row)).is_ok() {
                     unsafe { let _ = PostMessageW(HWND(target as _), WM_QUOTA_READY, WPARAM(0), LPARAM(0)); }
                 }
             };
             for mut row in rows {
-                if !current() { return; }
                 let i = row.id as usize;
-                if !due[i] { continue; }
+                let current = || pending[i].load(Ordering::Acquire);
+                if !current() { continue; }
                 let started = Cell::new(false);
                 let start = || {
                     if !current() { return Err(NOT_DUE); }
@@ -331,13 +365,15 @@ impl Quota {
 
     pub(crate) fn take_ready(&mut self) -> bool {
         let Some(inbox) = self.inbox.as_ref() else { return false };
-        let generation = self.generation.load(Ordering::Acquire);
+        let generation = self.generation;
         let mut changed = false;
         let mut done = false;
         for (id, result) in inbox.try_iter() {
             if id != generation { continue; }
             let view = Rc::make_mut(&mut self.snapshot);
             if let Some(row) = result {
+                // Configuration may change after the worker queued this row.
+                if !self.pending[row.id as usize].swap(false, Ordering::AcqRel) { continue; }
                 if let Some(slot) = view.rows.iter_mut().find(|slot| slot.id == row.id) {
                     *slot = row;
                     changed = true;
@@ -353,7 +389,7 @@ impl Quota {
     }
 
     pub(crate) fn clear_and_shrink(&mut self) {
-        self.generation.fetch_add(1, Ordering::AcqRel);
+        for pending in self.pending.iter() { pending.store(false, Ordering::Release); }
         self.inbox = None;
         self.sealed = Vec::new();
         self.snapshot = Rc::default();
@@ -551,6 +587,30 @@ mod tests {
     }
 
     #[test]
+    fn stale_editor_cannot_restore_a_cleared_key() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = std::env::temp_dir().join(format!("cattleya-quota-{}-{}", std::process::id(), unix_now()));
+        fs::create_dir(&dir)?;
+        let path = dir.join("quota-v4.dat");
+        let mut first = Settings::default();
+        first.bind_key(b"fixture-key")?;
+        first.save_at(&path)?;
+        let mut stale = Settings::decode(&fs::read_to_string(&path)?)?;
+        stale.enabled[CODEX] = true;
+        let held = lock_file(&path)?;
+        assert_eq!(stale.save_at(&path), Err(STORE_ERROR));
+        drop(held);
+        first.bind_key(&[])?;
+        first.save_at(&path)?;
+        assert!(stale.save_at(&path).is_err());
+        assert!(stale.enabled[CODEX] && stale.has_key());
+        assert_eq!(fs::read_to_string(&path)?, first.encode());
+        fs::remove_file(path.with_extension("lock"))?;
+        fs::remove_file(path)?;
+        fs::remove_dir(dir)?;
+        Ok(())
+    }
+
+    #[test]
     fn deepseek_validates_balances_and_currencies() -> Checked<()> {
         let row = balance(r#"{"balance_infos":[{"currency":"CNY","total_balance":"12.3400"}]}"#)?;
         assert_eq!(row.balance, "12.3400 CNY");
@@ -595,6 +655,28 @@ mod tests {
     }
 
     #[test]
+    fn unrelated_edits_keep_in_flight_rows_but_never_resurrect_a_cancelled_result() {
+        let mut q = Quota::default();
+        let both = || Settings { enabled: [true, false, false, true], sealed: vec![1], ..Default::default() };
+        q.apply_profile(Ok(both()));
+        let Some((id, tx, _)) = q.begin(Instant::now(), false) else { panic!("missing batch") };
+        assert!(!q.apply_profile(Ok(both())));
+        assert_eq!(q.epoch(), id);
+        let row = |i: usize| QuotaRow { id: i as u64, updated: "01:02".into(), ..Default::default() };
+        assert!(tx.send((id, Some(row(DEEPSEEK)))).is_ok());
+        assert!(q.apply_profile(Ok(Settings { sealed: vec![2], ..both() })));
+        assert!(q.snapshot.loading);
+        assert!(!q.pending[DEEPSEEK].load(Ordering::Acquire));
+        q.apply_profile(Ok(both()));
+        assert!(tx.send((id, Some(row(CODEX)))).is_ok());
+        assert!(tx.send((id, None)).is_ok());
+        assert!(q.take_ready());
+        assert_eq!(q.snapshot.rows[0].updated, "01:02");
+        assert!(q.snapshot.rows[1].updated.is_empty());
+        assert!(!q.snapshot.loading);
+    }
+
+    #[test]
     fn manual_refresh_uses_five_seconds_without_rearming_other_sources() {
         let mut q = Quota::default();
         let now = Instant::now();
@@ -617,7 +699,7 @@ mod tests {
     #[test]
     fn changing_the_deepseek_key_invalidates_its_balance() {
         let mut q = Quota::default();
-        let config = |key| Settings { enabled: [false, false, false, true], sealed: vec![key] };
+        let config = |key| Settings { enabled: [false, false, false, true], sealed: vec![key], ..Default::default() };
         q.apply_profile(Ok(config(1)));
         Rc::make_mut(&mut q.snapshot).rows[0].balance = "42 CNY".into();
         q.apply_profile(Ok(config(1)));

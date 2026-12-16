@@ -127,6 +127,14 @@ fn init_log() -> io::Result<()> {
     Ok(())
 }
 
+fn update_error(error: &str) {
+    let text: Vec<u16> = error.encode_utf16().chain([0]).collect();
+    unsafe {
+        let _ = MessageBoxW(HWND::default(), windows::core::PCWSTR(text.as_ptr()),
+            w!("Cattleya 更新"), MB_ICONERROR | MB_SETFOREGROUND);
+    }
+}
+
 fn main() -> ExitCode {
     if let Some(code) = notifications::cli() { return code; }
     let Ok(backup) = updater::resume() else { return ExitCode::FAILURE };
@@ -143,14 +151,10 @@ fn main() -> ExitCode {
         Err(error) => {
             log(format_args!("Startup or message loop failed: {error}"));
             if let Some(path) = recovery.filter(|p| p.is_file()) {
-                let text: Vec<u16> = format!(
+                update_error(&format!(
                     "更新后启动失败：{error}\n\n旧版备份：{}\n关闭此窗口后，先移开新版 EXE，再把备份改回原 EXE 文件名。",
                     path.display(),
-                ).encode_utf16().chain([0]).collect();
-                unsafe {
-                    let _ = MessageBoxW(HWND::default(), windows::core::PCWSTR(text.as_ptr()),
-                        w!("Cattleya 更新"), MB_ICONERROR | MB_SETFOREGROUND);
-                }
+                ));
             }
             ExitCode::FAILURE
         }
@@ -332,14 +336,10 @@ fn refresh_quota(manual: bool) -> bool {
     QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(|q| q.refresh(hwnd, manual)))
 }
 
-// Saving a profile replaces the entire request generation, even during a fetch.
 // Only apply_modules may create an engine; editing cannot opt a user into quota.
 unsafe fn reload_quota_after_edit() {
-    QUOTA.with(|slot| {
-        if let Some(engine) = slot.borrow_mut().as_mut() {
-            engine.invalidate_profile();
-        }
-    });
+    let changed = QUOTA.with(|slot| slot.borrow_mut().as_mut().is_some_and(quota::Quota::invalidate_profile));
+    if !changed { return; }
     runtime::try_update_renderer(render::Renderer::invalidate_quota);
     if MODULE.get() == ActiveModule::Quota {
         interaction::list_changed(true);

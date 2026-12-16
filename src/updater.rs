@@ -176,7 +176,7 @@ fn hex(bytes: &[u8]) -> String {
 }
 
 enum Outcome { Checked(Option<Release>), Restart }
-enum Job { Idle, Checking, Asking, Installing, Done(Result<Outcome>) }
+enum Job { Idle, Checking, Asking, Installing, RestartRequired, Done(Result<Outcome>) }
 static JOB: Mutex<Job> = Mutex::new(Job::Idle);
 
 fn state() -> std::sync::MutexGuard<'static, Job> {
@@ -186,6 +186,7 @@ fn state() -> std::sync::MutexGuard<'static, Job> {
 pub(crate) fn menu_item() -> (PCWSTR, bool) {
     match &*state() {
         Job::Idle => (w!("检查更新…"), true),
+        Job::RestartRequired => (w!("请手动重启"), false),
         Job::Installing | Job::Done(Ok(Outcome::Restart)) => (w!("正在更新…"), false),
         _ => (w!("正在检查更新…"), false),
     }
@@ -208,7 +209,16 @@ fn start(hwnd: HWND, release: Option<Release>) {
     let finish = move |result| {
         *state() = Job::Done(result);
         unsafe {
-            let _ = PostMessageW(HWND(target as _), WM_UPDATE_READY, WPARAM(0), LPARAM(0));
+            let hwnd = HWND(target as _);
+            if PostMessageW(hwnd, WM_UPDATE_READY, WPARAM(0), LPARAM(0)).is_err()
+                && SendNotifyMessageW(hwnd, WM_UPDATE_READY, WPARAM(0), LPARAM(0)).is_err()
+            {
+                // A lost notification must not trap the old process behind installing().
+                let mut job = state();
+                if let Job::Done(result) = &*job {
+                    *job = if matches!(result, Ok(Outcome::Restart)) { Job::RestartRequired } else { Job::Idle };
+                }
+            }
         }
     };
     if let Err(err) = std::thread::Builder::new().name("update".into()).spawn(move || {
@@ -244,7 +254,13 @@ pub(crate) unsafe fn ready(hwnd: HWND) {
             }
         }
         Ok(Outcome::Checked(None)) => { show(&format!("当前 {}，没有更新的稳定版。", TAG), MB_ICONINFORMATION); }
-        Ok(Outcome::Restart) => { let _ = crate::destroy_main(hwnd); }
+        Ok(Outcome::Restart) => {
+            if let Err(err) = crate::destroy_main(hwnd) {
+                *state() = Job::RestartRequired;
+                show(&format!("新版已安装，但原程序退出失败：{err}。请手动退出并重启。"), MB_ICONWARNING);
+                return;
+            }
+        }
         Err(err) => {
             show(&format!("更新未完成：{err}。\n请检查网络或目录写入权限，必要时保留原程序备份。"), MB_ICONWARNING);
         }
