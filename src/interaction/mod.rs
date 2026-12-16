@@ -147,6 +147,11 @@ pub(crate) unsafe fn clear_pointer(hwnd: HWND) {
     if GetCapture() == hwnd { let _ = ReleaseCapture(); }
 }
 
+pub(super) fn volume_blocks(x: i32, y: i32) -> bool {
+    crate::RENDERER.with(|slot| slot.try_borrow().is_ok_and(|renderer|
+        renderer.as_ref().is_some_and(|r| r.volume_blocks(x, y))))
+}
+
 fn media_pointer_ready() -> bool {
     !inline_edit::is_open() && !pointer_busy() && !crate::FULLSCREEN_HIDDEN.get()
         && !CONFIG.with(|c| c.borrow().click_through) && !crate::runtime::switching()
@@ -222,6 +227,14 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
         warn("cancel target", redraw(hwnd));
     }
     match message {
+        WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN => {
+            let mut point = POINT::default();
+            if GetCursorPos(&mut point).is_ok() && ScreenToClient(hwnd, &mut point).as_bool()
+                && volume_blocks(point.x, point.y) {
+                return Some(LRESULT(MA_NOACTIVATE as isize));
+            }
+            None
+        }
         WM_MBUTTONUP => {
             if !SKIP_MIDDLE_UP.take() && media_pointer_ready() && IsWindowVisible(hwnd).as_bool()
                 && on_card(hwnd, lparam) {
@@ -349,6 +362,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
             if settling() || !on_card(hwnd,lparam) {return Some(LRESULT(0));}
             if pointer_busy() { return Some(LRESULT(0)); }
             let (x, y) = mouse_xy(lparam);
+            if volume_blocks(x, y) { return Some(LRESULT(0)); }
             if inline_edit::is_open() {
                 let hit = target_at(hwnd, x, y);
                 if !matches!(hit, Some(CardTarget::Row(a)) if a.object.is_some()) {
@@ -431,7 +445,7 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                 if GetCapture() != hwnd || ReleaseCapture().is_err() { return Some(LRESULT(0)); }
                 let (x, y) = mouse_xy(lparam);
                 HOVER.set(target_at(hwnd, x, y).and_then(CardTarget::playback));
-                if !press.valid(hwnd, x, y) {
+                if volume_blocks(x, y) || !press.valid(hwnd, x, y) {
                     if matches!(press, CardTarget::Control(..)) { warn("cancel control", redraw(hwnd)); }
                     return Some(LRESULT(0));
                 }

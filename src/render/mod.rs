@@ -159,6 +159,7 @@ pub(crate) struct Renderer {
     suspended: bool,
     animation: Animation,
     pub(crate) volume: animation::VolumeHud,
+    volume_hit: Option<volume::VolumeLayout>,
     mini: mini::Motion,
     mini_stamp: Option<mini::Stamp>,
     morph: Spring,
@@ -197,6 +198,7 @@ impl Renderer {
             suspended: false,
             animation: Animation::new(),
             volume: Default::default(),
+            volume_hit: None,
             mini: mini::Motion::new(Instant::now()),
             mini_stamp: None,
             morph: Spring::fixed(initial, Instant::now()),
@@ -217,6 +219,10 @@ impl Renderer {
 
     pub(crate) fn presented_card(&self, pose: CardPose) -> Option<&CardManifest> {
         self.presented.as_ref().filter(|card| card.pose == pose)
+    }
+
+    pub(crate) fn volume_blocks(&self, x: i32, y: i32) -> bool {
+        self.volume_hit.is_some_and(|zone| zone.blocks(x, y))
     }
 
     pub fn morph(&self) -> f32 {
@@ -325,6 +331,7 @@ impl Renderer {
 
     pub fn clear_static_cache(&mut self) {
         self.presented = None;
+        self.volume_hit = None;
         self.cache.clear_static_base();
     }
 
@@ -406,6 +413,7 @@ impl Renderer {
     ) -> Result<Pace> {
         // An unsuccessful/partial frame cannot leave the old hit map live.
         let prior = self.presented.take();
+        self.volume_hit = None;
         let now = Instant::now();
         let old_morph = self.morph.value;
         let old_depth = self.depth.value;
@@ -541,8 +549,9 @@ impl Renderer {
         if self.cache.karaoke.placement.is_some() {
             self.cache.karaoke.draw(&mut Surface::new(dib), &tokens)?;
         }
-        if self.volume.visibility > 0.0 {
-            self.cache.draw_volume(&mut Surface::new(dib), &self.volume, c, &tokens, &plan, &self.write)?;
+        let volume_hit = (self.volume.visibility > 0.0).then(|| volume::VolumeLayout::new(&self.volume, c, &plan));
+        if let Some(layout) = volume_hit {
+            self.cache.draw_volume(&mut Surface::new(dib), &self.volume, c, &tokens, layout, &self.write)?;
         }
         let shape = switch::Shape::card(c, &plan);
         let origin = if self.switch.is_some() || resumed {
@@ -563,6 +572,7 @@ impl Renderer {
         } else { None };
         // Move and publish the matching pixels in one layered-window update.
         dib.publish(hwnd, 255, origin.as_ref())?;
+        self.volume_hit = volume_hit;
         self.last_shape = Some(shape);
         self.presented = (pose.morph >= 0.90 && view.activity.is_none()).then_some(plan);
         self.cache.list_key = list_key;

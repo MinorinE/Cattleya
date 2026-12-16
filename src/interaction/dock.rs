@@ -458,7 +458,7 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
         Release::Notice(pressed) => {
             let (x, y) = mouse_xy(lparam);
             let dpi = GetDpiForWindow(hwnd);
-            if dpi != 0 && on_card(hwnd, lparam)
+            if dpi != 0 && !super::volume_blocks(x, y) && on_card(hwnd, lparam)
                 && CONFIG.with(|slot| crate::notice::hit(&slot.borrow(), dpi, MORPH.get(), x, y)) == Some(pressed)
             {
                 crate::notice::release(hwnd, pressed);
@@ -466,14 +466,17 @@ pub(super) unsafe fn release_card(hwnd: HWND, press: CardPress, lparam: LPARAM) 
         }
         Release::ToggleDepth => {
             let (x, y) = mouse_xy(lparam);
-            if render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)
+            if !super::volume_blocks(x, y) && render::details_visible(DEEP_T.get()) && on_card(hwnd, lparam)
                 && presented(hwnd, |card| CardTarget::on_card(card, x, y).is_none()
                     && card.track_at(x, y).is_none()) == Some(true)
                 && resize_grip(hwnd, x, y).is_none() {
                 toggle_depth();
             }
         }
-        Release::Expand => expand_on_click(),
+        Release::Expand => {
+            let (x, y) = mouse_xy(lparam);
+            if !super::volume_blocks(x, y) { expand_on_click(); }
+        }
     }
     Ok(())
 }

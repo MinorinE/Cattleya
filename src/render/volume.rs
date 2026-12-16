@@ -7,11 +7,22 @@ use std::f32::consts::FRAC_1_SQRT_2;
 use windows::core::{w, Result};
 use windows::Win32::Graphics::DirectWrite::{IDWriteFactory2, DWRITE_FONT_WEIGHT_BOLD};
 
-impl Cache {
-    pub(super) unsafe fn draw_volume(&mut self, surf: &mut Surface<'_>, hud: &VolumeHud,
-        c: &Config, colors: &ThemePalette, plan: &CardManifest, write: &IDWriteFactory2) -> Result<()> {
+#[derive(Clone, Copy)]
+pub(super) struct VolumeLayout {
+    plate: RectF,
+    unit: f32,
+    open: f32,
+    cx: f32,
+    cy: f32,
+    half: f32,
+    radius: f32,
+    stacked: bool,
+    folded: bool,
+}
+
+impl VolumeLayout {
+    pub(super) fn new(hud: &VolumeHud, c: &Config, plan: &CardManifest) -> Self {
         let plate = RectF::from(plan.bounds);
-        surf.set_clip(plate);
         let (s, m) = (plan.pose.scale, plan.pose.morph);
         let open = smooth((m - 0.15) / 0.55);
         let folded_scale = match c.dock_mode {
@@ -41,6 +52,28 @@ impl Cache {
                 }
             }
             half = lerp(half, room, open);
+        }
+        Self { plate, unit, open, cx, cy, half, radius, stacked, folded: m < 0.90 }
+    }
+
+    pub(super) fn blocks(self, x: i32, y: i32) -> bool {
+        let (x, y) = (x as f32 + 0.5, y as f32 + 0.5);
+        if x < self.plate.left || x >= self.plate.right || y < self.plate.top || y >= self.plate.bottom {
+            return false;
+        }
+        // Folded captions (including notification badges) are replaced by the HUD.
+        if self.folded || self.stacked { return true; }
+        rrect_sdf(x, y, self.cx, self.cy, (self.half - self.radius).max(0.0), 0.0, self.radius) <= 0.0
+    }
+}
+
+impl Cache {
+    pub(super) unsafe fn draw_volume(&mut self, surf: &mut Surface<'_>, hud: &VolumeHud,
+        c: &Config, colors: &ThemePalette, layout: VolumeLayout, write: &IDWriteFactory2) -> Result<()> {
+        let VolumeLayout { plate, unit, open, cx, cy, half, radius, stacked, .. } = layout;
+        let height = plate.bottom - plate.top;
+        surf.set_clip(plate);
+        if open > 0.0 && !stacked {
             let pill = rect(cx - half, cy - radius, cx + half, cy + radius);
             surf.set_opacity(hud.visibility * open);
             let shadow = RectF { top: pill.top + 1.5 * unit, bottom: pill.bottom + 1.5 * unit, ..pill };
@@ -131,6 +164,28 @@ mod tests {
     use std::time::{Duration, Instant};
 
     #[test]
+    fn volume_blocks_covered_shelf_clear_and_folded_badges_not_uncovered_tabs() {
+        use crate::render::ModuleHit;
+        let now = Instant::now();
+        let mut hud = VolumeHud::default();
+        hud.trigger(crate::audio::VolumeState { previous: 0.4, level: 0.5, muted: false }, 1, now);
+        hud.sample(now + Duration::from_millis(300));
+        let c = Config { dock_mode: DockMode::Floating, width: 224, ..Default::default() };
+        let shelf = [crate::shelf::Row { id: 1, item: crate::shelf::Item::Text("fixture".into()) }];
+        let plan = CardManifest::sample(&c, ActiveModule::Shelf, 1.0, 1.0, 0.0,
+            ModuleView { shelf: &shelf, ..Default::default() });
+        let layout = VolumeLayout::new(&hud, &c, &plan);
+        assert_eq!(plan.action(180, 45).map(|action| action.hit), Some(ModuleHit::ShelfClear));
+        assert!(layout.blocks(180, 45));
+        assert!(plan.control(95, 10).is_some());
+        assert!(!layout.blocks(95, 10));
+        let c = Config { dock_mode: DockMode::IslandTop, enable_notifications: true, ..c };
+        let plan = CardManifest::sample(&c, ActiveModule::Notifications, 1.0, 0.0, 0.0, ModuleView::default());
+        let r = plan.bounds;
+        assert!(VolumeLayout::new(&hud, &c, &plan).blocks((r.left + r.right) / 2, (r.top + r.bottom) / 2));
+    }
+
+    #[test]
     fn volume_stays_inside_the_plate_and_clear_of_music_controls() -> Result<()> {
         let mut renderer = unsafe { Renderer::new(0.0)? };
         let start = Instant::now();
@@ -146,7 +201,8 @@ mod tests {
             let mut surf = unsafe { Surface::new(&mut dib) };
             surf.clear();
             unsafe {
-                renderer.cache.draw_volume(&mut surf, &renderer.volume, &c, &ThemePalette::preset(c.theme), &plan, &renderer.write)?;
+                renderer.cache.draw_volume(&mut surf, &renderer.volume, &c, &ThemePalette::preset(c.theme),
+                    VolumeLayout::new(&renderer.volume, &c, &plan), &renderer.write)?;
             }
             assert!(surf.pixels().iter().any(|&p| p != 0));
             for (i, &p) in surf.pixels().iter().enumerate() {
