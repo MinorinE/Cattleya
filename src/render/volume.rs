@@ -186,6 +186,51 @@ mod tests {
     }
 
     #[test]
+    fn published_volume_frame_blocks_shelf_clear_until_the_overlay_disappears() -> Result<()> {
+        use windows::Win32::Foundation::{HINSTANCE, LPARAM, WPARAM};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::{HiDpi::GetDpiForWindow, WindowsAndMessaging::*};
+        use crate::shelf::{Item, Row, ROWS};
+        let c = Config { dock_mode: DockMode::Floating, width: 224, ..Default::default() };
+        crate::CONFIG.set(c.clone());
+        crate::interaction::MODULE.set(ActiveModule::Shelf);
+        let rows = std::rc::Rc::new(vec![Row { id: 1, item: Item::Text("fixture".into()) }]);
+        ROWS.replace(rows.clone());
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+                -30000, -30000, 224, 126, None, None, instance, None)?;
+            let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            let dpi = GetDpiForWindow(hwnd);
+            let scale = crate::render::effective_scale(&c, dpi);
+            let x = (180.0 * scale).round() as i32;
+            let y = (45.0 * scale).round() as i32;
+            let l = LPARAM((x | y << 16) as isize);
+            let mut renderer = Renderer::new(1.0)?;
+            let now = Instant::now() - Duration::from_millis(300);
+            renderer.volume.trigger(crate::audio::VolumeState { previous: 0.4, level: 0.5, muted: false }, 1, now);
+            renderer.paint(hwnd, &c, dpi, None, None, true, false, ActiveModule::Shelf,
+                ModuleView { shelf: &rows, ..Default::default() }, None, None)?;
+            assert!(renderer.volume_blocks(x, y));
+            crate::RENDERER.set(Some(renderer));
+            let click = |msg| crate::interaction::pointer_message(hwnd, msg, WPARAM(0), l);
+            assert!(click(WM_LBUTTONDOWN).is_some());
+            assert!(!crate::interaction::pointer_busy());
+            assert!(click(WM_LBUTTONUP).is_some());
+            assert_eq!(ROWS.with(|slot| slot.borrow().len()), 1);
+            crate::runtime::try_update_renderer(|r| r.volume = Default::default());
+            crate::frame::redraw(hwnd)?;
+            assert!(click(WM_LBUTTONDOWN).is_some());
+            assert!(click(WM_LBUTTONUP).is_some());
+            assert!(ROWS.with(|slot| slot.borrow().is_empty()));
+            crate::frame::stop_timers(hwnd);
+            crate::RENDERER.take();
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn volume_stays_inside_the_plate_and_clear_of_music_controls() -> Result<()> {
         let mut renderer = unsafe { Renderer::new(0.0)? };
         let start = Instant::now();
