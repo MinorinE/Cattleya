@@ -771,7 +771,7 @@ mod frame_tests {
         let c = Config { settings_w: 1400, settings_h: 850, ..Default::default() };
         let work = RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
         for (dpi, expected) in [(96, (1400, 850)), (192, (2800, 1497))] {
-            let (at, size) = settings_placement(&c, work, RECT::default(), dpi);
+            let (at, size) = settings_placement(&c, RECT::default(), work, dpi);
             assert_eq!((size.cx, size.cy), expected);
             assert!(at.x >= work.left && at.x + size.cx <= work.right);
             assert!(at.y >= work.top && at.y + size.cy <= work.bottom);
