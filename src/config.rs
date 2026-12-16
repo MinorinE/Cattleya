@@ -562,7 +562,9 @@ impl Config {
     }
 
     fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
-        let mut config = Self::default();
+        // A legacy INI with no Shelf key keeps its old modules and canvas.
+        // New installs use template(), which writes the explicit default.
+        let mut config = Self { enable_shelf: false, ..Self::default() };
         let mut legacy_portrait = false;
         let mut has_card_style = false;
         let mut has_card_scale = false;
@@ -702,7 +704,9 @@ mod tests {
     fn ini_round_trips_defaults_modules_themes_and_modes() {
         for original in ["", Config::template().as_str(), "# legacy\r\nx=10"] {
             let (mut c, _) = Config::parse(original, |w| panic!("{w}"));
-            assert!(c.enable_shelf && c.toolbox_enabled() && !c.enable_lyrics && c.netease_log_progress && c.netease_cdp_port == 0);
+            assert_eq!(c.enable_shelf, original.contains("enable_shelf=true"));
+            assert_eq!(c.toolbox_enabled(), c.enable_shelf);
+            assert!(!c.enable_lyrics && c.netease_log_progress && c.netease_cdp_port == 0);
             c.enable_shelf = false;
             assert!(!c.toolbox_enabled());
             c.enable_todo = true;
@@ -739,6 +743,18 @@ mod tests {
             assert_eq!((c.theme, c.bg_alpha), (theme, theme.preset_alpha()));
             assert!(!c.has_custom_colors());
         }
+    }
+
+    #[test]
+    fn legacy_configs_keep_the_pre_shelf_canvas_at_high_dpi() {
+        let legacy = "width=1280\r\nheight=400\r\ncard_scale=1\r\n";
+        let old = Config::parse(legacy, |w| panic!("{w}")).0;
+        assert!(!old.enable_shelf && crate::render::card_size_within_budget(&old, 192));
+        let explicit = Config::parse(&format!("{legacy}enable_shelf=true"), |w| panic!("{w}")).0;
+        assert!(explicit.enable_shelf && !crate::render::card_size_within_budget(&explicit, 192));
+        let off = Config::parse(&format!("{legacy}enable_shelf=false"), |w| panic!("{w}")).0;
+        assert_eq!(off.enable_shelf, old.enable_shelf);
+        assert!(Config::parse(&Config::template(), |w| panic!("{w}")).0.enable_shelf);
     }
 
     #[test]
