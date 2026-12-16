@@ -89,12 +89,13 @@ impl NotificationLayout {
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let left = (body.left + pad).round();
         let right = (body.right - pad).round();
-        let top = body.top + if deep { 8.0 * s } else { 2.0 * s };
-        let bottom = top + if deep { 26.0 * s } else { 18.0 * s };
+        let tall = deep && body.bottom - body.top >= 106.0 * s;
+        let top = body.top + if tall { 8.0 * s } else { 2.0 * s };
+        let bottom = top + if tall { 26.0 * s } else { 18.0 * s };
         let clear_all = (deep && !entries.is_empty()).then(|| rect(right - 54.0 * s, top, right, bottom));
         let heading = rect(left, top, clear_all.map_or(right, |r| r.left - 5.0 * s), bottom);
-        let y = bottom + if deep { 8.0 * s } else { 2.0 * s };
-        let end = body.bottom - if deep { 10.0 * s } else { 5.0 * s };
+        let y = bottom + if tall { 8.0 * s } else { 2.0 * s };
+        let end = body.bottom - if tall { 10.0 * s } else { 5.0 * s };
         let list = rect(left, y, right, end.max(y));
         let height = list.bottom - list.top;
         let capacity = if deep { (height / (54.0 * s)).floor() as usize } else { 2 };
@@ -392,6 +393,19 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn bitmap_limited_deep_notifications_keep_a_scrollable_row() {
+        let c = Config { dock_mode: DockMode::Floating, width: 1024, height: 96, card_scale: 1.60, ..config() };
+        let s = super::super::effective_scale(&c, 240);
+        let n = sample(3);
+        let view = ModuleView { notifications: Some(&n), scroll: 1, ..Default::default() };
+        let g = NotificationLayout::new(&c, s, 1.0, 1.0, view);
+        assert_eq!(g.rows.len(), 1);
+        assert_eq!(g.max_scroll(), 2);
+        assert_eq!(g.first, 1);
+        assert!(g.clear_all.is_some_and(|r| r.bottom <= g.list.top));
     }
 
     #[test]

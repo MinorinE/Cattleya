@@ -127,19 +127,22 @@ impl ModuleLayout {
         let can_clear = can_clear && !(todo && view.save_failed);
         let pad = (if deep { 14.0 } else { 10.0 }) * s;
         let (left, right) = ((body.left + pad).round(), (body.right - pad).round());
-        let top = body.top + (if deep { 9.0 } else { 3.0 }) * s;
-        let input = (deep && todo).then(|| rect(left, top, right, top + 34.0 * s));
-        let list_top = input.map_or(top, |r| r.bottom + 6.0 * s);
-        let bottom = body.bottom - (if deep { 10.0 } else { 5.0 }) * s;
+        // A wide card can exhaust the bitmap budget before L3 grows vertically.
+        // Compact the chrome, not the rows or their hit rectangles.
+        let tall = deep && (!todo || body.bottom - body.top >= 127.0 * s);
+        let top = body.top + (if tall { 9.0 } else { 3.0 }) * s;
+        let input = (deep && todo).then(|| rect(left, top, right, top + (if tall { 34.0 } else { 24.0 }) * s));
+        let list_top = input.map_or(top, |r| r.bottom + (if tall { 6.0 } else { 4.0 }) * s);
+        let bottom = body.bottom - (if tall { 10.0 } else { 5.0 }) * s;
         let (cx, _) = center(body);
         let half = (0.5 * (right - left)).min(61.0 * s);
         let footer = if shelf {
             rect(right - 54.0 * s, top, right, top + (if deep { 26. } else { 20. }) * s)
         } else {
-            rect(cx - half, bottom - (if deep { 28.0 } else { 20.0 }) * s, cx + half, bottom)
+            rect(cx - half, bottom - (if tall { 28.0 } else { 20.0 }) * s, cx + half, bottom)
         };
         let (list_top, list_bottom) = if shelf { (footer.bottom + 2. * s, bottom) }
-            else { (list_top, footer.top - if deep { 5.0 * s } else { 0.0 }) };
+            else { (list_top, footer.top - (if tall { 5.0 } else if deep { 2.0 } else { 0.0 }) * s) };
         let available = (list_bottom - list_top).max(0.0);
         let capacity = if shelf {
             ((available / (32. * s)).floor() as usize).min(if deep { 16 } else { 3 })
@@ -684,6 +687,19 @@ mod tests {
         }
         assert_eq!(preview("\r\n甲\t乙\u{2028}丙"), "甲 乙 丙");
         assert_eq!(preview(&"琴".repeat(999)).chars().count(), 257);
+    }
+
+    #[test]
+    fn bitmap_limited_deep_todo_preserves_input_and_scrollable_row() {
+        let c = Config { width: 960, height: 96, card_scale: 1.60, ..sample() };
+        let s = super::super::effective_scale(&c, 240);
+        let todos: Vec<_> = (1..=3).map(|id| TodoItem { id, done: false, text: id.to_string() }).collect();
+        let view = ModuleView { todos: &todos, scroll: 1, ..Default::default() };
+        let g = ModuleLayout::new(&c, s, 1.0, 1.0, ActiveModule::Todo, view);
+        assert!(g.input_rect().is_some_and(|r| r.bottom as f32 <= g.list.top));
+        assert_eq!(g.rows.len(), 1);
+        assert_eq!(g.max_scroll(), 2);
+        assert_eq!(at(&g, g.rows[0].primary), Some(ModuleHit::TodoToggle(1)));
     }
 
     #[test]

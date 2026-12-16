@@ -51,15 +51,16 @@ impl QuotaLayout {
         let pad = if deep { 14.0 * s } else { 11.0 * s };
         let left = (body.left + pad).round();
         let right = (body.right - pad).round();
-        let top = body.top + if deep { 8.0 * s } else { 3.0 * s };
-        let bottom = top + if deep { 27.0 * s } else { 22.0 * s };
+        let tall = deep && body.bottom - body.top >= 119.0 * s;
+        let top = body.top + if tall { 8.0 * s } else { 3.0 * s };
+        let bottom = top + if tall { 27.0 * s } else { 22.0 * s };
         let refresh = rect(right - 50.0 * s, top, right, bottom);
         let config = (deep || total == 0).then(|| {
             rect(refresh.left - 47.0 * s, top, refresh.left - 5.0 * s, bottom)
         });
         let title = rect(left, top, config.unwrap_or(refresh).left - 4.0 * s, bottom);
-        let list_top = bottom + if deep { 8.0 * s } else { 2.0 * s };
-        let list_bottom = (body.bottom - if deep { 12.0 * s } else { 7.0 * s }).max(list_top);
+        let list_top = bottom + if tall { 8.0 * s } else { 2.0 * s };
+        let list_bottom = (body.bottom - if tall { 12.0 * s } else if deep { 4.0 * s } else { 7.0 * s }).max(list_top);
         let list = rect(left, list_top, right, list_bottom);
         let height = list_bottom - list_top;
         let capacity = if deep { (height / (64.0 * s)).floor() as usize } else { 2 };
@@ -388,6 +389,18 @@ mod tests {
         let (x, y) = center(g.list);
         assert!(g.in_list(x, y));
         assert_eq!(g.hit_test(x, y), None);
+    }
+
+    #[test]
+    fn bitmap_limited_deep_quota_keeps_a_scrollable_row() {
+        let c = Config { dock_mode: DockMode::Floating, width: 960, height: 96, card_scale: 1.60, ..sample() };
+        let s = super::super::effective_scale(&c, 240);
+        let q = QuotaSnapshot { rows: vec![QuotaRow::default(); 3], ..Default::default() };
+        let view = ModuleView { quota: Some(&q), scroll: 1, ..Default::default() };
+        let g = QuotaLayout::new(&c, s, 1.0, 1.0, view);
+        assert!(g.refresh.bottom <= g.list.top);
+        assert_eq!(g.max_scroll(), 2);
+        assert_eq!(g.rows().map(|(i, _)| i).collect::<Vec<_>>(), [1]);
     }
 
     #[test]
