@@ -23,6 +23,7 @@ mod smtc;
 mod todo;
 mod updater;
 mod win32;
+mod winhttp;
 
 use std::fs::{File, OpenOptions};
 use std::io::{self, Write};

@@ -812,44 +812,23 @@ fn string<'a>(src: &mut &'a str) -> Option<String> {
     None
 }
 
-type Raw = *mut c_void;
+use crate::winhttp::{
+    wide, Handle as Http, WinHttpConnect, WinHttpOpenRequest, WinHttpQueryHeaders,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetTimeouts,
+};
 
-#[link(name = "winhttp")]
-extern "system" {
-    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> Raw;
-    fn WinHttpConnect(session: Raw, host: *const u16, port: u16, reserved: u32) -> Raw;
-    fn WinHttpOpenRequest(conn: Raw, method: *const u16, path: *const u16, version: *const u16,
-        referer: *const u16, types: *const *const u16, flags: u32) -> Raw;
-    fn WinHttpSetTimeouts(h: Raw, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
-    fn WinHttpSetOption(h: Raw, option: u32, value: Raw, len: u32) -> i32;
-    fn WinHttpSendRequest(req: Raw, headers: *const u16, len: u32, data: Raw, n: u32, total: u32, context: usize) -> i32;
-    fn WinHttpReceiveResponse(req: Raw, reserved: Raw) -> i32;
-    fn WinHttpQueryHeaders(req: Raw, info: u32, header: *const u16, data: Raw, len: *mut u32, index: *mut u32) -> i32;
-    fn WinHttpReadData(req: Raw, data: Raw, len: u32, read: *mut u32) -> i32;
-    fn WinHttpCloseHandle(h: Raw) -> i32;
-}
-
-struct Http(Raw);
-
-impl Drop for Http {
-    fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } }
-}
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
-impl Http {
-    fn new(raw: Raw) -> Option<Self> { (!raw.is_null()).then(|| Self(raw)) }
-
-    fn header(&self, name: &str) -> Option<String> {
-        let mut data = [0u16; 128];
-        let mut size = std::mem::size_of_val(&data) as u32;
-        unsafe {
-            if WinHttpQueryHeaders(self.0, 65535, wide(name).as_ptr(), data.as_mut_ptr().cast(),
-                &mut size, null_mut()) == 0 { return None; }
-        }
-        String::from_utf16(data.get(..size as usize / 2)?).ok()
+fn response_header(req: &Http, name: &str) -> Option<String> {
+    let mut data = [0u16; 128];
+    let mut size = std::mem::size_of_val(&data) as u32;
+    unsafe {
+        if WinHttpQueryHeaders(req.0, 65535, wide(name).as_ptr(), data.as_mut_ptr().cast(),
+            &mut size, null_mut()) == 0 { return None; }
     }
+    String::from_utf16(data.get(..size as usize / 2)?).ok()
 }
+
+
 
 // Synchronous WinHTTP calls are confined to the dedicated worker. Bound each
 // phase and stop on cancellation between reads, even for a slow stream.
@@ -858,10 +837,7 @@ fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -
     let library = host == "lrclib.net";
     let until = Instant::now() + Duration::from_secs(if library { 12 } else { 8 });
     unsafe {
-        const AUTOMATIC_PROXY: u32 = 4;
-        let agent = wide(AGENT);
-        let session = Http::new(WinHttpOpen(agent.as_ptr(), AUTOMATIC_PROXY, null(), null(), 0))
-            .or_else(|| Http::new(WinHttpOpen(agent.as_ptr(), 0, null(), null(), 0)))?;
+        let session = Http::open_auto(AGENT)?;
         let (dns, connect, send, receive) = if library { (2500, 3000, 2000, 5000) } else { (2000, 2500, 1500, 4000) };
         if WinHttpSetTimeouts(session.0, dns, connect, send, receive) == 0 { return None; }
         let conn = Http::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
@@ -872,23 +848,20 @@ fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -
         if WinHttpSetOption(req.0, 63, (&mut disable as *mut u32).cast(), 4) == 0 || !current()
             || WinHttpSendRequest(req.0, null(), 0, null_mut(), 0, 0, 0) == 0 || !current()
             || WinHttpReceiveResponse(req.0, null_mut()) == 0 { return None; }
-        let mut code = 0u32;
-        let mut size = 4;
-        if WinHttpQueryHeaders(req.0, 19 | 0x20000000, null(), (&mut code as *mut u32).cast(),
-            &mut size, null_mut()) == 0 { return None; }
+        let code = req.status_code()?;
         if !library { crate::log(format_args!("lyrics: {host} HTTP {code}")); }
         match code {
             200 => {}
             404 if library => return Some("[]".to_owned()), // a normal miss, still try search
             429 | 503 if library => {
-                let seconds = req.header("Retry-After").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(60);
+                let seconds = response_header(&req, "Retry-After").and_then(|s| s.trim().parse::<u32>().ok()).unwrap_or(60);
                 *throttle = Instant::now() + Duration::from_secs(u64::from(seconds) + 1);
                 return None;
             }
             _ => return None,
         }
         if library {
-            let mime = req.header("Content-Type")?;
+            let mime = response_header(&req, "Content-Type")?;
             if !mime.split(';').next()?.trim().eq_ignore_ascii_case("application/json") { return None; }
         }
         let mut bytes = Vec::new();

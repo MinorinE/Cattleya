@@ -1,28 +1,13 @@
 //! Only DeepSeek follows Windows proxy settings. No redirects, cookies or automatic authentication.
 use super::*;
 
-type Raw = *mut c_void;
-#[link(name = "winhttp")]
-extern "system" {
-    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> Raw;
-    fn WinHttpSetTimeouts(h: Raw, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
-    fn WinHttpConnect(session: Raw, host: *const u16, port: u16, reserved: u32) -> Raw;
-    fn WinHttpOpenRequest(conn: Raw, method: *const u16, path: *const u16, version: *const u16,
-        referer: *const u16, types: *const *const u16, flags: u32) -> Raw;
-    fn WinHttpSetOption(h: Raw, option: u32, value: Raw, len: u32) -> i32;
-    fn WinHttpAddRequestHeaders(req: Raw, headers: *const u16, len: u32, modifiers: u32) -> i32;
-    fn WinHttpSendRequest(req: Raw, headers: *const u16, len: u32, data: Raw, n: u32, total: u32, context: usize) -> i32;
-    fn WinHttpReceiveResponse(req: Raw, reserved: Raw) -> i32;
-    fn WinHttpQueryHeaders(req: Raw, info: u32, header: *const u16, data: Raw, len: *mut u32, index: *mut u32) -> i32;
-    fn WinHttpReadData(req: Raw, data: Raw, len: u32, read: *mut u32) -> i32;
-    fn WinHttpCloseHandle(h: Raw) -> i32;
-}
+use crate::winhttp::{
+    wide, Handle, Raw, WinHttpAddRequestHeaders, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpQueryHeaders, WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest,
+    WinHttpSetOption, WinHttpSetTimeouts, AUTOMATIC_PROXY, NO_PROXY,
+};
 
-pub(super) struct Http(Raw);
-
-impl Drop for Http {
-    fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } }
-}
+pub(super) struct Http(Handle);
 
 fn winhttp_error(code: Option<i32>) -> &'static str {
     if code == Some(12002) { TIMEOUT } else { NETWORK }
@@ -32,12 +17,12 @@ fn check(ok: i32) -> Checked<()> {
     if ok == 0 { Err(winhttp_error(io::Error::last_os_error().raw_os_error())) } else { Ok(()) }
 }
 
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
 impl Http {
     fn open(handle: Raw) -> Checked<Self> {
-        if handle.is_null() { Err(NETWORK) } else { Ok(Self(handle)) }
+        Handle::new(handle).map(Self).ok_or(NETWORK)
     }
+
+    fn raw(&self) -> Raw { self.0.0 }
 
     pub(super) fn header(&self, prefix: &str, value: impl ExactSizeIterator<Item = u16>) -> Checked<()> {
         if value.len() == 0 { return Err(KEY_ERROR); }
@@ -48,11 +33,11 @@ impl Http {
             line.0.push(ch);
         }
         line.0.extend([13, 10]);
-        unsafe { check(WinHttpAddRequestHeaders(self.0, line.0.as_ptr(), line.0.len() as u32, 0x20000000)) }
+        unsafe { check(WinHttpAddRequestHeaders(self.raw(), line.0.as_ptr(), line.0.len() as u32, 0x20000000)) }
     }
 
     fn option(&self, id: u32, mut value: u32) -> Checked<()> {
-        unsafe { check(WinHttpSetOption(self.0, id, (&mut value as *mut u32).cast(), 4)) }
+        unsafe { check(WinHttpSetOption(self.raw(), id, (&mut value as *mut u32).cast(), 4)) }
     }
 
     fn retry_after(&self, now: u64) -> Option<u64> {
@@ -61,11 +46,11 @@ impl Http {
         let mut len = 4;
         unsafe {
             // WINHTTP_QUERY_RETRY_AFTER as delta-seconds or an HTTP date.
-            if WinHttpQueryHeaders(self.0, 36 | 0x20000000, null(), (&mut secs as *mut u32).cast(),
+            if WinHttpQueryHeaders(self.raw(), 36 | 0x20000000, null(), (&mut secs as *mut u32).cast(),
                 &mut len, null_mut()) != 0 { return Some(secs.into()); }
             let mut date = SYSTEMTIME::default();
             len = std::mem::size_of::<SYSTEMTIME>() as u32;
-            if WinHttpQueryHeaders(self.0, 36 | 0x40000000, null(), (&mut date as *mut SYSTEMTIME).cast(),
+            if WinHttpQueryHeaders(self.raw(), 36 | 0x40000000, null(), (&mut date as *mut SYSTEMTIME).cast(),
                 &mut len, null_mut()) == 0 { return None; }
             Some(local::unix_time(&date)?.saturating_sub(now))
         }
@@ -123,8 +108,6 @@ pub(super) fn fetch(i: usize, sealed: &[u8], retry_at: u64, current: &dyn Fn() -
 
 // WinHTTP access type and resolve/connect/send/receive timeouts in milliseconds.
 fn transport(i: usize) -> (u32, [i32; 4]) {
-    const NO_PROXY: u32 = 1;
-    const AUTOMATIC_PROXY: u32 = 4;
     match i {
         DEEPSEEK => (AUTOMATIC_PROXY, [3000, 5000, 5000, 8000]),
         AGY => (NO_PROXY, [300, 500, 800, 1200]),
@@ -151,9 +134,9 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>,
     unsafe {
         let (access, [resolve, connect, send, receive]) = transport(i);
         let session = Http::open(WinHttpOpen(wide("Cattleya/0.4").as_ptr(), access, null(), null(), 0))?;
-        check(WinHttpSetTimeouts(session.0, resolve, connect, send, receive))?;
-        let conn = Http::open(WinHttpConnect(session.0, wide(host).as_ptr(), port, 0))?;
-        let req = Http::open(WinHttpOpenRequest(conn.0, wide(verb).as_ptr(), wide(path).as_ptr(),
+        check(WinHttpSetTimeouts(session.raw(), resolve, connect, send, receive))?;
+        let conn = Http::open(WinHttpConnect(session.raw(), wide(host).as_ptr(), port, 0))?;
+        let req = Http::open(WinHttpOpenRequest(conn.raw(), wide(verb).as_ptr(), wide(path).as_ptr(),
             null(), null(), null(), if tls { 0x00800000 } else { 0 }))?;
         req.option(63, 7)?; // disable cookies, redirects and automatic authentication
         match endpoint {
@@ -173,10 +156,10 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>,
         let data = if n == 0 { null_mut() } else { body.as_ptr().cast_mut().cast() };
         active()?;
         start()?;
-        check(WinHttpSendRequest(req.0, headers.as_ptr(), (headers.len() - 1) as u32, data, n, n, 0))?;
-        check(WinHttpReceiveResponse(req.0, null_mut()))?;
+        check(WinHttpSendRequest(req.raw(), headers.as_ptr(), (headers.len() - 1) as u32, data, n, n, 0))?;
+        check(WinHttpReceiveResponse(req.raw(), null_mut()))?;
         let (mut status, mut len) = (0u32, 4u32);
-        check(WinHttpQueryHeaders(req.0, 19 | 0x20000000, null(), (&mut status as *mut u32).cast(),
+        check(WinHttpQueryHeaders(req.raw(), 19 | 0x20000000, null(), (&mut status as *mut u32).cast(),
             &mut len, null_mut()))?;
         let now = unix_now();
         response_status(i, status, now, &BACKOFF[i], || req.retry_after(now))?;
@@ -186,7 +169,7 @@ fn request(endpoint: Endpoint<'_>, active: &dyn Fn() -> Checked<()>,
         loop {
             active()?;
             let mut n = 0;
-            check(WinHttpReadData(req.0, buf.0.as_mut_ptr().cast(), buf.0.len() as u32, &mut n))?;
+            check(WinHttpReadData(req.raw(), buf.0.as_mut_ptr().cast(), buf.0.len() as u32, &mut n))?;
             if n == 0 { break; }
             if bytes.0.len() + n as usize > LIMIT { return Err(BAD_RESPONSE); }
             bytes.0.extend_from_slice(&buf.0[..n as usize]);

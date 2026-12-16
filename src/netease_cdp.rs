@@ -315,27 +315,12 @@ fn listener(port: u16, v4: &[u32], v6: &[u32]) -> Option<u32> {
     pid
 }
 
-type Raw = *mut c_void;
-type Callback = unsafe extern "system" fn(Raw, usize, u32, Raw, u32);
-
-#[link(name = "winhttp")]
-extern "system" {
-    fn WinHttpOpen(agent: *const u16, access: u32, proxy: *const u16, bypass: *const u16, flags: u32) -> Raw;
-    fn WinHttpConnect(session: Raw, host: *const u16, port: u16, reserved: u32) -> Raw;
-    fn WinHttpOpenRequest(conn: Raw, method: *const u16, path: *const u16, version: *const u16,
-        referer: *const u16, types: *const *const u16, flags: u32) -> Raw;
-    fn WinHttpSetTimeouts(h: Raw, resolve: i32, connect: i32, send: i32, receive: i32) -> i32;
-    fn WinHttpSetStatusCallback(h: Raw, callback: Callback, flags: u32, reserved: usize) -> isize;
-    fn WinHttpSetOption(h: Raw, option: u32, value: Raw, len: u32) -> i32;
-    fn WinHttpSendRequest(req: Raw, headers: *const u16, len: u32, data: Raw, n: u32, total: u32, context: usize) -> i32;
-    fn WinHttpReceiveResponse(req: Raw, reserved: Raw) -> i32;
-    fn WinHttpQueryHeaders(req: Raw, info: u32, header: *const u16, data: Raw, len: *mut u32, index: *mut u32) -> i32;
-    fn WinHttpReadData(req: Raw, data: Raw, len: u32, read: *mut u32) -> i32;
-    fn WinHttpWebSocketCompleteUpgrade(req: Raw, context: usize) -> Raw;
-    fn WinHttpWebSocketSend(ws: Raw, kind: u32, data: Raw, len: u32) -> u32;
-    fn WinHttpWebSocketReceive(ws: Raw, data: Raw, len: u32, read: *mut u32, kind: *mut u32) -> u32;
-    fn WinHttpCloseHandle(h: Raw) -> i32;
-}
+use crate::winhttp::{
+    wide, Handle as Http, Raw, WinHttpConnect, WinHttpOpen, WinHttpOpenRequest,
+    WinHttpReadData, WinHttpReceiveResponse, WinHttpSendRequest, WinHttpSetOption,
+    WinHttpSetStatusCallback, WinHttpSetTimeouts, WinHttpWebSocketCompleteUpgrade,
+    WinHttpWebSocketReceive, WinHttpWebSocketSend, NO_PROXY,
+};
 
 const CREATED: u32 = 0x400;
 const CLOSING: u32 = 0x800;
@@ -346,21 +331,11 @@ const FAILED: u32 = 0x200000;
 const SENT: u32 = 0x400000;
 const CHUNK: usize = 8192;
 
-struct Http(Raw);
-
-impl Drop for Http {
-    fn drop(&mut self) { unsafe { WinHttpCloseHandle(self.0); } }
-}
-
-fn wide(s: &str) -> Vec<u16> { s.encode_utf16().chain([0]).collect() }
-
 impl Http {
-    fn new(h: Raw) -> Option<Self> { (!h.is_null()).then(|| Self(h)) }
-
     fn session() -> Option<Self> {
         unsafe {
             // NO_PROXY, ASYNC. The absolute receive deadline also covers websocket I/O.
-            let h = Self::new(WinHttpOpen(wide("Cattleya").as_ptr(), 1, null(), null(), 0x10000000))?;
+            let h = Self::new(WinHttpOpen(wide("Cattleya").as_ptr(), NO_PROXY, null(), null(), 0x10000000))?;
             let events = CREATED | CLOSING | HEADERS | READ | WRITTEN | FAILED | SENT;
             if WinHttpSetTimeouts(h.0, 180, 200, 300, 650) == 0
                 || WinHttpSetStatusCallback(h.0, completed, events, 0) == -1
@@ -393,11 +368,7 @@ impl Http {
             ex.wait(SENT, until)?;
             if WinHttpReceiveResponse(ex.h.0, null_mut()) == 0 { return None; }
             ex.wait(HEADERS, until)?;
-            let mut code = 0u32;
-            let mut size = 4;
-            if WinHttpQueryHeaders(ex.h.0, 19 | 0x20000000, null(), (&mut code as *mut u32).cast(),
-                &mut size, null_mut()) == 0 || code != if upgrade { 101 } else { 200 }
-            {
+            if ex.h.status_code() != Some(if upgrade { 101 } else { 200 }) {
                 return None;
             }
             Some(ex)
