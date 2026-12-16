@@ -729,13 +729,18 @@ fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> 
         }
         if let (Some(title), Some(artist), Some(duration), Some(lrc)) = (name, artist, duration, lrc) {
             let delta = (duration - track.seconds as f64).abs();
-            if delta < closest && delta <= 2.0
-                && title.trim().to_lowercase() == track.title.to_lowercase()
-                && artist.trim().to_lowercase() == track.artist.to_lowercase()
-            {
-                if let Some(lines) = parse_lrc(&lrc) {
-                    best = Some((lrc, lines));
-                    closest = delta;
+            if delta <= 4.0 {
+                let exact = title.trim().to_lowercase() == track.title.to_lowercase()
+                    && artist.trim().to_lowercase() == track.artist.to_lowercase();
+                let relaxed = !exact
+                    && norm_title(&title) == norm_title(&track.title)
+                    && artist_matches(&artist, &track.artist);
+                let score = delta + if exact { 0.0 } else { 10.0 };
+                if (exact || relaxed) && score < closest {
+                    if let Some(lines) = parse_lrc(&lrc) {
+                        best = Some((lrc, lines));
+                        closest = score;
+                    }
                 }
             }
         }
@@ -743,6 +748,20 @@ fn response(body: &str, track: &Track) -> Result<Option<(String, Lines)>, Miss> 
         if !array { return Err(Temporary); }
         src = src.strip_prefix(',').ok_or(Temporary)?.trim_start();
     }
+}
+
+fn norm_title(s: &str) -> String {
+    let trimmed = s.trim();
+    let base = trimmed.find(['(', '（']).map(|i| trimmed[..i].trim()).filter(|p| !p.is_empty()).unwrap_or(trimmed);
+    base.split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase()
+}
+
+fn artist_matches(candidate: &str, expected: &str) -> bool {
+    let norm = |s: &str| s.trim().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
+    let (c, e) = (norm(candidate), norm(expected));
+    if c == e { return true; }
+    let first = |s: &str| s.split(['/', ',', '&', '、']).next().map(str::trim).unwrap_or(s);
+    !first(&c).is_empty() && first(&c) == first(&e)
 }
 
 fn string<'a>(src: &mut &'a str) -> Option<String> {
@@ -824,10 +843,13 @@ impl Http {
 fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -> bool) -> Option<String> {
     const AGENT: &str = concat!("Cattleya v", env!("CARGO_PKG_VERSION"), " (", env!("CARGO_PKG_REPOSITORY"), ")");
     let library = host == "lrclib.net";
-    let until = Instant::now() + Duration::from_secs(if library { 9 } else { 4 });
+    let until = Instant::now() + Duration::from_secs(if library { 12 } else { 8 });
     unsafe {
-        let session = Http::new(WinHttpOpen(wide(AGENT).as_ptr(), 0, null(), null(), 0))?;
-        let (dns, connect, send, receive) = if library { (1500, 2000, 2000, 3500) } else { (600, 1000, 400, 2000) };
+        const AUTOMATIC_PROXY: u32 = 4;
+        let agent = wide(AGENT);
+        let session = Http::new(WinHttpOpen(agent.as_ptr(), AUTOMATIC_PROXY, null(), null(), 0))
+            .or_else(|| Http::new(WinHttpOpen(agent.as_ptr(), 0, null(), null(), 0)))?;
+        let (dns, connect, send, receive) = if library { (2500, 3000, 2000, 5000) } else { (2000, 2500, 1500, 4000) };
         if WinHttpSetTimeouts(session.0, dns, connect, send, receive) == 0 { return None; }
         let conn = Http::new(WinHttpConnect(session.0, wide(host).as_ptr(), 443, 0))?;
         let req = Http::new(WinHttpOpenRequest(conn.0, null(), wide(path).as_ptr(),
@@ -1085,7 +1107,9 @@ mod tests {
         let Ok(Some((_, lines))) = response(data, &track) else { panic!("expected matching record") };
         assert_eq!(lines[0].text.as_ref(), "A😀");
         assert_eq!(lines[0].translation.as_deref(), Some("中"));
-        assert_eq!(response(&data.replace("118.1", "140").replace("119", "115"), &track), Ok(None));
+        assert_eq!(response(&data.replace("118.1", "140").replace("119", "112"), &track), Ok(None));
+        let relaxed = r#"[{"artistName":"B / Guest","trackName":"A 星 (Live)","duration":121,"syncedLyrics":"[00:01.00]live"}]"#;
+        assert!(matches!(response(relaxed, &track), Ok(Some((_, l))) if l[0].text.as_ref() == "live"));
         assert_eq!(response(r#"{"syncedLyrics":"\ud800"}"#, &track), Err(Miss::Temporary));
         assert_eq!(encode("A +&星"), "A%20%2B%26%E6%98%9F");
     }
