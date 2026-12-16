@@ -256,8 +256,8 @@ macro_rules! config_fields {
         peek_on_track_change: bool = true, value => (Peek, "切歌自动弹出", 2, Switch, 13);
         reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 53);
         peek_duration_sec: f32 = 1.7, (range, MIN_PEEK_DURATION_SEC, MAX_PEEK_DURATION_SEC)
-            => (DurationSec, "停留时长", 2, Slider(crate::config::MIN_PEEK_DURATION_SEC * 1000.,
-                crate::config::MAX_PEEK_DURATION_SEC * 1000., 100.), 14);
+            => (DurationSec, "停留时长", 2, Slider($crate::config::MIN_PEEK_DURATION_SEC * 1000.,
+                $crate::config::MAX_PEEK_DURATION_SEC * 1000., 100.), 14);
 
         "\n# 播放源匹配与鼠标穿透（preferred_app 留空表示通吃任意播放器）\n"
         preferred_app: Option<String> = None, app => (App, "首选播放器", 6, Text, 47);

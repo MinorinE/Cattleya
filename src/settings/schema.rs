@@ -45,12 +45,12 @@ fn color_input(v: &str, default: u32) -> std::result::Result<u32, String> {
 // Unlike the INI reader, the settings form reports out-of-range edits instead
 // of clamping them. Only compound changes and UI-specific formats need cases.
 macro_rules! edit {
-    ($c:ident, $v:ident, DurationSec, $field:ident, $ty:ty, $codec:tt, $bad:ident) => {
-        let lo = crate::config::MIN_PEEK_DURATION_SEC * 1000.;
-        let hi = crate::config::MAX_PEEK_DURATION_SEC * 1000.;
+    ($c:ident, $v:ident, DurationSec, $field:ident, $ty:ty, $codec:tt, $bad:ident) => {{
+        let lo = $crate::config::MIN_PEEK_DURATION_SEC * 1000.;
+        let hi = $crate::config::MAX_PEEK_DURATION_SEC * 1000.;
         $c.$field = $v.parse::<f32>().ok().filter(|n| (lo..=hi).contains(n))
             .ok_or_else(|| format!("停留时长必须在 {lo} 到 {hi} 毫秒之间。"))? / 1000.
-    };
+    }};
     ($c:ident, $v:ident, FavoriteHotkey, $field:ident, $ty:ty, value, $bad:ident) => {
         edit!($c, $v, FavoriteHotkey, $field, $ty, hotkey, $bad)
     };
