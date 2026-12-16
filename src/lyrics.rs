@@ -760,7 +760,7 @@ fn artist_matches(candidate: &str, expected: &str) -> bool {
     let norm = |s: &str| s.trim().split_whitespace().collect::<Vec<_>>().join(" ").to_lowercase();
     let (c, e) = (norm(candidate), norm(expected));
     if c == e { return true; }
-    let first = |s: &str| s.split(['/', ',', '&', '、']).next().map(str::trim).unwrap_or(s);
+    fn first(s: &str) -> &str { s.split(['/', ',', '&', '、']).next().map(str::trim).unwrap_or(s) }
     !first(&c).is_empty() && first(&c) == first(&e)
 }
 
