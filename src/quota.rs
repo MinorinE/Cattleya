@@ -1,7 +1,6 @@
 //! Demand-driven usage: official clients handle their login state.
 use std::{
     cell::Cell,
-    ffi::c_void,
     fs,
     io,
     path::PathBuf,

@@ -69,7 +69,6 @@ pub(super) fn horizontal_controls_dynamic(c: &Config, music: &CompactMusic, s: f
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_module_tabs(
         &mut self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts,
         write: &IDWriteFactory2, plan: &CardManifest,
