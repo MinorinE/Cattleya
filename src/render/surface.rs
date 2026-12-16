@@ -29,6 +29,16 @@ pub(crate) struct Dib {
 }
 
 impl Dib {
+    // Settings can scroll vertically, so keep its preferred width as long as
+    // the minimum client height still fits within the shared DIB ceiling.
+    pub(crate) fn fit_size(size: SIZE, min_height: i32) -> SIZE {
+        let pixels = (MAX_DIB_BYTES / 4) as i32;
+        let min_height = min_height.clamp(1, size.cy.clamp(1, MAX_DIB_EDGE));
+        let cx = size.cx.clamp(1, MAX_DIB_EDGE.min(pixels / min_height));
+        let cy = size.cy.clamp(1, MAX_DIB_EDGE.min(pixels / cx));
+        SIZE { cx, cy }
+    }
+
     pub(crate) unsafe fn new(size: SIZE) -> Result<Self> {
         Self::new_with_budget(size, MAX_DIB_BYTES)
     }

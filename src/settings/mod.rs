@@ -190,10 +190,10 @@ struct Page {
 }
 fn settings_placement(config: &Config, card: RECT, work: RECT, dpi: u32) -> (POINT, SIZE) {
     let px = |v: i32| (f64::from(v) * f64::from(dpi) / 96.).round() as i32;
-    let size = SIZE {
+    let size = Dib::fit_size(SIZE {
         cx: px(config.settings_w).min(work.right - work.left),
         cy: px(config.settings_h).min(work.bottom - work.top),
-    };
+    }, px(MIN_SETTINGS_HEIGHT));
     let preferred = config.settings_x.zip(config.settings_y).map(|(x, y)| POINT {
         x: px(x),
         y: px(y),
@@ -636,19 +636,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
                 let dpi = GetDpiForWindow(hwnd).max(96) as f32 / 96.;
                 let min_w = (MIN_SETTINGS_WIDTH as f32 * dpi).round() as i32;
                 let min_h = (MIN_SETTINGS_HEIGHT as f32 * dpi).round() as i32;
-                if rect.right - rect.left < min_w {
-                    if matches!(w.0, 1 | 4 | 7) {
-                        rect.left = rect.right - min_w;
-                    } else {
-                        rect.right = rect.left + min_w;
-                    }
+                let size = Dib::fit_size(SIZE {
+                    cx: (rect.right - rect.left).max(min_w),
+                    cy: (rect.bottom - rect.top).max(min_h),
+                }, min_h);
+                if matches!(w.0, 1 | 4 | 7) {
+                    rect.left = rect.right - size.cx;
+                } else {
+                    rect.right = rect.left + size.cx;
                 }
-                if rect.bottom - rect.top < min_h {
-                    if matches!(w.0, 3..=5) {
-                        rect.top = rect.bottom - min_h;
-                    } else {
-                        rect.bottom = rect.top + min_h;
-                    }
+                if matches!(w.0, 3..=5) {
+                    rect.top = rect.bottom - size.cy;
+                } else {
+                    rect.bottom = rect.top + size.cy;
                 }
             }
             // The system modal loop does not wait on the shared frame timer.
@@ -715,23 +715,19 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_DPICHANGED => {
             if let Some(rect) = (l.0 as *const RECT).as_ref() {
                 let s = (w.0 & 0xffff) as f32 / 96.;
+                let size = Dib::fit_size(SIZE { cx: rect.right - rect.left, cy: rect.bottom - rect.top },
+                    (MIN_SETTINGS_HEIGHT as f32 * s).round() as i32);
                 p.blur();
                 let result = (|| -> Result<()> {
-                    p.rebuild_graphics(
-                        s,
-                        SIZE {
-                            cx: rect.right - rect.left,
-                            cy: rect.bottom - rect.top,
-                        },
-                    )?;
+                    p.rebuild_graphics(s, size)?;
                     p.scale.set(s);
                     SetWindowPos(
                         hwnd,
                         None,
                         rect.left,
                         rect.top,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
+                        size.cx,
+                        size.cy,
                         SWP_NOZORDER | SWP_NOACTIVATE,
                     )?;
                     p.refresh_hz.set(crate::frame::monitor_refresh_hz(hwnd));
@@ -769,6 +765,18 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
 #[cfg(test)]
 mod frame_tests {
     use super::*;
+
+    #[test]
+    fn settings_restores_a_large_saved_window_within_the_high_dpi_budget() {
+        let c = Config { settings_w: 1400, settings_h: 850, ..Default::default() };
+        let work = RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
+        for (dpi, expected) in [(96, (1400, 850)), (192, (2800, 1497))] {
+            let (at, size) = settings_placement(&c, work, RECT::default(), dpi);
+            assert_eq!((size.cx, size.cy), expected);
+            assert!(at.x >= work.left && at.x + size.cx <= work.right);
+            assert!(at.y >= work.top && at.y + size.cy <= work.bottom);
+        }
+    }
 
     #[test]
     fn settings_animation_respects_refresh_rate_and_caps() {
