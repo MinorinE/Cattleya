@@ -1,7 +1,7 @@
 use super::animation::{ActiveModule, Animation};
 use super::layout::{
     card_rect, corner_inset, cover_radius, island_scale_ratio, island_width,
-    lerp, mini_scale_ratio, smooth, CompactMusic, ControlButton, Geometry, COVER_INSET,
+    lerp, mini_scale_ratio, smooth, CompactMusic, ControlButton, COVER_INSET,
     ISLAND_COVER, ISLAND_INSET, ISLAND_TEXT_GAP,
 };
 use super::surface::{lerp_rgb, rect, RectF, Surface};
@@ -18,6 +18,22 @@ use windows::Win32::Graphics::DirectWrite::{
     DWRITE_LINE_METRICS, DWRITE_TEXT_ALIGNMENT_CENTER, DWRITE_TEXT_METRICS, DWRITE_TEXT_RANGE,
     IDWriteFactory2,
 };
+
+#[derive(Clone, Copy)]
+pub(super) struct DrawCtx<'a> {
+    pub(super) c: &'a Config,
+    pub(super) tokens: &'a ThemePalette,
+    pub(super) fonts: &'a Fonts,
+    pub(super) write: &'a IDWriteFactory2,
+    pub(super) a: &'a Animation,
+}
+
+#[derive(Clone, Copy)]
+pub(super) struct DrawPass {
+    pub(super) dynamic: bool,
+    pub(super) controls: bool,
+    pub(super) mask: bool,
+}
 
 pub(super) const CONTROL_ORDER: [ControlButton; 4] = [
     ControlButton::Order, ControlButton::Previous, ControlButton::PlayPause, ControlButton::Next,
@@ -111,38 +127,28 @@ impl Cache {
         plan.tabs.iter().copied().try_for_each(draw)
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw(
         &mut self,
         surf: &mut Surface<'_>,
-        c: &Config,
-        tokens: &ThemePalette,
+        ctx: DrawCtx<'_>,
         media: Option<&MediaSnapshot>,
-        fonts: &Fonts,
-        a: &Animation,
-        write: &IDWriteFactory2,
         view: ModuleView<'_>,
         plan: &CardManifest,
     ) -> Result<()> {
-        self.draw_inner(surf, c, tokens, media, fonts, a, write, view, plan, true, true, true)
+        self.draw_inner(surf, ctx, media, view, plan, DrawPass { dynamic: true, controls: true, mask: true })
     }
 
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_inner(
         &mut self,
         surf: &mut Surface<'_>,
-        c: &Config,
-        tokens: &ThemePalette,
+        ctx: DrawCtx<'_>,
         media: Option<&MediaSnapshot>,
-        fonts: &Fonts,
-        a: &Animation,
-        write: &IDWriteFactory2,
         view: ModuleView<'_>,
         plan: &CardManifest,
-        include_dynamic: bool,
-        include_controls: bool,
-        apply_mask: bool,
+        pass: DrawPass,
     ) -> Result<()> {
+        let DrawCtx { c, tokens, fonts, write, a } = ctx;
+        let DrawPass { dynamic: include_dynamic, controls: include_controls, mask: apply_mask } = pass;
         self.karaoke.placement = None;
         surf.clear();
         surf.set_opacity(1.0);
@@ -264,8 +270,7 @@ impl Cache {
         if !deep_music && (music || (!strip && ac > 0.001)) {
             let cover_alpha = if strip { ae } else if music { 1.0 - folded_alpha * a.volume_visibility } else { ac };
             surf.set_opacity(detail * cover_alpha);
-            let anchor = self.draw_cover_slot(surf, c, tokens, fonts, s, a, m, &plan.slot,
-                mini_cover.as_ref(), folded_bounds, island_s);
+            let anchor = self.draw_cover_slot(surf, ctx, plan, mini_cover.as_ref(), folded_bounds, island_s);
             surf.reset_transform();
             surf.set_opacity(1.0);
             if ac > 0.001 {
@@ -290,7 +295,7 @@ impl Cache {
                         surf.fill_rounded_rect(rect(x, anchor.1 - h, x + 2.5 * island_s, anchor.1 + h),
                             1.25 * island_s, tokens.ac, ac);
                     }
-                    self.draw_folded_island(surf, c, tokens, media.is_some(), island_s, a, ac, plate.right, anchor);
+                    self.draw_folded_island(surf, ctx, media.is_some(), island_s, ac, plate.right, anchor);
                 }
             }
         }
@@ -300,15 +305,12 @@ impl Cache {
                 self.draw_module_tabs(surf, c, tokens, fonts, write, plan)?;
             }
             match &plan.body {
-                Body::Quota(layout) => self.draw_quota(surf, c, tokens, fonts, write, s, a, view, layout, ae)?,
-                Body::Notifications(layout) => {
-                    self.draw_notifications(surf, c, tokens, fonts, write, s, a, m, view, layout, ae)?;
-                }
-                Body::List(layout) => modules::draw_list(surf, c, tokens, fonts, write, s, a, view, layout, ae,
-                    &mut self.shelf_icons)?,
+                Body::Quota(layout) => self.draw_quota(surf, ctx, s, view, layout, ae)?,
+                Body::Notifications(layout) => self.draw_notifications(surf, ctx, s, m, view, layout, ae)?,
+                Body::List(layout) => modules::draw_list(surf, ctx, s, view, layout, ae, &mut self.shelf_icons)?,
                 Body::DeepMusic(layout) => {
                     surf.set_opacity(ae * detail);
-                    self.draw_deep_music(surf, c, tokens, media, fonts, s, a, layout, write, include_dynamic)?;
+                    self.draw_deep_music(surf, ctx, media, s, layout, include_dynamic)?;
                 }
                 Body::Music(layout) => {
                     surf.set_opacity(ae * detail);
@@ -316,10 +318,9 @@ impl Cache {
                     surf.set_clip(plan.geometry.content);
                     surf.set_transform(k, ox, oy);
                     match c.card_style {
-                        CardStyle::Horizontal => self.draw_horizontal(surf, c, tokens, media, fonts,
-                            s, a, write, layout, include_dynamic, include_controls)?,
-                        CardStyle::Portrait => self.draw_portrait(surf, c, tokens, media, fonts,
-                            s, a, write, layout, include_dynamic)?,
+                        CardStyle::Horizontal => self.draw_horizontal(surf, ctx, media, s, layout,
+                            include_dynamic, include_controls)?,
+                        CardStyle::Portrait => self.draw_portrait(surf, ctx, media, s, layout, include_dynamic)?,
                     }
                 }
             }
@@ -333,12 +334,12 @@ impl Cache {
         Ok(())
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_cover_slot(
-        &self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts,
-        s: f32, a: &Animation, m: f32, slot: &Geometry,
+        &self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, plan: &CardManifest,
         mini_cover: Option<&mini::Shape>, folded: RectF, island_s: f32,
     ) -> (f32, f32) {
+        let DrawCtx { c, tokens, fonts, a, .. } = ctx;
+        let (s, m, slot) = (plan.pose.scale, plan.pose.morph, &plan.slot);
         let portrait = c.card_style == CardStyle::Portrait;
         let island = matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop);
         let cover = if portrait { portrait::COVER_SIZE } else { 72.0 };
@@ -396,11 +397,11 @@ impl Cache {
         (pad + side, top + side * 0.5)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn draw_folded_island(
-        &self, surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, has_media: bool,
-        s: f32, a: &Animation, ac: f32, right_edge: f32, (cover_right, cy): (f32, f32),
+        &self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, has_media: bool,
+        s: f32, ac: f32, right_edge: f32, (cover_right, cy): (f32, f32),
     ) {
+        let DrawCtx { c, tokens, a, .. } = ctx;
         let tx = cover_right + ISLAND_TEXT_GAP * s;
         let text_end = right_edge - island_text_inset(has_media) * s;
         if let Some((_, title_h, title_w, mask)) = &self.island_title {
@@ -438,21 +439,17 @@ impl Cache {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     unsafe fn draw_horizontal(
         &mut self,
         surf: &mut Surface<'_>,
-        c: &Config,
-        tokens: &ThemePalette,
+        ctx: DrawCtx<'_>,
         media: Option<&MediaSnapshot>,
-        fonts: &Fonts,
         s: f32,
-        a: &Animation,
-        write: &IDWriteFactory2,
         music: &CompactMusic,
         include_dynamic: bool,
         include_controls: bool,
     ) -> Result<()> {
+        let DrawCtx { c, tokens, fonts, write, a } = ctx;
         let (w, h) = (music.size.cx as f32, music.size.cy as f32);
         let left = 98.0 * s;
         let right = w - 12.0 * s;
@@ -520,30 +517,27 @@ impl Cache {
             }
         }
         if let Some(area) = favorite {
-            draw_favorite(surf, c, tokens, media, fonts, a, music.transform, area);
+            draw_favorite(surf, ctx, media, music.transform, area);
         }
         if include_dynamic {
-            draw_horizontal_dynamic(surf, c, tokens, media, fonts, s, a, music, false);
+            draw_horizontal_dynamic(surf, ctx, media, s, music, false);
         }
         if include_controls {
-            draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
+            draw_controls(surf, ctx, media, s, music.transform, music.buttons());
         }
         Ok(())
     }
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_horizontal_dynamic(
     surf: &mut Surface<'_>,
-    c: &Config,
-    tokens: &ThemePalette,
+    ctx: DrawCtx<'_>,
     media: Option<&MediaSnapshot>,
-    fonts: &Fonts,
     s: f32,
-    a: &Animation,
     music: &CompactMusic,
     include_controls: bool,
 ) {
+    let DrawCtx { c, tokens, a, .. } = ctx;
     let h = music.size.cy as f32;
     let left = 98.0 * s;
     if c.spectrum_enabled {
@@ -565,16 +559,16 @@ pub(super) fn draw_horizontal_dynamic(
         }
     }
     if include_controls {
-        draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
+        draw_controls(surf, ctx, media, s, music.transform, music.buttons());
     }
 }
 
 // Only a confirmed player state fills the glyph, never a tap or a hotkey.
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_favorite(
-    surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, media: Option<&MediaSnapshot>,
-    fonts: &Fonts, a: &Animation, (k, ox, oy): (f32, f32, f32), area: RectF,
+    surf: &mut Surface<'_>, ctx: DrawCtx<'_>, media: Option<&MediaSnapshot>,
+    (k, ox, oy): (f32, f32, f32), area: RectF,
 ) {
+    let DrawCtx { c, tokens, fonts, a, .. } = ctx;
     let enabled = media.is_some() && (c.netease_cdp_port != 0 || !c.favorite_hotkey.trim().is_empty());
     let scale = a.favorite_tap.scale(enabled);
     let pressure = if enabled { a.favorite_tap.pressure() } else { 0.0 };
@@ -594,18 +588,16 @@ pub(super) fn draw_favorite(
     surf.set_transform(k, ox, oy);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) fn draw_controls(
     surf: &mut Surface<'_>,
-    tokens: &ThemePalette,
+    ctx: DrawCtx<'_>,
     media: Option<&MediaSnapshot>,
-    fonts: &Fonts,
     s: f32,
-    a: &Animation,
     (k, ox, oy): (f32, f32, f32),
     buttons: impl Iterator<Item = (usize, (ControlButton, RectF))>,
-    shadow: bool,
 ) {
+    let DrawCtx { c, tokens, fonts, a, .. } = ctx;
+    let shadow = c.bg_alpha == 0;
     if let Some(layers) = a.layers { surf.set_opacity(layers.controls * modules::detail_alpha(a.deep_t)); }
     let order_enabled = media.is_some_and(|m| m.order.next().is_some());
     for (i, (button, area)) in buttons {

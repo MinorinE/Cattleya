@@ -1,16 +1,16 @@
 //! Read-only view of the in-memory notification snapshot. The existing ListKey
 //! caches steady pixels; don't keep another copy of notification text or masks.
-use super::animation::Animation;
+use super::card::DrawCtx;
 use super::layout::{card_rect_at, content_rect};
 use super::modules::{detail_alpha, details_visible, draw_delete, draw_scrollbar, inside, mask, ModuleHit, ModuleView};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::theme::readable;
-use super::text::Fonts;
-use super::{Cache, ThemePalette};
+use super::Cache;
+#[cfg(test)]
+use super::ThemePalette;
 use crate::config::Config;
 use crate::notifications::Entry;
 use windows::core::Result;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum NotificationHit {
@@ -168,12 +168,11 @@ pub(crate) fn notice_back_hit(c: &Config, dpi: u32, morph: f32, x: i32, y: i32) 
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_notifications(
-        &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
-        fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
+        &mut self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, s: f32,
         morph: f32, view: ModuleView<'_>, g: &NotificationLayout, opacity: f32,
     ) -> Result<()> {
+        let DrawCtx { c, tokens: t, fonts, write, a } = ctx;
         use NotificationHit::*;
         if !c.enable_notifications { return Ok(()); }
         let background = c.surface_style.background_alpha(c.bg_alpha);
@@ -464,9 +463,10 @@ mod tests {
             let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
             surf.clear();
             let layout = NotificationLayout::new(c, 1.0, 1.0, r.animation.deep_t, view);
+            let tokens = ThemePalette::preset(c.theme);
+            let ctx = DrawCtx { c, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
             unsafe {
-                r.cache.draw_notifications(&mut surf, c, &ThemePalette::preset(c.theme),
-                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, 1.0, view, &layout, 1.0)?;
+                r.cache.draw_notifications(&mut surf, ctx, 1.0, 1.0, view, &layout, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
         };

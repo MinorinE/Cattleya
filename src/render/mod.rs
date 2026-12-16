@@ -534,18 +534,19 @@ impl Renderer {
         let (Some(dib), Some(fonts)) = (&mut self.dib, &self.fonts) else {
             return Err(Error::from(E_FAIL));
         };
+        let ctx = card::DrawCtx { c, tokens: &tokens, fonts, write: &self.write, a: &self.animation };
         if let Some(areas) = damage {
             for area in areas.into_iter().flatten() {
                 let mut surf = Surface::new(dib);
                 surf.restrict_to(area);
-                self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
+                self.cache.draw(&mut surf, ctx, media, view, &plan)?;
             }
         } else {
             let mut surf = Surface::new(dib);
             if let Some(media) = steady_media {
-                self.cache.draw_steady(&mut surf, c, &tokens, media, fonts, &plan, &self.animation, &self.write)?;
+                self.cache.draw_steady(&mut surf, ctx, media, &plan)?;
             } else {
-                self.cache.draw(&mut surf, c, &tokens, media, fonts, &self.animation, &self.write, view, &plan)?;
+                self.cache.draw(&mut surf, ctx, media, view, &plan)?;
             }
         }
         if self.cache.karaoke.placement.is_some() {
@@ -604,8 +605,9 @@ mod tests {
                 unsafe {
                     let mut surf = Surface::new(r.dib.as_mut().ok_or(E_FAIL)?);
                     let plan = CardManifest::sample(&c, ActiveModule::Music, s, 0.0, 0.0, view);
-                    r.cache.draw(&mut surf, &c, &ThemePalette::preset(c.theme), Some(media),
-                        r.fonts.as_ref().ok_or(E_FAIL)?, &r.animation, &r.write, view, &plan)?;
+                    let tokens = ThemePalette::preset(c.theme);
+                    let ctx = card::DrawCtx { c: &c, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
+                    r.cache.draw(&mut surf, ctx, Some(media), view, &plan)?;
                 }
                 let expected = badge.unwrap_or(&media.title);
                 assert!(r.cache.island_title.as_ref().is_some_and(|v| v.0 == expected));
@@ -639,8 +641,9 @@ mod tests {
             unsafe {
                 let view = ModuleView::default();
                 let plan = CardManifest::sample(c, ActiveModule::Music, s, morph, level, view);
-                r.cache.draw(&mut surface, c, &ThemePalette::preset(c.theme), Some(media), fonts,
-                    &r.animation, &r.write, view, &plan)?;
+                let tokens = ThemePalette::preset(c.theme);
+                let ctx = card::DrawCtx { c, tokens: &tokens, fonts, write: &r.write, a: &r.animation };
+                r.cache.draw(&mut surface, ctx, Some(media), view, &plan)?;
                 surface.reset_transform();
                 r.cache.karaoke.draw(&mut surface, &ThemePalette::preset(c.theme))?;
             }
@@ -845,9 +848,9 @@ mod tests {
                 shown.liked = liked;
                 let fonts = r.fonts.as_ref().ok_or(E_FAIL)?;
                 let mut surf = unsafe { Surface::new(&mut dib) };
+                let ctx = card::DrawCtx { c: &c, tokens: &tokens, fonts, write: &r.write, a: &r.animation };
                 unsafe {
-                    r.cache.draw(&mut surf, &c, &tokens, Some(&shown), fonts, &r.animation,
-                        &r.write, ModuleView::default(), plan)?;
+                    r.cache.draw(&mut surf, ctx, Some(&shown), ModuleView::default(), plan)?;
                 }
                 Ok(surf.pixels().to_vec())
             };
@@ -911,9 +914,9 @@ mod tests {
                 renderer.animation.deep_t = deep_t;
                 let view = ModuleView::default();
                 let plan = CardManifest::sample(&c, module, s, 1.0, deep_t, view);
+                let ctx = card::DrawCtx { c: &c, tokens: &tokens, fonts, write: &renderer.write, a: &renderer.animation };
                 unsafe {
-                    renderer.cache.draw(&mut surf, &c, &tokens, None, fonts,
-                        &renderer.animation, &renderer.write, view, &plan)?;
+                    renderer.cache.draw(&mut surf, ctx, None, view, &plan)?;
                 }
                 assert_eq!(surf.pixels().contains(&PIXEL), module == Music);
                 let card = card_rect_at(&c, 1.0, deep_t, s);

@@ -1,14 +1,12 @@
 use super::animation::Animation;
-use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
+use super::card::{draw_controls, draw_favorite, DrawCtx, CONTROL_ORDER};
 use super::layout::{cover_radius, lerp, CompactMusic, ControlButton, COVER_INSET};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
-use super::text::Fonts;
 use super::theme::ThemePalette;
 use super::{Cache, TitleMask};
 use crate::config::Config;
 use crate::smtc::MediaSnapshot;
 use windows::core::Result;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 pub(super) const WIDTH: f32 = 192.0;
 pub(super) const HEIGHT: f32 = 296.0;
@@ -58,20 +56,16 @@ pub(super) fn draw_dynamic(
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_portrait(
         &mut self,
         surf: &mut Surface<'_>,
-        c: &Config,
-        tokens: &ThemePalette,
+        ctx: DrawCtx<'_>,
         media: Option<&MediaSnapshot>,
-        fonts: &Fonts,
         s: f32,
-        a: &Animation,
-        write: &IDWriteFactory2,
         music: &CompactMusic,
         include_dynamic: bool,
     ) -> Result<()> {
+        let DrawCtx { c, tokens, fonts, write, a } = ctx;
         let area = |l, t, r, b| rect(l * s, t * s, r * s, b * s);
         let tile = area(COVER_INSET, COVER_INSET, COVER_INSET + COVER_SIZE, COVER_INSET + COVER_SIZE);
         let radius = cover_radius(c, COVER_SIZE) * s;
@@ -127,7 +121,7 @@ impl Cache {
         }
 
         if let Some(area) = music.favorite {
-            draw_favorite(surf, c, tokens, media, fonts, a, music.transform, area);
+            draw_favorite(surf, ctx, media, music.transform, area);
         }
 
         self.draw_artist(surf, c, tokens, media, fonts, write,
@@ -136,7 +130,7 @@ impl Cache {
         if include_dynamic {
             draw_progress(surf, tokens, s, a, music.track);
         }
-        draw_controls(surf, tokens, media, fonts, s, a, music.transform, music.buttons(), c.bg_alpha == 0);
+        draw_controls(surf, ctx, media, s, music.transform, music.buttons());
         Ok(())
     }
 }

@@ -1,6 +1,6 @@
 //! Quota is a read-only view of the already sanitized snapshot. No network,
 //! polling, file access, or credential-bearing configuration on the paint path.
-use super::animation::Animation;
+use super::card::DrawCtx;
 use super::layout::content_rect;
 #[cfg(test)]
 use super::layout::card_rect_at;
@@ -8,7 +8,9 @@ use super::modules::{detail_alpha, draw_scrollbar, inside, ModuleHit, ModuleView
 use super::surface::{lerp_rgb, rect, RectF, Surface};
 use super::text::{rasterize_layout, Fonts, GlyphMask};
 use super::theme::readable;
-use super::{Cache, ThemePalette};
+use super::Cache;
+#[cfg(test)]
+use super::ThemePalette;
 use crate::config::Config;
 use crate::quota::QuotaRow;
 use windows::core::Result;
@@ -189,12 +191,11 @@ fn row_status(row: &QuotaRow, error: Option<&str>) -> String {
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_quota(
-        &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette,
-        fonts: &Fonts, write: &IDWriteFactory2, s: f32, a: &Animation,
+        &mut self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, s: f32,
         view: ModuleView<'_>, g: &QuotaLayout, opacity: f32,
     ) -> Result<()> {
+        let DrawCtx { c, tokens: t, fonts, write, a } = ctx;
         use QuotaHit::*;
         let q = view.quota;
         let loading = q.is_some_and(|q| q.loading);
@@ -467,9 +468,10 @@ mod tests {
             surf.clear();
             let view = ModuleView { quota: Some(q), ..Default::default() };
             let card = QuotaLayout::new(&c, 1.0, 1.0, 0.0, view);
+            let tokens = ThemePalette::preset(c.theme);
+            let ctx = DrawCtx { c: &c, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
             unsafe {
-                r.cache.draw_quota(&mut surf, &c, &ThemePalette::preset(c.theme),
-                    r.fonts.as_ref().ok_or(E_FAIL)?, &r.write, 1.0, &r.animation, view, &card, 1.0)?;
+                r.cache.draw_quota(&mut surf, ctx, 1.0, view, &card, 1.0)?;
             }
             Ok(surf.pixels().to_vec())
         };

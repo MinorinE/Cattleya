@@ -1,12 +1,12 @@
 //! Visible rows are laid out once in client pixels. Drawing, the native input
 //! overlay and pointer handling all consume these same rectangles.
 use super::animation::{ActiveModule, Animation};
-use super::card::{draw_controls, draw_favorite, CONTROL_ORDER};
+use super::card::{draw_controls, draw_favorite, DrawCtx, CONTROL_ORDER};
 #[cfg(test)]
 use super::layout::card_rect_at;
 use super::layout::{content_rect, deep_content_size, smooth, ControlHit};
 use super::surface::{lerp_rgb, rect, RectF, Surface};
-use super::text::{rasterize_layout, Fonts, GlyphMask, TextStyle};
+use super::text::{rasterize_layout, GlyphMask, TextStyle};
 use super::{Cache, Caption, LabelMask, ThemePalette};
 use crate::{clipboard::{Clip, Payload}, config::Config, smtc::MediaSnapshot, todo::TodoItem};
 use windows::core::Result;
@@ -280,12 +280,11 @@ pub(super) fn draw_scrollbar(
         1.25 * s, ink, 0.48);
 }
 
-#[allow(clippy::too_many_arguments)]
 pub(super) unsafe fn draw_list(
-    surf: &mut Surface<'_>, c: &Config, tokens: &ThemePalette, fonts: &Fonts, write: &IDWriteFactory2,
-    s: f32, a: &Animation, view: ModuleView<'_>, g: &ModuleLayout, opacity: f32,
+    surf: &mut Surface<'_>, ctx: DrawCtx<'_>, s: f32, view: ModuleView<'_>, g: &ModuleLayout, opacity: f32,
     icons: &mut super::cache::IconCache<std::path::PathBuf>,
 ) -> Result<()> {
+    let DrawCtx { c, tokens, fonts, write, a } = ctx;
     use crate::shelf::{domain, Item};
     use ModuleHit::*;
     let shadow = c.bg_alpha == 0;
@@ -553,11 +552,11 @@ fn clock_text((elapsed, total): (i64, i64)) -> String {
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_deep_music(
-        &mut self, surf: &mut Surface<'_>, c: &Config, t: &ThemePalette, media: Option<&MediaSnapshot>,
-        fonts: &Fonts, s: f32, a: &Animation, g: &MusicLayout, write: &IDWriteFactory2, include_dynamic: bool,
+        &mut self, surf: &mut Surface<'_>, ctx: DrawCtx<'_>, media: Option<&MediaSnapshot>,
+        s: f32, g: &MusicLayout, include_dynamic: bool,
     ) -> Result<()> {
+        let DrawCtx { c, tokens: t, fonts, write, a } = ctx;
         let art = g.cover;
         let radius = c.corner_radius.clamp(4.0, 18.0) * s;
         surf.reset_transform();
@@ -645,10 +644,10 @@ impl Cache {
                 top = band.bottom;
             }
         }
-        draw_favorite(surf, c, t, media, fonts, a, (1.0, 0.0, 0.0), g.favorite);
+        draw_favorite(surf, ctx, media, (1.0, 0.0, 0.0), g.favorite);
         if include_dynamic { g.draw_dynamic(surf, c, t, a); }
-        draw_controls(surf, t, media, fonts, s, a, (1.0, 0.0, 0.0),
-            CONTROL_ORDER.into_iter().zip(g.buttons).enumerate(), c.bg_alpha == 0);
+        draw_controls(surf, ctx, media, s, (1.0, 0.0, 0.0),
+            CONTROL_ORDER.into_iter().zip(g.buttons).enumerate());
         surf.reset_transform();
         Ok(())
     }

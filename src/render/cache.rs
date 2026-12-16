@@ -1,10 +1,9 @@
 use super::animation::Animation;
-use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic};
+use super::card::{draw_horizontal_dynamic, horizontal_controls_dynamic, DrawCtx, DrawPass};
 use super::cover::CoverId;
 use super::layout::CompactMusic;
 use super::{modules::Body, CardManifest};
 use super::surface;
-use super::text::Fonts;
 use super::{modules, portrait, rect, ActiveModule, Cache, ModuleHit, ModuleView, RectF, Surface, ThemePalette};
 use crate::config::{
     CardStyle, Config, DockMode, MiniStyle, MAX_HEIGHT, MAX_ISLAND_WIDTH, MAX_WIDTH,
@@ -13,7 +12,6 @@ use crate::config::{
 use crate::smtc::{MediaSnapshot, Order};
 use std::rc::Rc;
 use windows::core::Result;
-use windows::Win32::Graphics::DirectWrite::IDWriteFactory2;
 
 use crate::notifications::{icons, Target};
 #[cfg(test)]
@@ -338,18 +336,14 @@ fn dynamic_clears_corners(
 }
 
 impl Cache {
-    #[allow(clippy::too_many_arguments)]
     pub(super) unsafe fn draw_steady(
         &mut self,
         surf: &mut Surface<'_>,
-        c: &Config,
-        tokens: &ThemePalette,
+        ctx: DrawCtx<'_>,
         media: &MediaSnapshot,
-        fonts: &Fonts,
         plan: &CardManifest,
-        a: &Animation,
-        write: &IDWriteFactory2,
     ) -> Result<()> {
+        let DrawCtx { c, tokens, fonts, a, .. } = ctx;
         let s = plan.pose.scale;
         let deep = matches!(plan.body, Body::DeepMusic(_));
         let key = StaticKey {
@@ -391,8 +385,8 @@ impl Cache {
             } else {
                 (false, true) // Deep dynamic pixels stay on the cover and padded center track.
             };
-            self.draw_inner(surf, c, tokens, Some(media), fonts, a, write, ModuleView::default(),
-                plan, false, !controls_dynamic, masked)?;
+            self.draw_inner(surf, ctx, Some(media), ModuleView::default(), plan,
+                DrawPass { dynamic: false, controls: !controls_dynamic, mask: masked })?;
             let src = surf.pixels();
             let mut pixels = self.static_base.take().map(|b| b.pixels).unwrap_or_default();
             pixels.clear();
@@ -421,8 +415,7 @@ impl Cache {
             let (k, ox, oy) = g.transform;
             surf.set_transform(k, ox, oy);
             match c.card_style {
-                CardStyle::Horizontal => draw_horizontal_dynamic(surf, c, tokens, Some(media), fonts,
-                    s, a, g, controls_dynamic),
+                CardStyle::Horizontal => draw_horizontal_dynamic(surf, ctx, Some(media), s, g, controls_dynamic),
                 CardStyle::Portrait => portrait::draw_dynamic(surf, c, tokens, s, a, g.track),
             }
         }
