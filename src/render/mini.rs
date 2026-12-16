@@ -29,12 +29,11 @@ pub(super) fn strip_sample(
 ) -> (f32, Pace) {
     let playing = media.is_some_and(|m| m.status == "Playing");
     let p = media.and_then(|m| m.timeline?.progress_at(now, playing)).unwrap_or(0.0);
-    let (lyrics, spectrum) = strip_content(c);
-    // Karaoke schedules its own next pixel. Only the original progress-only
-    // capsule needs a periodic clock when the meter is silent.
-    let pace = if playing && spectrum && signal {
+    // Every Strip variant paints progress. Karaoke has its own deadline,
+    // which need not coincide with the next visible progress step.
+    let pace = if playing && c.strip_has_spectrum() && signal {
         Pace::Steady
-    } else if !lyrics && !spectrum && media.is_some_and(MediaSnapshot::advancing) && p < 1.0 {
+    } else if media.is_some_and(MediaSnapshot::advancing) && p < 1.0 {
         Pace::Progress
     } else {
         Pace::Idle
@@ -605,10 +604,18 @@ mod tests {
         sample(&media, 2000, 1.0, Pace::Idle);
         let mut c = Config { dock_mode: DockMode::Strip, strip_spectrum: true, ..Default::default() };
         assert!(strip_sample(&c, Some(&media), now, true).1 == Pace::Steady);
-        assert!(strip_sample(&c, Some(&media), now, false).1 == Pace::Idle);
         c.strip_lyrics = true;
         c.enable_lyrics = true;
-        assert!(strip_sample(&c, Some(&media), now, false).1 == Pace::Idle);
+        // With no new timeline event, progress still advances even when the
+        // meter is silent and there is no lyric deadline.
+        for spectrum in [true, false] {
+            c.strip_spectrum = spectrum;
+            for (ms, p, pace) in [(0, 0.25, Pace::Progress), (500, 0.5, Pace::Progress), (2000, 1., Pace::Idle)] {
+                let (progress, rate) = strip_sample(&c, Some(&media), now + Duration::from_millis(ms), false);
+                assert_eq!(progress, p);
+                assert!(rate == pace);
+            }
+        }
         media.status = "Paused";
         assert!(strip_sample(&c, Some(&media), now, true).1 == Pace::Idle);
         media.status = "Playing";
