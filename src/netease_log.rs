@@ -98,7 +98,7 @@ pub(crate) struct NetEaseLog {
 }
 
 impl NetEaseLog {
-    // Call only for a playing CloudMusic session without a native timeline.
+    // Playing CloudMusic only: fallback clock or lyrics ID.
     // False means wait for the next SMTC notification instead of polling.
     pub(crate) fn poll(&mut self) -> bool {
         if self.pid != 0 && !is_cloudmusic(self.pid) {
@@ -110,9 +110,8 @@ impl NetEaseLog {
         }
         let Some(root) = std::env::var_os("LOCALAPPDATA") else { return false };
         let path = PathBuf::from(root).join(r"NetEase\CloudMusic\cloudmusic.elog");
-        if let Ok(bytes) = self.read_tail(path) {
-            self.consume(bytes, unsafe { GetTickCount64() } as u32, Instant::now(), is_cloudmusic);
-        }
+        let Ok(bytes) = self.read_tail(path) else { return false };
+        self.consume(bytes, unsafe { GetTickCount64() } as u32, Instant::now(), is_cloudmusic);
         true
     }
 
@@ -258,7 +257,12 @@ impl NetEaseLog {
         self.track.as_ref().is_some_and(Track::advancing)
     }
 
-    pub(crate) fn match_timeline(&mut self, title: &str, artist: &str, smtc_playing: bool) -> Option<TimelineSnapshot> {
+    pub(crate) fn match_timeline(&mut self, title: &str, artist: &str, smtc_playing: bool,
+                                 native_ms: Option<i64>) -> Option<TimelineSnapshot> {
+        // Title and artist alone can't distinguish two recordings. SMTC may round to seconds.
+        if let Some(ms) = native_ms {
+            if self.track.as_ref()?.duration.abs_diff(ms) > 1000 { return None; }
+        }
         self.snapshot(title, artist, smtc_playing, Instant::now())
     }
 
@@ -460,8 +464,18 @@ mod tests {
         log.consume(encode(&record(33, "OnEnd:45_a1, code:0")), 5000, now, |pid| pid == 22);
         assert!(log.advancing());
         assert_eq!(log.snapshot("Song", "A / B", true, now).map(|s| s.end_ms), Some(120000));
-        assert!(log.match_timeline("Other", "A / B", true).is_none());
-        assert!(log.match_timeline("Song", "Another", true).is_none());
+        assert!(log.match_timeline("Other", "A / B", true, None).is_none());
+        assert!(log.match_timeline("Song", "Another", true, None).is_none());
+    }
+
+    #[test]
+    fn native_duration_disambiguates_recordings_before_using_lyrics_id() {
+        let mut log = NetEaseLog::default();
+        log.event(TRACK, Instant::now());
+        for (native, expected) in [(None, Some(45)), (Some(119_000), Some(45)), (Some(137_000), None)] {
+            let matched = log.match_timeline("Song", "A / B", true, native);
+            assert_eq!(matched.map(|t| t.track_id), expected);
+        }
     }
 
     #[test]

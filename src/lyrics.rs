@@ -282,7 +282,7 @@ impl Track {
 struct Entry {
     track: Track,
     result: Lookup,
-    stored: Instant,
+    retry_at: Option<Instant>,
 }
 
 #[derive(Default)]
@@ -303,11 +303,13 @@ impl Lyrics {
         }
         let media = media.filter(|m| m.advancing());
         let selected = media.and_then(Track::from_media);
-        if self.selected.as_ref().zip(selected.as_ref()).is_some_and(|(old, new)| old.same_song(new)) {
-            self.track_id = media.map(|m| m.track_id);
+        let track_id = media.map(|m| m.track_id);
+        if self.selected.as_ref().zip(selected.as_ref()).is_some_and(|(old, new)| old.same_song(new))
+            && (self.track_id == track_id || self.result.is_none()) {
+            self.track_id = track_id;
             return;
         }
-        self.track_id = media.map(|m| m.track_id);
+        self.track_id = track_id;
         if self.selected.is_none() && selected.is_none() { return; }
         self.selected = selected;
         self.result = None;
@@ -317,10 +319,15 @@ impl Lyrics {
         let Some(track) = &self.selected else { return };
         if let Some(i) = self.cache.iter().position(|entry| entry.track.same_song(track)) {
             if let Some(entry) = self.cache.remove(i) {
-                if entry.result.is_ok() || entry.stored.elapsed() < NEGATIVE_TTL {
+                if entry.retry_at.is_none_or(|at| Instant::now() < at) {
                     self.result = Some(entry.result.clone());
                     self.cache.push_front(entry);
                     return;
+                }
+                // Keep the old text visible while the worker tries a better source.
+                if entry.result.is_ok() {
+                    self.result = Some(entry.result.clone());
+                    self.cache.push_front(entry);
                 }
             }
         }
@@ -331,7 +338,7 @@ impl Lyrics {
             if std::thread::Builder::new().name("lyrics".into()).spawn(move || {
                 thread.run(target);
             }).is_err() {
-                self.result = Some(Err(Miss::Temporary));
+                self.result.get_or_insert(Err(Miss::Temporary));
                 crate::log(format_args!("lyrics: worker_unavailable"));
                 return;
             }
@@ -341,10 +348,16 @@ impl Lyrics {
     }
 
     pub(crate) fn take_ready(&mut self) -> bool {
-        let Some(entry) = self.worker.as_ref().and_then(|worker| worker.lock().ready.take()) else {
+        let Some(mut entry) = self.worker.as_ref().and_then(|worker| worker.lock().ready.take()) else {
             return false;
         };
         if Some(&entry.track) != self.selected.as_ref() { return false; }
+        if let Some(Ok(old)) = &self.result {
+            if entry.result.is_err() || (has_words(old) && !entry.result.as_deref().is_ok_and(has_words)) {
+                entry.result = Ok(old.clone());
+            }
+            self.cache.retain(|e| !e.track.same_song(&entry.track));
+        }
         self.result = Some(entry.result.clone());
         if self.cache.len() == CACHE_LIMIT { self.cache.pop_back(); }
         self.cache.push_front(entry);
@@ -493,7 +506,7 @@ impl Mailbox {
             let Some((_, track)) = state.pending.take() else { continue };
             let generation = state.generation;
             drop(state);
-            let result = lookup(&track, &mut throttle, || self.current(generation));
+            let (result, retry_at) = lookup(&track, &mut throttle, || self.current(generation));
             let mut state = self.lock();
             if state.stopped || generation != state.generation { continue; }
             let category = match &result {
@@ -502,7 +515,7 @@ impl Mailbox {
                 Err(Miss::NoMatch) => "no_synced_match",
                 Err(Miss::Temporary) => "temporary_failure",
             };
-            state.ready = Some(Entry { track, result, stored: Instant::now() });
+            state.ready = Some(Entry { track, result, retry_at });
             // Retry a full UI message queue without posting stale generations.
             for attempt in 0..3 {
                 if state.stopped || generation != state.generation || state.ready.is_none() { break; }
@@ -587,7 +600,7 @@ fn netease_lyrics(body: &str) -> Option<Lines> {
     parse_lrc(&raw)
 }
 
-fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(String, Lines)> {
+fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(String, Lines, bool)> {
     let mut plain = None;
     for (host, prefix) in [
         ("amll-ttml-db.gbclstudio.cn", ""),
@@ -595,8 +608,8 @@ fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(
     ] {
         if let Some(xml) = get(host, &format!("{prefix}/ncm-lyrics/{id}.ttml")) {
             if let Some(lines) = parse_ttml(&xml) {
-                if has_words(&lines) { return Some((xml, lines)); }
-                plain = Some((xml, lines));
+                if has_words(&lines) { return Some((xml, lines, true)); }
+                plain = Some((xml, lines, false));
             } else {
                 crate::log(format_args!("lyrics: {host} invalid TTML"));
             }
@@ -605,7 +618,7 @@ fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(
     let url = format!("/api/song/lyric?id={id}&lv=-1&tv=-1&yv=-1&ytv=-1");
     if let Some(body) = get("music.163.com", &url) {
         if let Some(lines) = netease_lyrics(&body) {
-            if has_words(&lines) || plain.is_none() { return Some((body, lines)); }
+            if has_words(&lines) || plain.is_none() { return Some((body, lines, false)); }
         }
     }
     plain
@@ -613,7 +626,7 @@ fn by_id(id: u64, mut get: impl FnMut(&str, &str) -> Option<String>) -> Option<(
 
 // Only timed AMLL is a permanent hit. A transient miss must not pin a track
 // to the old LRC cache forever. Keep stale lyrics available while offline.
-fn cached_id(path: &std::path::Path) -> Option<(Lines, bool)> {
+fn cached_id(path: &std::path::Path) -> Option<(Lines, Option<Duration>)> {
     let file = std::fs::File::open(path).ok()?;
     let age = file.metadata().ok()?.modified().ok()?.elapsed().ok()?;
     let mut data = String::new();
@@ -622,33 +635,44 @@ fn cached_id(path: &std::path::Path) -> Option<(Lines, bool)> {
     decode_cached(&data, age)
 }
 
-fn decode_cached(data: &str, age: Duration) -> Option<(Lines, bool)> {
-    let fresh = age < NEGATIVE_TTL;
+fn decode_cached(data: &str, age: Duration) -> Option<(Lines, Option<Duration>)> {
+    let remaining = NEGATIVE_TTL.saturating_sub(age);
     if let Some(lines) = parse_ttml(data) {
-        let valid = fresh || has_words(&lines);
-        Some((lines, valid))
+        let ttl = (!has_words(&lines)).then_some(remaining);
+        Some((lines, ttl))
     } else {
-        Some((netease_lyrics(data)?, fresh))
+        Some((netease_lyrics(data)?, Some(remaining)))
     }
 }
 
-fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Lookup {
+fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> (Lookup, Option<Instant>) {
+    let retry = || Instant::now() + NEGATIVE_TTL;
     if let Some(id) = track.ncm_id {
         let path = config::app_data_dir().ok().map(|dir| dir.join("lyrics").join(format!("ncm-{id}.txt")));
         let cached = path.as_deref().and_then(cached_id);
-        if let Some((lines, true)) = &cached { return Ok(lines.clone()); }
-        if let Some((data, lines)) = by_id(id, |host, url| {
+        if let Some((lines, ttl)) = &cached {
+            if ttl.is_none_or(|d| !d.is_zero()) {
+                return (Ok(lines.clone()), ttl.map(|d| Instant::now() + d));
+            }
+        }
+        if let Some((data, lines, permanent)) = by_id(id, |host, url| {
             if !current() { return None; }
             download(host, url, throttle, &current)
         }) {
             if let Some((old, _)) = &cached {
-                if has_words(old) && !has_words(&lines) { return Ok(old.clone()); }
+                if has_words(old) && !has_words(&lines) { return (Ok(old.clone()), Some(retry())); }
             }
             if let Some(path) = path.filter(|_| current()) { let _ = config::write_atomic(&path, &data, true); }
-            return Ok(lines);
+            return (Ok(lines), (!permanent).then(retry));
         }
-        if let Some((lines, _)) = cached { return Ok(lines); }
+        if let Some((lines, _)) = cached { return (Ok(lines), Some(retry())); }
     }
+    let result = lrclib(track, throttle, current);
+    let retry_at = (track.ncm_id.is_some() || result.is_err()).then(retry);
+    (result, retry_at)
+}
+
+fn lrclib(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Lookup {
     let path = track.cache_path();
     if let Some(file) = path.as_ref().and_then(|p| std::fs::File::open(p).ok()) {
         let mut text = String::new();
@@ -942,7 +966,7 @@ mod tests {
         let xml = r#"<tt xmlns:ttm="http://www.w3.org/ns/ttml#metadata" xmlns:itunes="http://music.apple.com/lyric-ttml-internal"><body><div>
         <p begin="34.084" end="36.930" itunes:key="L9" ttm:agent="v1"><span begin="34.084" end="35.166">Oh,</span> <span begin="35.166" end="36.033">whoa</span><span ttm:role="x-bg" begin="35.166" end="36.930"><span begin="35.166" end="36.042">(Ooh-</span><span begin="36.042" end="36.930">woah)</span></span></p>
         </div></body></tt>"#;
-        let Some((_, lines)) = by_id(1859245776, |host, path| {
+        let Some((_, lines, true)) = by_id(1859245776, |host, path| {
             assert_eq!(host, "amll-ttml-db.gbclstudio.cn");
             assert_eq!(path, "/ncm-lyrics/1859245776.ttml");
             Some(xml.into())
@@ -959,19 +983,19 @@ mod tests {
         use windows::Win32::Foundation::{E_FAIL, HINSTANCE};
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         let stale = r#"{"lrc":{"lyric":"[00:29.23]old"}}"#;
-        assert!(matches!(decode_cached(stale, NEGATIVE_TTL), Some((_, false))));
-        let (_, lines) = by_id(186016, |host, path| {
+        assert!(matches!(decode_cached(stale, NEGATIVE_TTL), Some((_, Some(d))) if d.is_zero()));
+        let (_, lines, permanent) = by_id(186016, |host, path| {
             if host == "amll-ttml-db.gbclstudio.cn" { return Some(stale.into()); }
             assert_eq!(path, "/amll-dev/amll-ttml-db/main/ncm-lyrics/186016.ttml");
             Some(SUNNY.into())
         }).ok_or(E_FAIL)?;
         assert_eq!(lines[0].words.len(), 6);
-        assert!(matches!(decode_cached(SUNNY, NEGATIVE_TTL), Some((_, true))));
+        assert!(permanent && matches!(decode_cached(SUNNY, NEGATIVE_TTL), Some((_, None))));
         let mut song = test_media();
         song.ncm_id = Some(186016);
         let mut engine = Lyrics::default();
         engine.cache.push_front(Entry {
-            track: Track::from_media(&song).ok_or(E_FAIL)?, result: Ok(lines), stored: Instant::now(),
+            track: Track::from_media(&song).ok_or(E_FAIL)?, result: Ok(lines), retry_at: None,
         });
         engine.sync(HWND::default(), Some(&song));
         let mut c = config::Config { enable_lyrics: true, dock_mode: config::DockMode::IslandTop,
@@ -1005,7 +1029,7 @@ mod tests {
 
     #[test]
     fn ncm_yrc_preserves_absolute_word_times_and_translation_when_amll_is_missing() {
-        let Some((_, lines)) = by_id(186003, |host, url| {
+        let Some((_, lines, false)) = by_id(186003, |host, url| {
             if host != "music.163.com" { return None; }
             assert!(url.contains("&yv=-1&ytv=-1"));
             Some(r#"{"lrc":{"lyric":"[00:23.33]plain"},"yrc":{"lyric":"[0,0](0,0,0)credit\n[23330,460](23330,250,0)今(23580,210,0)天"},"ytlrc":{"lyric":"[00:23.330]Today"}}"#.into())
@@ -1050,7 +1074,7 @@ mod tests {
                 }
             });
             assert_eq!(hosts, ["amll-ttml-db.gbclstudio.cn", "raw.githubusercontent.com", "music.163.com"]);
-            let Some((_, lines)) = result else { panic!("NCM fallback") };
+            let Some((_, lines, false)) = result else { panic!("NCM fallback") };
             assert_eq!(lines[0].translation.as_deref(), Some("你好"));
         }
     }
@@ -1182,7 +1206,7 @@ mod tests {
         engine.worker = Some(worker.clone());
         engine.selected = Some(last);
         worker.lock().ready = Some(Entry {
-            track: first, result: parse_lrc("[00:00.00]old").ok_or(Miss::NoMatch), stored: Instant::now(),
+            track: first, result: parse_lrc("[00:00.00]old").ok_or(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL),
         });
         assert!(!engine.take_ready());
         assert!(engine.result.is_none());
@@ -1190,7 +1214,7 @@ mod tests {
             let track = Track { seconds, ..test_track() };
             engine.selected = Some(track.clone());
             worker.lock().ready = Some(Entry {
-                track, result: parse_lrc("[00:00.00]new").ok_or(Miss::NoMatch), stored: Instant::now(),
+                track, result: parse_lrc("[00:00.00]new").ok_or(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL),
             });
             assert!(engine.take_ready());
         }
@@ -1204,6 +1228,35 @@ mod tests {
     }
 
     #[test]
+    fn expired_memory_fallback_retries_on_replay_without_losing_offline_lyrics() {
+        let raw = r#"{"lrc":{"lyric":"[00:01]old"}}"#;
+        let Some((lines, ttl)) = decode_cached(raw, Duration::from_secs(299)) else { panic!("valid LRC") };
+        assert_eq!(ttl, Some(Duration::from_secs(1)));
+        let mut engine = Lyrics::default();
+        let worker = engine.worker.get_or_insert_default().clone(); // no HTTP or thread
+        let mut m = test_media();
+        m.ncm_id = Some(45);
+        let track = Track { ncm_id: m.ncm_id, ..test_track() };
+        engine.cache.push_front(Entry { track: track.clone(), result: Ok(lines), retry_at: Some(Instant::now()) });
+        engine.sync(HWND::default(), Some(&m));
+        assert!(worker.lock().pending.take().is_some());
+        assert_eq!(engine.current_line(1000).map(|l| l.text), Some("old".into()));
+        worker.lock().ready = Some(Entry { track: track.clone(), result: Err(Miss::Temporary), retry_at: Some(Instant::now()) });
+        assert!(engine.take_ready());
+        assert_eq!(engine.current_line(1000).map(|l| l.text), Some("old".into()));
+        engine.sync(HWND::default(), Some(&m));
+        assert!(worker.lock().pending.is_none()); // same playback, no polling
+        m.track_id += 1;
+        if let Some(t) = &mut m.timeline { t.track_id = m.track_id; }
+        engine.sync(HWND::default(), Some(&m));
+        assert!(worker.lock().pending.take().is_some());
+        worker.lock().ready = Some(Entry { track, result: parse_ttml(SUNNY).ok_or(Miss::Temporary), retry_at: None });
+        assert!(engine.take_ready());
+        assert_eq!(engine.timed(), Some(true));
+        assert_eq!(engine.cache.len(), 1);
+    }
+
+    #[test]
     fn switching_tracks_reuses_worker_and_recent_cache() {
         let worker = Arc::new(Mailbox::default());
         let mut engine = Lyrics::default();
@@ -1211,7 +1264,7 @@ mod tests {
         let mut song = test_media();
         let first = song.clone();
         engine.sync(HWND::default(), Some(&song));
-        let entry = Entry { track: test_track(), result: Err(Miss::NoMatch), stored: Instant::now() };
+        let entry = Entry { track: test_track(), result: Err(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL) };
         {
             let mut st = worker.lock();
             st.pending = None;
@@ -1239,7 +1292,7 @@ mod tests {
         engine.sync(HWND::default(), Some(&song));
         assert!(engine.worker.is_none());
         let timed = parse_lrc("[00:00.500]A\n[00:01.000]\n[00:01.50]B");
-        engine.cache.push_front(Entry { track: test_track(), result: timed.ok_or(Miss::NoMatch), stored: start });
+        engine.cache.push_front(Entry { track: test_track(), result: timed.ok_or(Miss::NoMatch), retry_at: None });
         song.status = "Playing";
         engine.sync(HWND::default(), Some(&song));
         assert_eq!(engine.sample(&song, at(0), true, None),
@@ -1294,7 +1347,7 @@ mod tests {
         assert_eq!(engine.sample(&song, now, true, None), (Some(Caption::Notice("正在查找同步歌词…")), None));
         assert!(worker.lock().pending.take().is_some());
         for (error, text) in [(Miss::NoMatch, "未找到匹配的同步歌词"), (Miss::Temporary, "歌词查询暂时失败")] {
-            worker.lock().ready = Some(Entry { track: test_track(), result: Err(error), stored: now });
+            worker.lock().ready = Some(Entry { track: test_track(), result: Err(error), retry_at: Some(now + NEGATIVE_TTL) });
             assert!(engine.take_ready());
             engine.sync(HWND::default(), Some(&song));
             assert!(worker.lock().pending.is_none());
@@ -1311,7 +1364,7 @@ mod tests {
         let mut track = test_track();
         track.ncm_id = m.ncm_id;
         engine.cache.push_front(Entry {
-            track, result: parse_lrc("[00:01]Hi").ok_or(Miss::NoMatch), stored: Instant::now(),
+            track, result: parse_lrc("[00:01]Hi").ok_or(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL),
         });
         m.title.push_str(" (Live)");
         engine.sync(HWND::default(), Some(&m));
@@ -1330,7 +1383,7 @@ mod tests {
         let mut engine = Lyrics::default();
         for lines in [parse_lrc("[00:01.00]X"), None] {
             engine.cache.push_front(Entry {
-                track: test_track(), result: lines.clone().ok_or(Miss::NoMatch), stored: Instant::now(),
+                track: test_track(), result: lines.clone().ok_or(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL),
             });
             engine.sync(HWND::default(), Some(&test_media()));
             assert!(engine.worker.is_none());
