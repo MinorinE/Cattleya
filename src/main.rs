@@ -357,7 +357,9 @@ unsafe fn receive_notification(event: notifications::Event) {
 }
 
 unsafe fn reload(hwnd: HWND) -> Result<()> {
-    let loaded = with_system_autostart(config::Config::load());
+    let loaded = with_system_autostart(config::Config::reload().map_err(|err| {
+        Error::new(windows::Win32::Foundation::E_FAIL, format!("无法读取 config.ini，未更改现有设置：{err}"))
+    })?);
     warn("reload modules", apply_modules(hwnd, &loaded));
     preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.

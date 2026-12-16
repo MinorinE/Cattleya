@@ -784,7 +784,12 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             config::update_keys(&[("card_style", c.card_style.as_str())]);
             settings::sync_external();
         }
-        1 => reload(hwnd)?,
+        1 => {
+            if let Err(err) = reload(hwnd) {
+                let text = windows::core::HSTRING::from(err.to_string());
+                modal(hwnd, || MessageBoxW(hwnd, &text, w!("Cattleya"), MB_OK | MB_ICONWARNING));
+            }
+        }
         2 => {
             let locked = !locked;
             clear_pointer(hwnd);

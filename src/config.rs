@@ -547,18 +547,19 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        let (_, text) = match config_text() {
-            Ok(text) => text,
-            Err(err) => {
-                crate::log(format_args!("WARN config.ini: {err}; using defaults"));
-                return Self::default();
-            }
-        };
+        Self::reload().unwrap_or_else(|err| {
+            crate::log(format_args!("WARN config.ini: {err}; using defaults"));
+            Self::default()
+        })
+    }
+
+    pub(crate) fn reload() -> io::Result<Self> {
+        let (_, text) = config_text()?;
         let (config, legacy_portrait) = Self::parse(&text, crate::log);
         if legacy_portrait {
             update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
         }
-        config
+        Ok(config)
     }
 
     fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
