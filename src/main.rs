@@ -236,6 +236,7 @@ unsafe fn show_and_dispatch(
         Ok(()) => shelf::REGISTERED.set(Some(hwnd)),
         Err(err) => log(format_args!("WARN RegisterDragDrop: {err}")),
     }
+    warn("register hotkeys", desktop::sync_hotkeys(hwnd, Some(config)));
     warn("configure modules", apply_modules(hwnd, config));
     let _hooks = desktop::install_event_hooks();
     apply_topmost(hwnd, config.always_on_top)?;
@@ -384,14 +385,17 @@ unsafe fn reload(hwnd: HWND) -> Result<()> {
     let loaded = with_system_autostart(config::Config::reload().map_err(|err| {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("无法读取 config.ini，未更改现有设置：{err}"))
     })?);
-    let hotkeys = desktop::prepare_hotkeys(hwnd, Some(&loaded))?;
+    if !render::card_size_within_budget(&loaded, GetDpiForWindow(hwnd)) {
+        return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG, "配置尺寸超出当前显示器的位图预算，未更改设置。"));
+    }
+    let hotkeys = desktop::prepare_hotkeys(hwnd, Some(&loaded), false)?;
     if !loaded.enable_todo && !inline_edit::finish(false) {
         warn("show pending todo", redraw(hwnd));
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "请先保存或取消待办草稿。"));
     }
+    preview_settings(hwnd, &loaded)?;
     hotkeys.commit();
     warn("reload modules", apply_modules(hwnd, &loaded));
-    preview_settings(hwnd, &loaded)?;
     // Only explicit external changes are reconciled with an open editor.
     settings::sync_external();
     Ok(())

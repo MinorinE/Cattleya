@@ -211,7 +211,7 @@ impl Page {
             return;
         }
         let draft = self.ui.borrow().draft.clone();
-        let hotkeys = match crate::desktop::prepare_hotkeys(self.main, Some(&draft)) {
+        let hotkeys = match crate::desktop::prepare_hotkeys(self.main, Some(&draft), false) {
             Ok(change) => change,
             Err(err) => {
                 self.ui.borrow_mut().error = Some((HotkeyToggle, format!("无法应用快捷键：{err}")));

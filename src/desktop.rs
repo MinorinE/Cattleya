@@ -101,7 +101,7 @@ fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
     Some((flags, u32::from(chord.key.0)))
 }
 
-fn requested_hotkeys(config: Option<&config::Config>) -> Result<[HotkeyBinding; 4]> {
+fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[HotkeyBinding; 4]> {
     let mut requested = [None; 4];
     let Some(c) = config else { return Ok(requested); };
     let bindings = [
@@ -118,6 +118,10 @@ fn requested_hotkeys(config: Option<&config::Config>) -> Result<[HotkeyBinding; 
         };
         let chord = (key << 16) | flags.0;
         if seen.contains(&Some(chord)) {
+            if startup {
+                log(format_args!("WARN {name}: duplicate shortcut"));
+                continue;
+            }
             return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG,
                 format!("{name}: shortcut {spec} is assigned more than once")));
         }
@@ -161,10 +165,10 @@ impl Drop for HotkeyChange {
     }
 }
 
-pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>) -> Result<HotkeyChange> {
+pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>, startup: bool) -> Result<HotkeyChange> {
     let old = REGISTERED.get();
     let mut change = HotkeyChange { hwnd, next: [None; HOTKEY_SLOTS], added: 0 };
-    for (action, chord) in requested_hotkeys(config)?.into_iter().flatten() {
+    for (action, chord) in requested_hotkeys(config, startup)?.into_iter().flatten() {
         // Keep previously registered chords reserved, even when two actions swap.
         if let Some(id) = old.iter().position(|v| v.is_some_and(|(_, key)| key == chord)) {
             change.next[id] = Some((action, chord));
@@ -173,8 +177,14 @@ pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>
                 return Err(Error::from(windows::Win32::Foundation::E_FAIL));
             };
             let flags = HOT_KEY_MODIFIERS(chord & 0xffff);
-            RegisterHotKey(hwnd, id as i32, flags | MOD_NOREPEAT, chord >> 16)
-                .map_err(|err| Error::new(err.code(), format!("{action:?}: cannot register shortcut ({err})")))?;
+            if let Err(err) = RegisterHotKey(hwnd, id as i32, flags | MOD_NOREPEAT, chord >> 16) {
+                // Startup has no previous bindings to protect. Keep the usable ones.
+                if startup {
+                    log(format_args!("WARN {action:?}: cannot register shortcut ({err})"));
+                    continue;
+                }
+                return Err(Error::new(err.code(), format!("{action:?}: cannot register shortcut ({err})")));
+            }
             change.added |= 1 << id;
             change.next[id] = Some((action, chord));
         }
@@ -183,7 +193,7 @@ pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>
 }
 
 pub(crate) unsafe fn sync_hotkeys(hwnd: HWND, config: Option<&config::Config>) -> Result<()> {
-    prepare_hotkeys(hwnd, config)?.commit();
+    prepare_hotkeys(hwnd, config, config.is_some())?.commit();
     Ok(())
 }
 
@@ -316,9 +326,10 @@ mod hotkey_tests {
     fn settings_reject_duplicate_chords_independent_of_modifier_order() {
         let mut c = config::Config { hotkey_toggle: "Ctrl+Alt+P".into(),
             hotkey_play_pause: "alt+CTRL+p".into(), ..Default::default() };
-        assert!(requested_hotkeys(Some(&c)).is_err());
+        assert!(requested_hotkeys(Some(&c), false).is_err());
+        assert!(requested_hotkeys(Some(&c), true).is_ok_and(|keys| keys.into_iter().flatten().count() == 1));
         c.hotkey_play_pause = "Ctrl+Alt+Q".into();
-        let Ok(requested) = requested_hotkeys(Some(&c)) else { panic!("distinct chords rejected"); };
+        let Ok(requested) = requested_hotkeys(Some(&c), false) else { panic!("distinct chords rejected"); };
         assert_eq!(requested.into_iter().flatten().count(), 2);
     }
 
