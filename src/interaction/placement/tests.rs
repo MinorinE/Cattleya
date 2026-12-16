@@ -4,6 +4,35 @@ use crate::config::MAX_CARD_SCALE;
 use std::time::Duration;
 
 #[test]
+fn taskbar_island_expands_inward_and_keeps_the_known_folded_anchor() {
+    let c = config::Config { dock_mode: DockMode::Island, ..Default::default() };
+    let screen = RECT { left: -1920, top: -120, right: 0, bottom: 960 };
+    let top = RECT { bottom: -72, ..screen };
+    let bottom = RECT { top: 912, ..screen };
+    let side = RECT { right: -1872, ..screen };
+    for (tray, work, expected) in [
+        (top, RECT { top: -72, ..screen }, (true, -120, -72)),
+        (bottom, RECT { bottom: 912, ..screen }, (false, 912, 960)),
+        (side, RECT { left: -1872, ..screen }, (false, 912, 960)),
+    ] {
+        let band = taskbar_band(screen, work, Some(tray), 48);
+        assert_eq!(band, expected);
+        let height = render::TASKBAR_HEIGHT.get();
+        let at_top = render::TASKBAR_TOP.get();
+        let y = taskbar_island_y(&c, 96, band);
+        let s = render::effective_scale(&c, 96);
+        let folded = render::card_rect(&c, 0.0, s);
+        let deep = render::card_rect_at(&c, 1.0, 1.0, s);
+        render::TASKBAR_HEIGHT.set(height);
+        render::TASKBAR_TOP.set(at_top);
+        assert_eq!(y + folded.top, expected.1 + 6);
+        assert!(y + deep.top >= screen.top && y + deep.bottom <= screen.bottom);
+        if band.0 { assert_eq!(folded.top, deep.top); }
+        else { assert_eq!(folded.bottom, deep.bottom); }
+    }
+}
+
+#[test]
 fn expanded_islands_only_slide_even_after_a_vertical_or_large_drag() {
     let work = RECT { left: -1920, top: -144, right: 0, bottom: 900 };
     let monitor = MONITORINFO { rcWork: work, rcMonitor: work, ..Default::default() };

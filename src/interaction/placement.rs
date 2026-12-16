@@ -175,6 +175,38 @@ pub(super) fn island_axis(c: &config::Config, monitor: &MONITORINFO, s: f32, m: 
     (base, lo, (work.right - r.right).max(lo))
 }
 
+// A horizontal taskbar is the real anchor. For a side taskbar (or when
+// Explorer is unavailable), use a horizontal band inside the work area.
+fn taskbar_band(screen: RECT, work: RECT, tray: Option<RECT>, fallback_height: i32) -> (bool, i32, i32) {
+    if let Some(r) = tray {
+        let top = r.top.max(screen.top);
+        let bottom = r.bottom.min(screen.bottom);
+        let left = r.left.max(screen.left);
+        let right = r.right.min(screen.right);
+        if top < bottom && right - left >= bottom - top && r.right - r.left >= r.bottom - r.top {
+            return (top - screen.top < screen.bottom - bottom, top, bottom);
+        }
+    } else if work.top > screen.top {
+        return (true, screen.top, work.top);
+    } else if work.bottom < screen.bottom {
+        return (false, work.bottom, screen.bottom);
+    }
+    (false, (work.bottom - fallback_height).max(work.top), work.bottom)
+}
+
+fn taskbar_island_y(c: &config::Config, dpi: u32, band: (bool, i32, i32)) -> i32 {
+    let (top_edge, top, bottom) = band;
+    let height = (bottom - top).max(1);
+    render::TASKBAR_HEIGHT.set(height);
+    render::TASKBAR_TOP.set(top_edge);
+    let pill_h = (render::PILL_HEIGHT * render::island_effective_scale(c, dpi)).round() as i32;
+    let slack = (height - pill_h).max(0);
+    // The legacy default of six logical pixels is the centered position.
+    let offset = physical(c.island_offset_y.saturating_sub(6), dpi);
+    let y = top + (slack / 2).saturating_sub(offset).clamp(0, slack);
+    y - render::card_rect(c, 0.0, render::effective_scale(c, dpi)).top
+}
+
 // One placement calculation for immediate moves, the switch destination and
 // the island's folded anchor. An expanded island may be pushed away from an edge.
 pub(crate) unsafe fn configured_origin(
@@ -194,22 +226,12 @@ pub(crate) unsafe fn configured_origin(
                     GetWindowRect(tray, &mut tb)?;
                     monitor_bounds(tray)
                 });
-                match tray {
-                    Ok(info) => monitor = info,
-                    Err(err) => {
-                        log(format_args!("WARN taskbar bounds: {err}"));
-                        tb = mi.rcMonitor;
-                        tb.top = if work.bottom < tb.bottom { work.bottom } else { tb.bottom - px(48) };
-                    }
-                }
-                let tb_h = (tb.bottom - tb.top).max(1);
-                render::TASKBAR_HEIGHT.set(tb_h);
-                let pill_h = (render::PILL_HEIGHT * render::island_effective_scale(c, dpi)).round() as i32;
-                let slack = tb_h - pill_h;
-                // The legacy default of six logical pixels is the centered position.
-                let offset = px(c.island_offset_y.saturating_sub(6));
-                let margin = (slack / 2).saturating_sub(offset).clamp(0, slack);
-                tb.top + margin + pill_h - render::physical_size(c, render::effective_scale(c, dpi)).cy
+                let bounds = match tray {
+                    Ok(info) => { monitor = info; Some(tb) }
+                    Err(err) => { log(format_args!("WARN taskbar bounds: {err}")); None }
+                };
+                let band = taskbar_band(monitor.rcMonitor, monitor.rcWork, bounds, px(48));
+                taskbar_island_y(c, dpi, band)
             };
             let (base, lo, hi) = island_axis(c, &monitor, render::effective_scale(c, dpi), morph, depth);
             Ok(POINT { x: base.saturating_add(px(c.island_offset_x)).clamp(lo, hi), y })

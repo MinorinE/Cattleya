@@ -34,6 +34,7 @@ fn strip_size(c: &Config) -> (f32, f32) {
 // Refreshed when the dock is positioned, including display and taskbar changes.
 thread_local! {
     pub(crate) static TASKBAR_HEIGHT: std::cell::Cell<i32> = const { std::cell::Cell::new(i32::MAX) };
+    pub(crate) static TASKBAR_TOP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 
 fn card_scale(c: &Config) -> f32 {
@@ -232,8 +233,8 @@ pub(crate) fn card_rect_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> RECT
         Floating | Island => 0,
     };
     let top = match c.dock_mode {
-        Island => canvas.cy - h,
-        IslandTop | Floating => 0,
+        Island if !TASKBAR_TOP.get() => canvas.cy - h,
+        Island | IslandTop | Floating => 0,
         Strip | MiniLeft | MiniRight => (canvas.cy - h) / 2,
     };
     RECT { left, top, right: left + w, bottom: top + h }
@@ -297,8 +298,8 @@ pub(super) fn geometry(c: &Config, card: RECT, open_t: f32, deep_t: f32, s: f32,
         _ => 0.5 * open_t,
     };
     let ay = match c.dock_mode {
-        Island => 1.0 - 0.5 * open_t,
-        IslandTop => 0.5 * open_t,
+        Island if !TASKBAR_TOP.get() => 1.0 - 0.5 * open_t,
+        Island | IslandTop => 0.5 * open_t,
         _ => 0.5,
     };
     Geometry {
