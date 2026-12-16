@@ -340,6 +340,8 @@ impl Renderer {
     pub(crate) fn release_modules(&mut self) {
         self.cache.notification_icons.clear();
         self.cache.shelf_icons.clear();
+        // A configuration transition can own a second copy of the old pixels.
+        self.switch = None;
         self.dib = None;
         self.last_shape = None;
         self.mini_stamp = None;

@@ -232,6 +232,10 @@ mod tests {
                 ModuleView::default(), None, None)?;
             assert!(pace == Pace::Idle && !r.switching());
             assert!(r.presented.is_some() && r.cache.list_key.is_some());
+            r.begin_switch(hwnd)?;
+            assert!(r.switching());
+            r.release_modules();
+            assert!(!r.switching() && r.dib.is_none() && r.presented.is_none());
             DestroyWindow(hwnd)?;
         }
         Ok(())
