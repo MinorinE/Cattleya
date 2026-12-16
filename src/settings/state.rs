@@ -344,6 +344,19 @@ mod tests {
     }
 
     #[test]
+    fn valid_ini_peek_durations_do_not_block_unrelated_saves() {
+        for seconds in [0., 0.1, 1.7, 10., 15.] {
+            for enabled in [false, true] {
+                let c = Config { peek_duration_sec: seconds, peek_on_track_change: enabled, ..Config::default() };
+                let mut u = Ui::new(c);
+                u.set(Alpha, "128".into());
+                assert!(u.invalid(96).is_none());
+                assert_eq!(u.draft.peek_duration_sec, seconds);
+            }
+        }
+    }
+
+    #[test]
     fn presets_clear_own_invalid_edits_and_preserve_manual_opacity() {
         let mut u = Ui::new(Config::default());
         u.set(Alpha, "256".into());

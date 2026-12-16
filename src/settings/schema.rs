@@ -46,8 +46,10 @@ fn color_input(v: &str, default: u32) -> std::result::Result<u32, String> {
 // of clamping them. Only compound changes and UI-specific formats need cases.
 macro_rules! edit {
     ($c:ident, $v:ident, DurationSec, $field:ident, $ty:ty, $codec:tt, $bad:ident) => {
-        $c.$field = $v.parse::<f32>().ok().filter(|n| (600.0..=6000.0).contains(n))
-            .ok_or_else(|| "停留时长必须在 600 到 6000 之间。".to_owned())? / 1000.
+        let lo = crate::config::MIN_PEEK_DURATION_SEC * 1000.;
+        let hi = crate::config::MAX_PEEK_DURATION_SEC * 1000.;
+        $c.$field = $v.parse::<f32>().ok().filter(|n| (lo..=hi).contains(n))
+            .ok_or_else(|| format!("停留时长必须在 {lo} 到 {hi} 毫秒之间。"))? / 1000.
     };
     ($c:ident, $v:ident, FavoriteHotkey, $field:ident, $ty:ty, value, $bad:ident) => {
         edit!($c, $v, FavoriteHotkey, $field, $ty, hotkey, $bad)
@@ -213,7 +215,7 @@ mod tests {
     #[test]
     fn validation_rejects_bad_inputs_and_preserves_custom_opacity() {
         let mut c = Config::default();
-        for (k, bad) in [(Width, "2"), (DurationSec, "6001"), (ClipboardLimit, "101"),
+        for (k, bad) in [(Width, "2"), (DurationSec, "15001"), (ClipboardLimit, "101"),
             (NeteaseCdpPort, "1023"), (CjkFamily, "a\0b"), (FavoriteHotkey, "Ctrl++L"), (EnableQuota, "yes")] {
             assert!(k.assign(&mut c, bad).is_err());
         }
