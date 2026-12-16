@@ -179,9 +179,9 @@ impl Motion {
         self.last_spin = spinning.then_some(now);
     }
 
-    pub(super) fn update(&mut self, c: &Config, media: Option<&MediaSnapshot>, now: Instant) -> Pace {
+    pub(super) fn update(&mut self, c: &Config, media: Option<&MediaSnapshot>, has_cover: bool, now: Instant) -> Pace {
         let playing = media.is_some_and(|m| m.status == "Playing");
-        let spinning = playing && matches!(c.mini_style, MiniStyle::HalfDisc | MiniStyle::Vinyl);
+        let spinning = playing && has_cover && matches!(c.mini_style, MiniStyle::HalfDisc | MiniStyle::Vinyl);
         self.spin(spinning, now);
         let entered = self.style.replace(c.mini_style) != Some(c.mini_style);
         let arm = if playing { 14.0 } else { 30.0 };
@@ -730,6 +730,28 @@ mod tests {
         assert_eq!(&row[1..4], &[0x0100_0000; 3]);
         assert_eq!(row[4], 0);
         Ok(())
+    }
+
+    #[test]
+    fn disc_mini_idles_without_cover_then_resumes_when_cover_arrives() {
+        let now = Instant::now();
+        let mut media = MediaSnapshot {
+            track_id: 1, ncm_id: None, liked: None, timeline: None, status: "Playing",
+            order: Default::default(), cover_hash: 0, cover_bytes: Default::default(),
+            title: String::new(), artist: String::new(), album: String::new(), app: String::new(),
+        };
+        for mini_style in [MiniStyle::HalfDisc, MiniStyle::Vinyl] {
+            let c = Config { dock_mode: DockMode::MiniRight, mini_style, ..Default::default() };
+            let mut motion = Motion::new(now);
+            media.status = "Playing";
+            assert!(motion.update(&c, Some(&media), false, now) == Pace::Idle);
+            let later = now + Duration::from_secs(1);
+            assert!(motion.update(&c, Some(&media), true, later) == Pace::Mini);
+            assert!(motion.update(&c, Some(&media), false, later) == Pace::Idle);
+            media.status = "Paused";
+            let expected = if mini_style == MiniStyle::Vinyl { Pace::Mini } else { Pace::Idle };
+            assert!(motion.update(&c, Some(&media), false, later) == expected);
+        }
     }
 
     #[test]

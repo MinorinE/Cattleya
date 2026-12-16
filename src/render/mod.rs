@@ -439,7 +439,7 @@ impl Renderer {
             if theme_moving || caption_fading { Pace::High } else { pace }
         } else if folded {
             self.animation.reset_text();
-            let pace = self.mini.update(c, media, now);
+            let pace = self.mini.update(c, media, self.cache.cover.is_some(), now);
             if theme_moving || cover_moving { Pace::Mini } else { pace }
         } else if !music && self.morph.value == 1.0 {
             // A hidden spectrum, progress track or cover must not run the frame clock.
