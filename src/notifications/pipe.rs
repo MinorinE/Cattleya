@@ -256,6 +256,10 @@ impl Server {
         Some(Self { stop, worker: Some(worker), inbox, generation })
     }
 
+    pub(super) fn clear_pending(&self) {
+        self.inbox.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
+
     pub(super) fn drain(&self, generation: usize) -> Vec<Push> {
         if generation != self.generation { return Vec::new(); }
         std::mem::take(&mut *self.inbox.lock().unwrap_or_else(|e| e.into_inner()))
@@ -295,6 +299,23 @@ mod tests {
         valid.push(b'z');
         assert!(decode(&valid, true).is_none());
         assert!(decode(format!("{}\0", "a".repeat(257)).as_bytes(), true).is_none());
+    }
+
+    #[test]
+    fn clearing_history_discards_pending_reminders_but_keeps_the_next_arrival() -> Result<()> {
+        use crate::notifications::{Event, Notifications};
+        let inbox = Arc::new(Mutex::new(vec![Push { title: "old".into(), body: None }]));
+        let mut history = Notifications::default();
+        history.pipe.replace(Server {
+            stop: Arc::new(event().ok_or(E_ABORT)?), worker: None, inbox: inbox.clone(), generation: 7,
+        });
+        history.clear();
+        assert!(!history.receive(Event::Pipe(7)));
+        inbox.lock().map_err(|_| E_ABORT)?.push(Push { title: "new".into(), body: None });
+        assert!(history.receive(Event::Pipe(7)));
+        assert_eq!(history.snapshot().rows.len(), 1);
+        assert_eq!(history.snapshot().rows[0].app, "本机 · new");
+        Ok(())
     }
 
     #[test]

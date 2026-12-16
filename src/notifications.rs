@@ -313,6 +313,7 @@ impl Notifications {
     pub(crate) fn clear(&mut self) {
         self.recent = Vec::new();
         if let Some(db) = &self.database { db.clear_pending(); }
+        if let Some(pipe) = &self.pipe { pipe.clear_pending(); }
         self.snapshot = Rc::new(Snapshot { status: self.snapshot.status, db_status: self.snapshot.db_status, rows: Vec::new(),
             revision: self.snapshot.revision.wrapping_add(1) });
     }

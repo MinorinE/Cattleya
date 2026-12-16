@@ -9,6 +9,7 @@ use std::mem::{forget, size_of};
 
 use windows::core::Result;
 use windows::Win32::Foundation::{GlobalFree, BOOL, HGLOBAL, HWND};
+use windows::Win32::UI::WindowsAndMessaging::{KillTimer, SetTimer};
 
 use crate::config::{MAX_CLIPBOARD_LIMIT, MIN_CLIPBOARD_LIMIT};
 
@@ -19,6 +20,8 @@ const MAX_IMAGE_ENTRIES: usize = 5;
 const GMEM_MOVEABLE: u32 = 0x0002;
 const GMEM_ZEROINIT: u32 = 0x0040;
 const MAX_TEXT_UNITS: usize = 64 * 1024;
+pub(crate) const RETRY_TIMER: usize = 3; // main HWND: 1 and 2 belong to frame.rs
+const RETRY_MS: [u32; 3] = [40, 80, 160];
 
 #[link(name = "user32")]
 extern "system" {
@@ -58,6 +61,7 @@ pub(crate) struct Clip {
 pub(crate) struct Clipboard {
     listener: Option<HWND>,
     last_seen: u32,
+    retry: Option<(u32, usize)>, // sequence, attempt
     limit: usize, // Zero disables all I/O, even if removing the listener failed.
     entries: Rc<Vec<Clip>>,
 }
@@ -65,6 +69,7 @@ pub(crate) struct Clipboard {
 impl Clipboard {
     pub(crate) fn configure(&mut self, hwnd: HWND, enabled: bool, limit: u32) -> Result<()> {
         if !enabled || self.listener.is_some_and(|old| old != hwnd) {
+            self.cancel_retry();
             crate::clear_rows(&mut self.entries);
             self.limit = 0;
             self.last_seen = 0;
@@ -95,15 +100,50 @@ impl Clipboard {
         self.listener.filter(|_| self.limit != 0)
     }
 
-    pub(crate) fn on_update(state: &RefCell<Self>) -> bool {
+    fn cancel_retry(&mut self) {
+        if let (Some(hwnd), Some(_)) = (self.listener, self.retry.take()) {
+            unsafe { let _ = KillTimer(hwnd, RETRY_TIMER); }
+        }
+    }
+
+    fn attempt(&self, sequence: u32, timer: bool) -> Option<usize> {
+        if sequence != 0 && sequence == self.last_seen { return None; }
+        match self.retry {
+            Some((pending, n)) if pending == sequence => Some(n),
+            _ if timer => None, // stale WM_TIMER cannot capture a newer copy
+            _ => Some(0),
+        }
+    }
+
+    pub(crate) fn on_update(state: &RefCell<Self>, timer: bool) -> bool {
         let (hwnd, seen) = {
             let history = state.borrow();
             let Some(hwnd) = history.active() else { return false };
             (hwnd, history.last_seen)
         };
+        let current = unsafe { GetClipboardSequenceNumber() };
+        let attempt = {
+            let mut history = state.borrow_mut();
+            let next = history.attempt(current, timer);
+            history.cancel_retry();
+            let Some(attempt) = next else { return false };
+            attempt
+        };
+        // Retry a busy clipboard only, not an unreadable or unsupported format.
+        let Some(open) = Open::acquire(hwnd) else {
+            if let Some(&ms) = RETRY_MS.get(attempt) {
+                let mut history = state.borrow_mut();
+                if current != 0 && history.active() == Some(hwnd) && history.last_seen == seen
+                    && unsafe { SetTimer(hwnd, RETRY_TIMER, ms, None) } != 0 {
+                    history.retry = Some((current, attempt + 1));
+                }
+            }
+            return false;
+        };
         // Delayed rendering can re-enter the window procedure. Keep no RefCell
         // borrow during clipboard I/O and discard a superseded read.
-        let Some((sequence, payload)) = read_clipboard(hwnd, seen) else { return false };
+        if timer && unsafe { GetClipboardSequenceNumber() } != current { return false; }
+        let Some((sequence, payload)) = read_clipboard(open, hwnd, seen) else { return false };
         if unsafe { GetClipboardSequenceNumber() } != sequence { return false; }
         let mut history = state.borrow_mut();
         if history.active() != Some(hwnd) || history.last_seen != seen { return false; }
@@ -207,6 +247,7 @@ impl Clipboard {
 
 impl Drop for Clipboard {
     fn drop(&mut self) {
+        self.cancel_retry();
         if let Some(hwnd) = self.listener {
             unsafe { let _ = RemoveClipboardFormatListener(hwnd); }
         }
@@ -271,8 +312,7 @@ fn new_external(hwnd: HWND, owner: HWND, seen: u32, sequence: u32) -> bool {
     owner != hwnd && (sequence == 0 || sequence != seen)
 }
 
-fn read_clipboard(hwnd: HWND, seen: u32) -> Option<(u32, Payload)> {
-    let open = Open::acquire(hwnd)?;
+fn read_clipboard(open: Open, hwnd: HWND, seen: u32) -> Option<(u32, Payload)> {
     let owner = unsafe { GetClipboardOwner() };
     if !new_external(hwnd, owner, seen, unsafe { GetClipboardSequenceNumber() }) {
         return None;
@@ -538,17 +578,39 @@ mod tests {
     }
 
     #[test]
+    fn busy_retries_are_bounded_and_belong_to_one_sequence() {
+        let mut h = history(2, &[]);
+        h.last_seen = 41;
+        assert_eq!(h.attempt(41, false), None);
+        assert_eq!(h.attempt(42, false), Some(0));
+        assert_eq!(h.attempt(42, true), None);
+        for attempt in 1..=3 {
+            h.retry = Some((42, attempt));
+            assert_eq!(h.attempt(42, true), Some(attempt));
+            assert_eq!(h.attempt(42, false), Some(attempt));
+            assert_eq!(RETRY_MS.get(attempt).is_some(), attempt < 3);
+        }
+        assert_eq!(h.attempt(43, true), None);
+        assert_eq!(h.attempt(43, false), Some(0));
+        h.last_seen = 42;
+        assert_eq!(h.attempt(42, true), None);
+    }
+
+    #[test]
     fn disabling_clears_everything_and_ignores_queued_events() {
         // This synthetic history has no registered HWND and never accesses Win32.
         let mut h = history(2, &["pinned", "normal"]);
         h.toggle_pin(1);
         h.last_seen = 9;
+        h.retry = Some((10, 1));
         assert!(h.configure(HWND::default(), false, 30).is_ok());
         assert!(h.items().is_empty());
         assert_eq!(h.entries.capacity(), 0);
         assert_eq!(h.last_seen, 0);
         let state = RefCell::new(h);
-        assert!(!Clipboard::on_update(&state));
+        assert!(state.borrow().retry.is_none());
+        assert!(!Clipboard::on_update(&state, true));
+        assert!(!Clipboard::on_update(&state, false));
         assert!(!Clipboard::copy(&state, 0));
     }
 }

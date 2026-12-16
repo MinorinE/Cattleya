@@ -50,6 +50,7 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) revision: u64,
     pub(crate) anchor: Option<RowAnchor>,
     pub(crate) save_failed: bool,
+    pub(crate) todo_unavailable: bool,
     pub(crate) scroll: usize, // Offset in whole rows, not device pixels.
     pub(crate) hovered: Option<ModuleHit>,
     pub(crate) copied: Option<usize>,
@@ -307,7 +308,8 @@ pub(super) unsafe fn draw_list(
             stroke(surf, (x - dx, y - dy), (x + dx, y + dy), 1.5 * s, tokens.ac, 0.88);
         }
         let box_ = RectF::from(field);
-        label(surf, "添加待办...", box_, 13.0, false, fg, 0.58)?;
+        let prompt = if view.todo_unavailable { "重试读取待办" } else { "添加待办..." };
+        label(surf, prompt, box_, 13.0, false, fg, 0.58)?;
     }
     let clear = if g.todo { TodoClearCompleted } else { ClipClearUnpinned };
     if g.shelf {
@@ -341,7 +343,8 @@ pub(super) unsafe fn draw_list(
     surf.set_clip(g.list);
     if g.total == 0 {
         let empty = if g.shelf { "拖入文件、链接或文本" } else if g.todo {
-            if g.can_clear { "待办已全部完成" } else { "暂无待办" }
+            if view.todo_unavailable { "读取失败 · 点待办重试" }
+            else if g.can_clear { "待办已全部完成" } else { "暂无待办" }
         } else { "暂无剪贴板历史" };
         label(surf, empty, g.list, 13.0, true, tokens.mut_fg, 1.0)?;
     }

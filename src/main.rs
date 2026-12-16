@@ -301,15 +301,15 @@ fn with_system_autostart(mut c: config::Config) -> config::Config {
 pub(crate) fn select_module(requested: ActiveModule) {
     let module = CONFIG.with(|slot| requested.resolve(&slot.borrow()));
     if inline_edit::is_open() && module != MODULE.get() { return; }
-    if module == ActiveModule::Todo {
-        TODOS.with(|slot| {
-            if slot.borrow().is_none() {
-                match TodoStore::load() {
-                    Ok(list) => *slot.borrow_mut() = Some(list),
-                    Err(err) => log(format_args!("WARN loading todos: {err}")),
-                }
+    if module == ActiveModule::Todo && TODOS.with(|slot| slot.borrow().is_none()) {
+        match TodoStore::load() {
+            Ok(list) => {
+                TODOS.replace(Some(list));
+                // A retry can replace the error state without changing tabs.
+                if MODULE.get() == module { interaction::list_changed(true); }
             }
-        });
+            Err(err) => log(format_args!("WARN loading todos: {err}")),
+        }
     }
     if MODULE.replace(module) != module {
         interaction::list_changed(true);
@@ -526,9 +526,9 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
-        WM_CLIPBOARDUPDATE => {
+        WM_CLIPBOARDUPDATE | WM_TIMER if message == WM_CLIPBOARDUPDATE || wparam.0 == clipboard::RETRY_TIMER => {
             if CONFIG.with(|slot| slot.borrow().enable_clipboard)
-                && CLIPBOARD.with(ClipboardStore::on_update)
+                && CLIPBOARD.with(|slot| ClipboardStore::on_update(slot, message == WM_TIMER))
                 && MODULE.get() == ActiveModule::Clipboard
             {
                 interaction::list_changed(false);

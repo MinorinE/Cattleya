@@ -226,6 +226,13 @@ unsafe fn finish_from_editor(state: Editor, cancel: bool) {
 
 unsafe extern "system" fn host_proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LRESULT {
     match msg {
+        // Alt+F4 targets the owned popup, not necessarily the main window.
+        WM_CLOSE => {
+            if let Some(state) = CURRENT.get().filter(|s| s.host == hwnd) {
+                finish_from_editor(state, false);
+            }
+            return LRESULT(0);
+        }
         WM_TODO_BLUR => {
             if let Some(state) = CURRENT.get().filter(|s| s.host == hwnd && s.edit.0 as usize == w.0) {
                 if GetFocus() != state.edit && IsWindowVisible(hwnd).as_bool() {
@@ -263,6 +270,7 @@ unsafe extern "system" fn edit_proc(
     }
     if let Some(mut state) = CURRENT.get().filter(|s| s.edit == hwnd) {
         match msg {
+            WM_CLOSE => return SendMessageW(state.host, WM_CLOSE, w, l),
             WM_IME_STARTCOMPOSITION | WM_IME_ENDCOMPOSITION => {
                 state.composing = msg == WM_IME_STARTCOMPOSITION;
                 CURRENT.set(Some(state));
@@ -341,6 +349,12 @@ mod tests {
             assert!(!is_open() && RECEIVED.take().is_none());
 
             open(owner, r, 0xffffff, 0, 96)?;
+            let field = CURRENT.get().ok_or(E_FAIL)?.edit;
+            SetWindowTextW(field, w!("close"))?;
+            SendMessageW(field, WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert!(!is_open() && RECEIVED.take().as_deref() == Some("close"));
+
+            open(owner, r, 0xffffff, 0, 96)?;
             let state = CURRENT.get().ok_or(E_FAIL)?;
             SetWindowTextW(state.edit, w!("  外部焦点  "))?;
             let _ = SetFocus(HWND::default());
@@ -406,6 +420,7 @@ mod tests {
             crate::window_proc(owner, WM_MOUSEWHEEL, WPARAM(120 << 16), LPARAM(0));
             crate::window_proc(owner, WM_ACTIVATEAPP, WPARAM(0), LPARAM(0));
             crate::select_module(Clipboard);
+            SendMessageW(state.host, WM_CLOSE, WPARAM(0), LPARAM(0));
             assert!(is_open() && !save_failed() && DEEP.get() && MODULE.get() == Todo);
             SendMessageW(edit, WM_IME_ENDCOMPOSITION, WPARAM(0), LPARAM(0));
             // Synthetic IME messages need no installed input method.
@@ -413,6 +428,8 @@ mod tests {
             SendMessageW(edit, WM_KEYDOWN, enter, LPARAM(0));
             assert!(is_open() && save_failed() && IsWindow(edit).as_bool());
             assert!(!prepare_exit(owner) && save_failed());
+            SendMessageW(state.host, WM_CLOSE, WPARAM(0), LPARAM(0));
+            assert!(save_failed() && IsWindow(edit).as_bool());
             assert!(TODOS.with(|s| s.borrow().as_ref().is_some_and(|v| v.items().is_empty())));
             let _ = SetFocus(owner);
             assert!(!PeekMessageW(&mut MSG::default(), state.host, WM_CLOSE, WM_CLOSE, PM_NOREMOVE).as_bool());

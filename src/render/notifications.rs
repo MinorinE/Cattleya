@@ -45,6 +45,7 @@ fn preview(entry: &Entry, show_body: bool) -> String {
 
 fn app_mark(app: &str) -> (char, u32) {
     const COLORS: [u32; 6] = [0x528af5, 0x1baa92, 0x9775df, 0xdf7966, 0xcc6195, 0xd69235];
+    let app = app.strip_prefix("系统 · ").or_else(|| app.strip_prefix("本机 · ")).unwrap_or(app);
     let hash = app.bytes().fold(0usize, |h, b| h.wrapping_mul(31).wrapping_add(b as usize));
     let initial = app.chars().find(|c| c.is_alphanumeric()).unwrap_or('应').to_ascii_uppercase();
     (initial, COLORS[hash % COLORS.len()])
@@ -331,6 +332,8 @@ mod tests {
     fn badge_and_hover_arrow_stay_in_activation_target_across_dpi() {
         assert_eq!(app_mark(" calendar").0, 'C');
         assert_eq!(app_mark("日历").0, '日');
+        assert_eq!(app_mark("系统 · 日历"), app_mark("日历"));
+        assert_eq!(app_mark("本机 · calendar"), app_mark("calendar"));
         let mut n = sample(1);
         n.rows[0].target = Some(crate::notifications::Target::Flash(Default::default()));
         let view = ModuleView { notifications: Some(&n), ..Default::default() };

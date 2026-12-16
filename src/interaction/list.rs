@@ -115,6 +115,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
         notifications: notifications.as_deref(),
         notification_badge: None, activity: None, peek: false,
         quota: quota.as_deref(),
+        todo_unavailable: module == ActiveModule::Todo && todos.is_none(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
         clips: clips.as_deref().map(Vec::as_slice).unwrap_or_default(),
         anchor: state.anchor(module), save_failed: inline_edit::save_failed(),
@@ -333,7 +334,7 @@ pub(super) unsafe fn open_todo_input(hwnd: HWND) -> Result<()> {
     let Some((r, dpi)) = edit_position(hwnd)? else { return Ok(()); };
     if TODOS.with(|slot| slot.borrow().is_none()) {
         crate::select_module(ActiveModule::Todo);
-        if TODOS.with(|slot| slot.borrow().is_none()) { return Ok(()); }
+        return Ok(());
     }
     let colors = RENDERER.with(|slot| slot.try_borrow().ok()
         .and_then(|renderer| renderer.as_ref().map(render::Renderer::input_colors)));

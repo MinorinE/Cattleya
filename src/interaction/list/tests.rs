@@ -440,6 +440,23 @@ fn presented_layered_card_reuses_the_map_then_invalidates_it_on_error_and_close(
 }
 
 #[test]
+fn unreadable_todos_are_not_presented_as_an_empty_list() -> std::io::Result<()> {
+    use std::{fs, io::Write};
+    let path = std::env::temp_dir().join(format!("cattleya-unreadable-{}.txt", std::process::id()));
+    MODULE.set(ActiveModule::Todo);
+    fs::File::create_new(&path)?.write_all(b"malformed")?;
+    TODOS.set(TodoStore::open(path.clone()).ok());
+    with_module_view(|v| assert!(v.todo_unavailable && v.todos.is_empty()));
+    assert_eq!(fs::read_to_string(&path)?, "malformed");
+    fs::remove_file(&path)?;
+    TODOS.set(Some(TodoStore::open(path)?));
+    with_module_view(|v| assert!(!v.todo_unavailable && v.todos.is_empty()));
+    TODOS.take();
+    MODULE.set(ActiveModule::Music);
+    Ok(())
+}
+
+#[test]
 fn real_pointer_capture_rechecks_version_live_id_and_visibility_before_dispatch()
     -> std::result::Result<(), Box<dyn std::error::Error>>
 {
