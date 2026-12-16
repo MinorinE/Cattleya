@@ -1,6 +1,6 @@
 //! One UTF-8 record per line: 0 (open) or 1 (done), tab, escaped text.
 use crate::config::{app_data_dir, write_atomic};
-use std::{fs, io, path::PathBuf, rc::Rc};
+use std::{fs, io, os::windows::fs::OpenOptionsExt, path::{Path, PathBuf}, rc::Rc};
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(crate) struct TodoItem {
@@ -12,6 +12,23 @@ pub(crate) struct TodoItem {
 pub(crate) struct TodoList {
     path: PathBuf,
     items: Rc<Vec<TodoItem>>,
+    saved: Option<String>,
+}
+
+fn read_saved(path: &Path) -> io::Result<Option<String>> {
+    match fs::read_to_string(path) {
+        Ok(text) => Ok(Some(text)),
+        Err(err) if err.kind() == io::ErrorKind::NotFound => Ok(None),
+        Err(err) => Err(err),
+    }
+}
+
+fn lock(path: &Path) -> io::Result<fs::File> {
+    if let Some(dir) = path.parent() { fs::create_dir_all(dir)?; }
+    // Keep this separate file in place: replacing the data file must not release
+    // the lock. Windows releases the exclusive handle even if the process exits.
+    fs::OpenOptions::new().write(true).create(true).truncate(false)
+        .share_mode(0).open(path.with_extension("lock"))
 }
 
 impl TodoList {
@@ -20,12 +37,9 @@ impl TodoList {
     }
 
     pub(crate) fn open(path: PathBuf) -> io::Result<Self> {
-        let items = match fs::read_to_string(&path) {
-            Ok(text) => parse(&text)?,
-            Err(err) if err.kind() == io::ErrorKind::NotFound => Vec::new(),
-            Err(err) => return Err(err),
-        };
-        Ok(Self { path, items: Rc::new(items) })
+        let saved = read_saved(&path)?;
+        let items = parse(saved.as_deref().unwrap_or_default())?;
+        Ok(Self { path, items: Rc::new(items), saved })
     }
 
     // Disabling the view is not a persistent edit.
@@ -77,8 +91,19 @@ impl TodoList {
 
     // The UI must not show an edit as successful if the file could not be replaced.
     fn commit(&mut self, next: Vec<TodoItem>) -> io::Result<bool> {
-        write_atomic(&self.path, &serialize(&next), true)?;
+        let _lock = lock(&self.path)?;
+        let current = read_saved(&self.path)?;
+        if self.saved != current {
+            // Indexes from the old view cannot be applied to new rows. Publish
+            // the latest view, reject this edit, and let the user retry it.
+            self.items = Rc::new(parse(current.as_deref().unwrap_or_default())?);
+            self.saved = current;
+            return Err(io::Error::new(io::ErrorKind::WouldBlock, "todos changed; retry the edit"));
+        }
+        let text = serialize(&next);
+        write_atomic(&self.path, &text, true)?;
         self.items = Rc::new(next);
+        self.saved = Some(text);
         Ok(true)
     }
 }
@@ -201,6 +226,30 @@ mod tests {
         assert!(TodoList::open(path.clone())?.items().is_empty());
         crate::TODOS.take();
         MODULE.set(ActiveModule::Music);
+        fs::remove_file(path.with_extension("lock"))?;
+        fs::remove_file(path)
+    }
+
+    #[test]
+    fn two_stores_never_overwrite_an_edit_from_a_stale_view() -> io::Result<()> {
+        let path = std::env::temp_dir().join(format!("cattleya-shared-{}-{}.txt",
+            std::process::id(), std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
+        let mut a = TodoList::open(path.clone())?;
+        let mut b = TodoList::open(path.clone())?;
+        let guard = lock(&path)?;
+        assert!(b.add("blocked").is_err());
+        assert!(!path.exists());
+        drop(guard);
+        assert!(a.add("first")?);
+        assert_eq!(b.add("second").err().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock));
+        assert_eq!(b.items()[0].text, "first");
+        assert!(b.add("second")?);
+        assert_eq!(a.toggle(0).err().map(|e| e.kind()), Some(io::ErrorKind::WouldBlock));
+        assert_eq!(fs::read_to_string(&path)?, "0\tsecond\n0\tfirst\n");
+        assert!(a.toggle(1)?);
+        assert_eq!(fs::read_to_string(&path)?, "0\tsecond\n1\tfirst\n");
+        fs::remove_file(path.with_extension("lock"))?;
         fs::remove_file(path)
     }
 
@@ -243,7 +292,8 @@ mod tests {
         fs::create_dir(&path)?;
         assert!(list.remove(0).is_err());
         assert_eq!(serialize(list.items()), "0\tsecond\n");
-        assert_eq!(fs::read_dir(&dir)?.count(), 1);
+        assert_eq!(fs::read_dir(&dir)?.count(), 2);
+        fs::remove_file(path.with_extension("lock"))?;
         fs::remove_dir(&path)?;
         fs::remove_dir(dir)
     }

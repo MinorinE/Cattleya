@@ -496,6 +496,7 @@ fn real_pointer_capture_rechecks_version_live_id_and_visibility_before_dispatch(
         RENDERER.take();
         DestroyWindow(hwnd)?;
     }
+    fs::remove_file(path.with_extension("lock"))?;
     fs::remove_file(path)?;
     Ok(())
 }

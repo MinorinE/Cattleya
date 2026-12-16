@@ -423,6 +423,7 @@ mod tests {
             DestroyWindow(owner)?;
         }
         TODOS.take();
+        fs::remove_file(path.with_extension("lock"))?;
         fs::remove_file(path)?;
         fs::remove_dir(dir)?;
         Ok(())

@@ -227,6 +227,7 @@ fn todo_change(edit: impl FnOnce(&mut TodoStore) -> std::io::Result<bool>) -> bo
     match changed {
         Some(Ok(true)) => true,
         Some(Err(err)) => {
+            if err.kind() == std::io::ErrorKind::WouldBlock { list_changed(false); }
             log(format_args!("WARN saving todo: {err}"));
             false
         }
