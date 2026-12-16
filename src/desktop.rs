@@ -18,8 +18,9 @@ use windows::{
             CreateBitmap, CreateDIBSection, DeleteObject, GetMonitorInfoW, MonitorFromWindow,
             BITMAPINFO, BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, MONITORINFO, MONITOR_DEFAULTTONEAREST,
         },
-        System::Registry::{RegDeleteKeyValueW, RegGetValueW, RegSetKeyValueW, HKEY_CURRENT_USER,
-            REG_SZ, RRF_RT_REG_SZ},
+        System::Registry::{RegCloseKey, RegDeleteKeyValueW, RegGetValueW, RegOpenKeyExW,
+            RegQueryValueExW, RegSetKeyValueW, HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE,
+            REG_SZ, REG_VALUE_TYPE, RRF_RT_REG_SZ},
         System::Threading::{OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION},
         UI::{
             HiDpi::GetDpiForWindow,
@@ -287,7 +288,59 @@ pub(crate) fn autostart_enabled() -> io::Result<bool> {
     }
 }
 
-pub(crate) fn set_autostart(enabled: bool) -> io::Result<()> {
+pub(crate) struct AutostartValue {
+    kind: REG_VALUE_TYPE,
+    data: Vec<u8>,
+}
+
+fn autostart_value() -> io::Result<Option<AutostartValue>> {
+    struct RunKey(HKEY);
+    impl Drop for RunKey {
+        fn drop(&mut self) { unsafe { let _ = RegCloseKey(self.0); } }
+    }
+    let mut handle = HKEY::default();
+    let status = unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, RUN_KEY, 0, KEY_QUERY_VALUE, &mut handle) };
+    match status {
+        ERROR_FILE_NOT_FOUND | ERROR_PATH_NOT_FOUND => return Ok(None),
+        ERROR_SUCCESS => {}
+        err => return Err(io::Error::from_raw_os_error(err.0 as i32)),
+    }
+    let key = RunKey(handle);
+    let mut size = 0;
+    let status = unsafe { RegQueryValueExW(key.0, RUN_NAME, None, None, None, Some(&mut size)) };
+    match status {
+        ERROR_FILE_NOT_FOUND => return Ok(None),
+        ERROR_SUCCESS => {}
+        err => return Err(io::Error::from_raw_os_error(err.0 as i32)),
+    }
+    let mut kind = REG_VALUE_TYPE::default();
+    let mut data = Vec::new();
+    data.try_reserve_exact(size as usize).map_err(io::Error::other)?;
+    data.resize(size as usize, 0);
+    let status = unsafe { RegQueryValueExW(key.0, RUN_NAME, None, Some(&mut kind),
+        Some(data.as_mut_ptr()), Some(&mut size)) };
+    if status != ERROR_SUCCESS { return Err(io::Error::from_raw_os_error(status.0 as i32)); }
+    data.truncate(size as usize);
+    Ok(Some(AutostartValue { kind, data }))
+}
+
+pub(crate) fn change_autostart(enabled: bool) -> io::Result<Option<AutostartValue>> {
+    let previous = autostart_value()?;
+    set_autostart(enabled)?;
+    Ok(previous)
+}
+
+pub(crate) fn restore_autostart(previous: Option<AutostartValue>) -> io::Result<()> {
+    let Some(previous) = previous else { return set_autostart(false) };
+    let status = unsafe {
+        RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, RUN_NAME, previous.kind.0,
+            Some(previous.data.as_ptr().cast()), previous.data.len() as u32)
+    };
+    if status == ERROR_SUCCESS { Ok(()) }
+    else { Err(io::Error::from_raw_os_error(status.0 as i32)) }
+}
+
+fn set_autostart(enabled: bool) -> io::Result<()> {
     let status = if enabled {
         let command = autostart_command(&std::env::current_exe()?);
         unsafe {

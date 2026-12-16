@@ -216,13 +216,13 @@ impl Page {
         let result = crate::preview_settings(self.main, &draft)
             .map_err(|err| (Width, err.to_string()))
             .and_then(|_| {
-                if toggled {
-                    crate::desktop::set_autostart(draft.autostart)
-                        .map_err(|err| (Autostart, format!("无法更改开机自启：{err}")))?;
-                }
+                let autostart = if toggled {
+                    Some(crate::desktop::change_autostart(draft.autostart)
+                        .map_err(|err| (Autostart, format!("无法更改开机自启：{err}")))?)
+                } else { None };
                 draft.save().map_err(|err| {
-                    if toggled {
-                        if let Err(rollback) = crate::desktop::set_autostart(previous) {
+                    if let Some(original) = autostart {
+                        if let Err(rollback) = crate::desktop::restore_autostart(original) {
                             return (Autostart, format!("配置保存失败：{err}；恢复开机自启失败：{rollback}"));
                         }
                     }
