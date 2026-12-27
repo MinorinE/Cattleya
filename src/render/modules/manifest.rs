@@ -1,6 +1,7 @@
 //! The presented frame owns geometry and identities, never a store or its text.
 use super::{details_visible, inside, ActiveModule, Config, ModuleHit, ModuleLayout, ModuleView, MusicLayout, RectF};
 use super::super::layout::{card_rect_at, geometry, geometry_at, module_tabs, CompactMusic, ControlHit, Geometry};
+use super::super::mail::{MailHit, MailLayout};
 use super::super::notifications::{NotificationHit, NotificationLayout};
 use super::super::quota::QuotaLayout;
 use windows::Win32::Foundation::{HWND, RECT};
@@ -19,6 +20,7 @@ impl ModuleView<'_> {
             ActiveModule::Clipboard => self.clips.get(index)?.id,
             ActiveModule::Quota => self.quota?.rows.get(index)?.id,
             ActiveModule::Notifications => self.notifications?.rows.get(index)?.id,
+            ActiveModule::Mail => self.mail?.rows.get(index)?.id,
             _ => return None,
         };
         Some(RowAnchor { id, index })
@@ -31,6 +33,7 @@ impl ModuleView<'_> {
             ActiveModule::Clipboard => self.clips.len(),
             ActiveModule::Quota => self.quota?.rows.len(),
             ActiveModule::Notifications => self.notifications?.rows.len(),
+            ActiveModule::Mail => self.mail?.rows.len(),
             _ => return None,
         };
         let index = self.resolve(module, total)?;
@@ -77,6 +80,12 @@ impl CardAction {
                 NotificationHit::ClearOne(id) => n.rows.iter().any(|r| r.id == id),
                 NotificationHit::Activate(id) => n.rows.iter().any(|r| r.id == id && r.target.is_some()),
             }),
+            Mail(hit) => view.mail.is_some_and(|m| m.revision == self.pose.epoch && match hit {
+                MailHit::Refresh | MailHit::Configure => true,
+                MailHit::Copy(id) => m.rows.iter().any(|r| r.id == id),
+                MailHit::Open(Some(id)) => m.rows.iter().any(|r| r.id == id && r.can_open),
+                MailHit::Open(None) => m.can_open,
+            }),
             ShelfClear => !view.shelf.is_empty(),
             TodoInput => true,
             TodoClearCompleted => view.todos.last().is_some_and(|r| r.done),
@@ -92,6 +101,7 @@ pub(in crate::render) enum Body {
     List(ModuleLayout),
     Quota(QuotaLayout),
     Notifications(NotificationLayout),
+    Mail(MailLayout),
 }
 
 #[derive(Clone, Copy, Default, Debug, PartialEq, Eq)]
@@ -126,6 +136,7 @@ impl CardManifest {
             Todo | Clipboard | Shelf => Body::List(ModuleLayout::for_card(c, bounds, s, morph, depth, module, view)),
             Quota => Body::Quota(QuotaLayout::for_card(c, bounds, s, morph, depth, view)),
             Notifications => Body::Notifications(NotificationLayout::for_card(c, bounds, s, morph, depth, view)),
+            Mail => Body::Mail(MailLayout::for_card(c, bounds, s, morph, depth, view)),
         };
         let progress = match &body {
             Body::Music(g) => Some(g.progress_rect(c.card_style, s)),
@@ -143,7 +154,12 @@ impl CardManifest {
         let size = crate::render::physical_size(c, s);
         Self::prepare(c, CardPose {
             hwnd: HWND::default(), module, peek: view.peek, dpi: (96.0 * s / c.card_scale).round() as u32, revision: view.revision,
-            epoch: view.quota.map_or_else(|| view.notifications.map_or(0, |n| n.revision), |q| q.epoch),
+            epoch: match module {
+                ActiveModule::Quota => view.quota.map_or(0, |q| q.epoch),
+                ActiveModule::Notifications => view.notifications.map_or(0, |n| n.revision),
+                ActiveModule::Mail => view.mail.map_or(0, |m| m.revision),
+                _ => 0,
+            },
             scale: s, morph, depth, size: (size.cx, size.cy),
         }, view)
     }
@@ -183,6 +199,8 @@ impl CardManifest {
             Body::Music(_) | Body::DeepMusic(_) => return Some(Pages),
             Body::Notifications(g) if !g.in_list(x, y) => return Some(Pages),
             Body::Notifications(_) => true,
+            Body::Mail(g) if !g.in_list(x, y) => return Some(Pages),
+            Body::Mail(_) => true,
             Body::List(g) => inside(g.list, x, y),
             Body::Quota(g) => g.in_list(x, y),
         };
@@ -199,6 +217,7 @@ impl CardManifest {
             Body::List(g) => (g.first, g.max_scroll()),
             Body::Quota(g) => (g.first, g.max_scroll()),
             Body::Notifications(g) => (g.first, g.max_scroll()),
+            Body::Mail(g) => (g.first, g.max_scroll()),
             _ => (0, 0),
         }
     }
@@ -218,6 +237,7 @@ impl CardManifest {
             }
             Body::Quota(g) => (Quota(g.hit_test(x, y)?), None),
             Body::Notifications(g) => (Notifications(g.hit_test(x, y)?), None),
+            Body::Mail(g) => (Mail(g.hit_test(x, y)?), None),
             _ => return None,
         };
         Some(CardAction { pose: self.pose, hit, object })

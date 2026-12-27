@@ -245,10 +245,13 @@ pub(crate) fn card_rect_at(c: &Config, open_t: f32, deep_t: f32, s: f32) -> RECT
 pub(super) fn module_tabs(c: &Config, card: RECT, s: f32) -> impl Iterator<Item = (ActiveModule, RectF)> + '_ {
     let modules = ActiveModule::ORDER.into_iter()
         .filter(move |module| c.toolbox_enabled() && module.enabled(c));
-    let count = modules.clone().count().max(1) as f32;
-    let gap = 2.0 * s;
+    let count_n = modules.clone().count();
+    let count = count_n.max(1) as f32;
     let w = (card.right - card.left) as f32;
-    let pitch = ((w - 24.0 * s + gap) / count).min(58.0 * s);
+    let dense = count_n > 6 && w < 208.0 * s;
+    let gap = if dense { 1.0 * s } else { 2.0 * s };
+    let margin = if dense { 20.0 * s } else { 24.0 * s };
+    let pitch = ((w - margin + gap) / count).min(58.0 * s);
     let mut x = card.left as f32 + (w - pitch * count + gap) * 0.5;
     let top = card.top as f32 + 6.0 * s;
     modules.map(move |module| {
@@ -524,6 +527,38 @@ mod tests {
         let card = plan(&c, 96, 1., 0., Shelf);
         assert_eq!(card.tabs.len(), 6);
         assert!(card.tabs.iter().all(|(_, r)| r.right - r.left >= 48.));
+    }
+
+    #[test]
+    fn seven_tabs_fit_default_and_minimum_width_and_share_hit_bounds() {
+        use ActiveModule::*;
+        for style in [CardStyle::Horizontal, CardStyle::Portrait] {
+            for width in [MIN_WIDTH, 336] {
+                let c = Config { card_style: style, enable_todo: true, enable_clipboard: true,
+                    enable_quota: true, enable_notifications: true, enable_shelf: true,
+                    enable_mail: true, width, ..Default::default() };
+                for dpi in [96, 120, 144, 192] {
+                    let s = effective_scale(&c, dpi);
+                    for depth in [0.0, 1.0] {
+                        let card = card_rect_at(&c, 1.0, depth, s);
+                        let tabs: Vec<_> = module_tabs(&c, card, s).collect();
+                        assert_eq!(tabs.len(), 7);
+                        assert_eq!(tabs.iter().map(|(m, _)| *m).collect::<Vec<_>>(),
+                            vec![Music, Todo, Clipboard, Quota, Notifications, Shelf, Mail]);
+                        for (module, area) in tabs {
+                            assert!(area.right - area.left >= 20.0 * s);
+                            let x = ((area.left + area.right) * 0.5) as i32;
+                            let y = ((area.top + area.bottom) * 0.5) as i32;
+                            assert!(matches!(plan(&c, dpi, 1.0, depth, Music).control(x, y),
+                                Some(ControlHit::Module(hit)) if hit == module));
+                        }
+                    }
+                }
+                let off = Config { enable_mail: false, ..c };
+                let s = effective_scale(&off, 96);
+                assert_eq!(module_tabs(&off, card_rect_at(&off, 1.0, 0.0, s), s).count(), 6);
+            }
+        }
     }
 
     #[test]

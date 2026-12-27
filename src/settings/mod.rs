@@ -1,5 +1,7 @@
 mod input;
 mod layout;
+mod mail_page;
+mod mail_view;
 mod quota_page;
 mod quota_view;
 mod scene;
@@ -8,6 +10,8 @@ mod state;
 mod widgets;
 
 use input::EditFont;
+use mail_page::Action as MailAction;
+pub(crate) use mail_page::mail_updated;
 use quota_page::Action as QuotaAction;
 pub(super) use input::{is_dialog_message, sync_external};
 use scene::{Canvas, Graphics, CENTER, LEFT};
@@ -54,8 +58,9 @@ const TIMER: usize = 1;
 const WIN: u32 = widgets::PALETTE.bg;
 const RAIL: u32 = widgets::PALETTE.panel;
 const WHITE: u32 = widgets::PALETTE.hi;
-const PAGES: [&str; 8] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源", "额度配置"];
+const PAGES: [&str; 9] = ["外观", "停靠", "交互", "画布", "文字", "位置", "播放源", "额度配置", "邮箱配置"];
 pub(crate) const QUOTA_PAGE: usize = 7;
+pub(crate) const MAIL_PAGE: usize = 8;
 const TITLE_HEIGHT: f32 = 44.;
 const SIDEBAR_WIDTH: f32 = 176.;
 const FOOTER_HEIGHT: f32 = 56.;
@@ -127,6 +132,8 @@ impl Key {
             FavoriteHotkey => Some("与网易云音乐的全局快捷键保持一致，留空禁用。"),
             NeteaseCdpPort => Some("0 关闭，仅限本机端口 1024–65535。"),
             EnableQuota => Some("应用启用后可配置渠道。密钥由 Windows 加密，仅在刷新时使用。"),
+            EnableMail => Some("应用启用后可配置邮箱账号（最多 8 个）。凭据由 Windows 加密保存，绝不写入 config.ini。"),
+            MailNotifications => Some("需独立授权；仅从已识别邮箱应用的新 Windows 通知提取验证码，独立于普通提醒开关，不展示普通通知正文。"),
             EnableNotifications => Some("接收任务栏闪烁和本机 --notify 提醒，关闭即清空最近 30 条。"),
             NotificationsWpnDb => Some("只读当前用户新入库的系统通知。仅存内存，部分 Windows 版本不可用。"),
             NotificationsShowBody => Some("仅在展开页显示详情；关闭时不读取系统通知正文。"),
@@ -180,6 +187,8 @@ struct Page {
     font: RefCell<Option<EditFont>>,
     edits: Vec<(Key, HWND)>,
     quota_secret: HWND,
+    mail_text: HWND,
+    mail_secret: HWND,
     timer: Cell<u32>,
     resize_modal: Cell<bool>,
     refresh_hz: Cell<u32>,
@@ -373,6 +382,7 @@ impl Page {
     }
     unsafe fn close(&self) {
         self.discard_quota();
+        self.discard_mail();
         let edit = {
             let mut u = self.ui.borrow_mut();
             if u.fade.is_some_and(|f| f.to == 0) {
@@ -402,7 +412,7 @@ pub(super) unsafe fn open(main: HWND) -> Result<()> {
     open_at(main, None)
 }
 
-pub(super) unsafe fn open_page(main: HWND, index: usize) -> Result<()> {
+pub(crate) unsafe fn open_page(main: HWND, index: usize) -> Result<()> {
     open_at(main, Some(index))
 }
 
@@ -492,6 +502,8 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             main,
             edits,
             quota_secret: input::create_quota_secret(hwnd, instance)?,
+            mail_text: input::create_mail_text(hwnd, instance)?,
+            mail_secret: input::create_mail_secret(hwnd, instance)?,
             scale: Cell::new(s),
             font: RefCell::default(),
             ui: RefCell::new(Ui::new(config)),
@@ -744,6 +756,7 @@ unsafe extern "system" fn proc(hwnd: HWND, msg: u32, w: WPARAM, l: LPARAM) -> LR
         WM_CLOSE => p.close(),
         WM_DESTROY => {
             p.discard_quota();
+            p.discard_mail();
             crate::warn("stop settings timer", p.clock(0));
             if !p.shutting_down.get() {
                 p.rollback();

@@ -101,27 +101,30 @@ impl Cache {
         // Masks are fixed at the current font/DPI, not re-laid out as the card grows.
         let (w, h) = (48.0 * s, 20.0 * s);
         let compact = plan.tabs.iter().any(|(_, r)| r.right - r.left < 35.0 * s);
+        let tight = plan.tabs.iter().any(|(_, r)| r.right - r.left < 22.5 * s);
+        let em = if tight { 9.5 * s } else { 11.0 * s };
+        let em_bits = em.to_bits();
         let draw = |(module, area): (ActiveModule, RectF)| -> Result<()> {
             let (index, label) = match module {
                 ActiveModule::Music => (0, "音乐"),
                 ActiveModule::Todo => (1, "待办"),
-                ActiveModule::Clipboard if compact => (6, "剪贴"),
-                ActiveModule::Shelf if compact => (7, "暂存"),
+                ActiveModule::Clipboard if compact => (7, "剪贴"),
+                ActiveModule::Shelf if compact => (8, "暂存"),
                 ActiveModule::Clipboard => (2, "剪贴板"),
-                ActiveModule::Shelf => (5, "暂存架"),
                 ActiveModule::Quota => (3, "额度"),
                 ActiveModule::Notifications => (4, "通知"),
+                ActiveModule::Shelf => (5, "暂存架"),
+                ActiveModule::Mail => (6, "邮箱"),
             };
             let slot = &mut self.module_labels[index];
-            let mask = if let Some(mask) = slot {
-                mask
-            } else {
+            if !slot.as_ref().is_some_and(|(bits, _)| *bits == em_bits) {
                 let units: Vec<_> = label.encode_utf16().collect();
                 let layout = fonts.title.layout(write, &units, w, h)?;
                 layout.SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER)?;
-                layout.SetFontSize(11.0 * s, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
-                slot.insert(rasterize_layout(write, &layout, w, h)?)
-            };
+                layout.SetFontSize(em, DWRITE_TEXT_RANGE { startPosition: 0, length: units.len() as u32 })?;
+                *slot = Some((em_bits, rasterize_layout(write, &layout, w, h)?));
+            }
+            let Some((_, mask)) = slot.as_ref() else { return Ok(()) };
             let selected = module == plan.pose.module;
             if selected {
                 surf.fill_rounded_rect(area, (area.bottom - area.top) * 0.5, tokens.ac, 0.14);
@@ -176,12 +179,13 @@ impl Cache {
         let portrait = c.card_style == CardStyle::Portrait;
         let island_s = s * island_scale_ratio(c, s);
         let mut timed_island = None;
+        let allow_badge = if view.mail.is_some() { c.enable_mail } else { c.enable_notifications };
         if island && ac > 0.001 {
             let lyric = match &self.caption {
                 Some(super::Caption::Line { line, .. }) if c.enable_lyrics && c.lyrics_in_island => Some(line.text.as_ref()),
                 _ => None,
             };
-            let badge = view.notification_badge.filter(|_| c.enable_notifications);
+            let badge = view.notification_badge.filter(|_| allow_badge);
             let line = badge.or(lyric);
             let title = line.unwrap_or_else(|| media.map_or("Cattleya", |m| m.title.as_str()));
             let artist = media.filter(|_| line.is_none()).map(|m| m.artist.as_str())
@@ -297,7 +301,7 @@ impl Cache {
                         }
                         surf.set_clip(plate);
                     }
-                    if c.enable_notifications && view.notification_badge.is_some() {
+                    if allow_badge && view.notification_badge.is_some() {
                         let x = anchor.0 + 3.0 * island_s;
                         let h = 7.0 * island_s;
                         surf.fill_rounded_rect(rect(x, anchor.1 - h, x + 2.5 * island_s, anchor.1 + h),
@@ -317,6 +321,7 @@ impl Cache {
                 Body::Quota(layout) => self.draw_quota(surf, ctx, s, view, layout, ae)?,
                 Body::Notifications(layout) => self.draw_notifications(surf, ctx,
                     NoticeFrame { s, morph: m, opacity: ae }, view, layout)?,
+                Body::Mail(layout) => self.draw_mail(surf, ctx, s, view, layout, ae)?,
                 Body::List(layout) => modules::draw_list(surf, ctx, s, view, layout, ae, &mut self.shelf_icons)?,
                 Body::DeepMusic(layout) => {
                     surf.set_opacity(ae * detail);

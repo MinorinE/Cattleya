@@ -21,6 +21,7 @@ pub(super) struct ListState {
     clipboard: Option<RowAnchor>,
     quota: Option<RowAnchor>,
     notifications: Option<RowAnchor>,
+    mail: Option<RowAnchor>,
     scroll: usize,
     wheel: i32,
     wheel_region: WheelRegion,
@@ -36,6 +37,7 @@ impl ListState {
             ActiveModule::Clipboard => self.clipboard,
             ActiveModule::Quota => self.quota,
             ActiveModule::Notifications => self.notifications,
+            ActiveModule::Mail => self.mail,
             _ => None,
         }
     }
@@ -47,6 +49,7 @@ impl ListState {
             ActiveModule::Clipboard => self.clipboard = row,
             ActiveModule::Quota => self.quota = row,
             ActiveModule::Notifications => self.notifications = row,
+            ActiveModule::Mail => self.mail = row,
             _ => {}
         }
     }
@@ -105,6 +108,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let quota = if module == ActiveModule::Quota {
         crate::QUOTA.with(|slot| slot.borrow().as_ref().map(crate::quota::Quota::snapshot))
     } else { None };
+    let mail = (module == ActiveModule::Mail).then(crate::mail::snapshot).flatten();
     let notifications = if module == ActiveModule::Notifications {
         crate::NOTIFICATIONS.with(|slot| slot.try_borrow().ok()
             .and_then(|s| s.as_ref().map(crate::notifications::Notifications::snapshot)))
@@ -112,7 +116,7 @@ pub(crate) fn with_module_view<T>(draw: impl FnOnce(ModuleView<'_>) -> T) -> T {
     let state = LIST.get();
     draw(ModuleView {
         shelf: shelf.as_deref().map(Vec::as_slice).unwrap_or_default(), drop_hover: false,
-        notifications: notifications.as_deref(),
+        notifications: notifications.as_deref(), mail: mail.as_deref(),
         notification_badge: None, activity: None, peek: false,
         quota: quota.as_deref(),
         todos: todos.as_deref().map(Vec::as_slice).unwrap_or_default(),
@@ -139,6 +143,7 @@ pub(super) unsafe fn presented<T>(hwnd: HWND, f: impl FnOnce(&CardManifest) -> T
     })?;
     let pose = CardPose {
         epoch: match module {
+            ActiveModule::Mail => crate::mail::snapshot()?.revision,
             ActiveModule::Quota => crate::QUOTA.with(|s| Some(s.try_borrow().ok()?.as_ref()?.epoch()))?,
             ActiveModule::Notifications => crate::NOTIFICATIONS.with(|s|
                 Some(s.try_borrow().ok()?.as_ref()?.snapshot().revision))?,
@@ -194,7 +199,7 @@ pub(crate) fn list_changed(reset: bool) {
     let module = MODULE.get();
     let mut next = ListState {
         todo: previous.todo, clipboard: previous.clipboard, quota: previous.quota,
-        notifications: previous.notifications, shelf: previous.shelf,
+        notifications: previous.notifications, shelf: previous.shelf, mail: previous.mail,
         revision: previous.revision.wrapping_add(1),
         scroll: if reset { 0 } else { previous.scroll },
         ..Default::default()
@@ -212,6 +217,7 @@ pub(crate) fn release_disabled(c: &config::Config) {
     if !c.enable_shelf { state.shelf = None; }
     if !c.enable_clipboard { state.clipboard = None; }
     if !c.enable_notifications { state.notifications = None; }
+    if !c.enable_mail { state.mail = None; }
     LIST.set(state);
 }
 
@@ -300,6 +306,10 @@ pub(crate) fn apply_list_action(hit: ModuleHit) -> bool {
             if let Some(target) = target { target.activate(); }
             changed
         }
+        Mail(render::MailHit::Refresh) => crate::mail::refresh(),
+        Mail(render::MailHit::Copy(id)) => crate::mail::copy(id),
+        Mail(render::MailHit::Open(id)) => crate::mail::open(id),
+        Mail(render::MailHit::Configure) => return false,
         Quota(render::QuotaHit::Refresh) => crate::refresh_quota(true),
         // Native focus changes are handled after capture is released, outside model mutations.
         Quota(render::QuotaHit::Configure) | TodoInput => return false,

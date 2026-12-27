@@ -127,8 +127,10 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
             let show_main = expanded || (!interaction::holding_card() && preview.is_some_and(|page| page != 1));
             let shown = settings::media_for_card(media.as_deref(), preview.is_some());
             let frame = if let Some((a, snapshot, index)) = &notice {
+                let mail = a.mail_view();
+                let view = render::ModuleView { mail: mail.as_deref(), ..a.view(snapshot, *index) };
                 renderer.paint(hwnd, &config, dpi, shown, None, show_main || a.until.is_none(),
-                    false, render::ActiveModule::Notifications, a.view(snapshot, *index), None, None)
+                    false, render::ActiveModule::Notifications, view, None, None)
             } else if interaction::DROP_HOVER.get() {
                 let rows = crate::shelf::ROWS.with(|slot| slot.borrow().clone());
                 let view = render::ModuleView { shelf: &rows, drop_hover: true, ..Default::default() };

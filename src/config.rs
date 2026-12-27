@@ -287,6 +287,10 @@ macro_rules! config_fields {
         "\n# Agent 额度：在设置页启用数据源，仅主动进入或手动刷新时查询\n"
         enable_quota: bool = false, value => (EnableQuota, "Agent 额度", 2, Switch, 26);
 
+        "\n# 邮箱只保留五分钟内的验证码。另行开启邮件通知后仅读取识别到的邮件客户端新通知。\n"
+        enable_mail: bool = false, value => (EnableMail, "邮箱验证码", 2, Switch, 64);
+        mail_notifications: bool = false, value => (MailNotifications, "从 Windows 邮件通知提码", 2, Switch, 65);
+
         "\n# 任务栏闪烁和本机 --notify 提醒。仅保留 30 条内存历史；详情含窗口标题或推送正文。\n"
         enable_notifications: bool = false, value => (EnableNotifications, "闪烁与本机提醒", 2, Switch, 27);
 
@@ -481,7 +485,7 @@ impl Config {
         self.dock_mode == DockMode::Strip && self.spectrum_enabled && self.strip_spectrum
     }
     pub(crate) fn toolbox_enabled(&self) -> bool {
-        self.enable_todo || self.enable_clipboard || self.enable_shelf || self.enable_quota || self.enable_notifications
+        self.enable_todo || self.enable_clipboard || self.enable_shelf || self.enable_quota || self.enable_notifications || self.enable_mail
     }
 
     pub(crate) fn copy_modules_from(&mut self, other: &Self) {
@@ -491,6 +495,8 @@ impl Config {
         self.enable_shelf = other.enable_shelf;
         self.clipboard_limit = other.clipboard_limit;
         self.enable_quota = other.enable_quota;
+        self.enable_mail = other.enable_mail;
+        self.mail_notifications = other.mail_notifications;
         self.enable_notifications = other.enable_notifications;
         self.notifications_wpn_db = other.notifications_wpn_db;
         self.notifications_show_body = other.notifications_show_body;
@@ -749,6 +755,9 @@ mod tests {
             c.enable_clipboard = true;
             c.clipboard_win_v = true;
             c.clipboard_limit = 53;
+            assert!(!c.enable_mail && !c.mail_notifications);
+            c.enable_mail = true;
+            c.mail_notifications = true;
             c.enable_quota = true;
             c.enable_notifications = true;
             c.notifications_wpn_db = true;
@@ -845,7 +854,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 70);
+        assert_eq!(keys(&template).len(), 72);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

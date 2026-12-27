@@ -159,6 +159,7 @@ impl Key {
             LyricsInIsland | LyricsTranslation | KaraokeLyrics => !c.enable_lyrics,
             ClipboardWinV | ClipboardLimit => !c.enable_clipboard,
             NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
+            MailNotifications => !c.enable_mail,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => matches!(c.theme, Theme::Ambient | Theme::Taskbar),
             _ => false,
@@ -177,13 +178,15 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 64);
+        assert_eq!(ROWS.len(), 66);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
         assert!(NotificationsShowBody.dim(&draft) && LyricsInIsland.dim(&draft) && ClipboardLimit.dim(&draft));
+        assert!(MailNotifications.dim(&draft));
         for (k, v) in [(ResetToMusic, "true"), (EnableNotifications, "true"),
             (NotificationsWpnDb, "true"), (EnableLyrics, "true"),
+            (EnableMail, "true"), (MailNotifications, "true"),
             (EnableShelf, "false"), (EnableClipboard, "true"), (ClipboardWinV, "true"), (ClipboardLimit, "73"), (NeteaseCdpPort, "9223"),
             (CjkFamily, "Noto Serif SC"), (FavoriteHotkey, "Ctrl+Shift+F9")] {
             assert!(k.assign(&mut draft, v).is_ok());
@@ -191,6 +194,13 @@ mod tests {
             assert_eq!(k.value(&saved), v);
         }
         assert!(!NotificationsShowBody.dim(&draft) && !LyricsInIsland.dim(&draft) && !ClipboardLimit.dim(&draft));
+        assert!(!MailNotifications.dim(&draft));
+        // Mail notification code extraction is independent of ordinary notifications.
+        draft.enable_notifications = false;
+        assert!(!MailNotifications.dim(&draft));
+        draft.enable_mail = false;
+        draft.enable_notifications = true;
+        assert!(MailNotifications.dim(&draft));
         assert_eq!(advanced_custom_count(&saved, &Config::default()), 3);
     }
 

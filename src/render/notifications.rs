@@ -182,7 +182,12 @@ impl Cache {
         let DrawCtx { c, tokens: t, fonts, write, a } = ctx;
         let NoticeFrame { s, morph, opacity } = frame;
         use NotificationHit::*;
-        if !c.enable_notifications { return Ok(()); }
+        let mail_activity = view.activity.is_some() && view.mail.is_some();
+        if mail_activity {
+            if !c.enable_mail { return Ok(()); }
+        } else if !c.enable_notifications {
+            return Ok(());
+        }
         let background = c.surface_style.background_alpha(c.bg_alpha);
         let hot = |hit| view.hovered == Some(ModuleHit::Notifications(hit));
         let text = |surf: &mut Surface<'_>, value: &str, r: RectF, em: f32,
@@ -193,6 +198,70 @@ impl Cache {
             Ok(())
         };
         if let Some((row, opened)) = view.activity {
+            if let Some(snapshot) = view.mail {
+                let card = card_rect_at(c, morph, 0.0, s);
+                let left = card.left as f32 + 17.0 * s;
+                let right = card.right as f32 - 13.0 * s;
+                let top = card.top as f32 + 8.0 * s;
+                let bottom = card.bottom as f32 - 8.0 * s;
+                let avail_h = (bottom - top).max(0.0);
+                let edge = rect(left - 10.0 * s, top + 3.0 * s, left - 7.0 * s, (bottom - 3.0 * s).max(top + 3.0 * s));
+                surf.fill_rounded_rect(edge, 1.5 * s, t.ac, 1.0);
+                let mail_row = snapshot.rows.iter().find(|r| r.id == row.id);
+                let header_h = (18.0 * s).min(avail_h * 0.24);
+                let hint_h = (18.0 * s).min(avail_h * 0.24);
+                let gap = (4.0 * s).min((avail_h - header_h - hint_h).max(0.0) * 0.12);
+                let box_h = (avail_h - header_h - hint_h - 2.0 * gap)
+                    .clamp(24.0 * s, 44.0 * s)
+                    .min((avail_h - header_h - hint_h).max(0.0));
+                let total_h = header_h + gap + box_h + gap + hint_h;
+                let start_y = top + (avail_h - total_h) * 0.5;
+                let time_w = (40.0 * s).min((right - left).max(0.0) * 0.35);
+                let time_r = rect((right - time_w).max(left), start_y, right, start_y + header_h);
+                let head_r = rect(left, start_y, (time_r.left - 4.0 * s).max(left), start_y + header_h);
+                let header_text = {
+                    let app = single_line(&row.app, 64);
+                    if !app.trim().is_empty() {
+                        app
+                    } else {
+                        mail_row
+                            .map(|m| single_line(&m.service, 48))
+                            .filter(|v| !v.trim().is_empty())
+                            .map_or_else(|| "邮箱 · 收到验证码".to_owned(), |svc| format!("{svc} · 收到验证码"))
+                    }
+                };
+                text(surf, &header_text, head_r, 11.0, false, t.fg, 0.86)?;
+                text(surf, &row.time, time_r, 10.0, true, t.mut_fg, 0.85)?;
+                let box_top = start_y + header_h + gap;
+                let box_r = rect(left, box_top, right, box_top + box_h);
+                let box_fill = 0.12 * background;
+                surf.fill_rounded_rect(box_r, 8.0 * s, t.ac, box_fill);
+                surf.stroke_rounded_rect_width(box_r, 8.0 * s, t.ac, 0.26 * background, s);
+                let box_bg = lerp_rgb(t.card, t.ac, box_fill);
+                if let Some(m) = mail_row {
+                    let code = single_line(&m.code, 32);
+                    let em = if right - left < 160.0 * s { 16.5 } else { 19.0 };
+                    text(surf, &code, box_r, em, true, readable(t.ac, box_bg, 4.5), 1.0)?;
+                } else {
+                    text(surf, "验证码已过期", box_r, 12.0, true, readable(t.mut_fg, box_bg, 4.5), 1.0)?;
+                }
+                if let Some(m) = mail_row {
+                    let hint_top = box_r.bottom + gap;
+                    let hint_r = rect(left, hint_top, right, hint_top + hint_h);
+                    if snapshot.copied == Some(m.id) {
+                        text(surf, "已复制", hint_r, 11.0, true, readable(t.ac, t.card, 4.5), 1.0)?;
+                    } else {
+                        let account = single_line(&m.account, 48);
+                        let hint = if !account.trim().is_empty() && right - left >= 170.0 * s {
+                            format!("点击复制 · {account}")
+                        } else {
+                            "点击复制".to_owned()
+                        };
+                        text(surf, &hint, hint_r, 11.0, true, t.fg, 0.82)?;
+                    }
+                }
+                return Ok(());
+            }
             use windows::Win32::Graphics::DirectWrite::{DWRITE_TEXT_RANGE, DWRITE_WORD_WRAPPING_WRAP};
             let card = card_rect_at(c, morph, 0.0, s);
             let action = activity_button(card, s);
@@ -509,6 +578,97 @@ mod tests {
         let redacted = draw_activity(&mut r, &c, row, true)?;
         row.body = None;
         assert!(redacted == draw_activity(&mut r, &c, row, true)?);
+        Ok(())
+    }
+
+    #[test]
+    fn mail_activity_respects_mail_flag_and_protects_codes_while_folded() -> Result<()> {
+        use crate::mail::{Row as MailRow, Snapshot as MailSnapshot};
+        use crate::render::{ensure_fonts_for, physical_size, ActiveModule, CardManifest, Renderer};
+        use windows::Win32::Foundation::E_FAIL;
+
+        let c = Config {
+            enable_notifications: false,
+            enable_mail: true,
+            dock_mode: DockMode::Island,
+            width: MIN_WIDTH,
+            height: MIN_HEIGHT,
+            ..Config::default()
+        };
+        let mut r = unsafe { Renderer::new(0.0)? };
+        unsafe {
+            r.ensure_canvas(physical_size(&c, 1.0))?;
+            ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, 1.0)?;
+        }
+        let entry = Entry {
+            id: 42,
+            app: "GitHub · 收到验证码".into(),
+            time: "10:15".into(),
+            body: None,
+            count: 1,
+            target: None,
+        };
+        let mut mail = MailSnapshot {
+            rows: vec![MailRow {
+                id: 42,
+                service: "GitHub".into(),
+                account: "me@example.com".into(),
+                code: "654321".into(),
+                time: "10:15".into(),
+                can_open: true,
+            }],
+            revision: 3,
+            status: "",
+            busy: false,
+            can_open: true,
+            copied: None,
+        };
+        let tokens = ThemePalette::preset(c.theme);
+        let draw_folded = |r: &mut Renderer, cfg: &Config, snap: &MailSnapshot| -> Result<Vec<u32>> {
+            let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
+            let view = ModuleView {
+                mail: Some(snap),
+                notification_badge: Some("GitHub · 收到验证码"),
+                activity: Some((&entry, false)),
+                ..Default::default()
+            };
+            let plan = CardManifest::sample(cfg, ActiveModule::Music, 1.0, 0.0, 0.0, view);
+            let ctx = DrawCtx { c: cfg, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
+            unsafe { r.cache.draw(&mut surf, ctx, None, view, &plan)?; }
+            Ok(surf.pixels().to_vec())
+        };
+        let folded_a = draw_folded(&mut r, &c, &mail)?;
+        assert!(r.cache.island_title.as_ref().is_some_and(|v| v.0 == "GitHub · 收到验证码"));
+        mail.rows[0].code = "998877".into();
+        let folded_b = draw_folded(&mut r, &c, &mail)?;
+        assert!(folded_a == folded_b);
+
+        let draw_expanded = |r: &mut Renderer, cfg: &Config, row: &Entry, snap: &MailSnapshot| -> Result<Vec<u32>> {
+            let mut surf = unsafe { Surface::new(r.dib.as_mut().ok_or(E_FAIL)?) };
+            surf.clear();
+            let view = ModuleView { mail: Some(snap), activity: Some((row, false)), ..Default::default() };
+            let layout = NotificationLayout::new(cfg, 1.0, 1.0, 0.0, view);
+            let ctx = DrawCtx { c: cfg, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?, write: &r.write, a: &r.animation };
+            unsafe { r.cache.draw_notifications(&mut surf, ctx, NoticeFrame { s: 1.0, morph: 1.0, opacity: 1.0 }, view, &layout)?; }
+            Ok(surf.pixels().to_vec())
+        };
+        mail.rows[0].code = "654321".into();
+        let code_a = draw_expanded(&mut r, &c, &entry, &mail)?;
+        assert!(code_a.iter().any(|&p| p != 0));
+        mail.rows[0].code = "112233".into();
+        let code_b = draw_expanded(&mut r, &c, &entry, &mail)?;
+        assert!(code_a != code_b);
+        mail.copied = Some(42);
+        assert!(code_b != draw_expanded(&mut r, &c, &entry, &mail)?);
+
+        let disabled = Config { enable_notifications: true, enable_mail: false, ..c.clone() };
+        assert!(draw_expanded(&mut r, &disabled, &entry, &mail)?.iter().all(|&p| p == 0));
+
+        let missing = Entry { id: 999, ..entry.clone() };
+        mail.rows[0].code = "112233".into();
+        let expired_a = draw_expanded(&mut r, &c, &missing, &mail)?;
+        mail.rows[0].code = "777888".into();
+        assert!(expired_a == draw_expanded(&mut r, &c, &missing, &mail)?);
         Ok(())
     }
 }

@@ -158,6 +158,7 @@ struct AppearanceKey {
     enable_shelf: bool,
     enable_quota: bool,
     enable_notifications: bool,
+    enable_mail: bool,
     notifications_wpn_db: bool,
     notifications_show_body: bool,
     enable_lyrics: bool,
@@ -192,6 +193,7 @@ impl AppearanceKey {
             enable_shelf: c.enable_shelf,
             enable_quota: c.enable_quota,
             enable_notifications: c.enable_notifications,
+            enable_mail: c.enable_mail,
             notifications_wpn_db: c.notifications_wpn_db,
             notifications_show_body: c.notifications_show_body,
             enable_lyrics: c.enable_lyrics,
@@ -210,6 +212,11 @@ pub(super) struct ListKey {
     module: ActiveModule,
     revision: u64,
     notification_revision: u64,
+    mail_revision: u64,
+    mail_busy: bool,
+    mail_can_open: bool,
+    mail_copied: Option<u64>,
+    mail_status: &'static str,
     activity: Option<(u64, bool)>,
     scroll: usize,
     anchor: Option<super::RowAnchor>,
@@ -228,6 +235,11 @@ impl ListKey {
             drop_hover: view.drop_hover,
             anchor: view.anchor, save_failed: view.save_failed,
             notification_revision: view.notifications.map_or(0, |n| n.revision),
+            mail_revision: view.mail.map_or(0, |m| m.revision),
+            mail_busy: view.mail.is_some_and(|m| m.busy),
+            mail_can_open: view.mail.is_some_and(|m| m.can_open),
+            mail_copied: view.mail.and_then(|m| m.copied),
+            mail_status: view.mail.map_or("", |m| m.status),
             activity: view.activity.map(|(row, opened)| (row.id, opened)),
         }
     }
@@ -521,7 +533,7 @@ mod tests {
         let palette = ThemePalette::preset(c.theme);
         let key = AppearanceKey::new(&c, palette);
         assert!(key == AppearanceKey::new(&c, palette));
-        let edits: [fn(&mut Config); 28] = [
+        let edits: [fn(&mut Config); 29] = [
             |c| c.surface_style = crate::config::SurfaceStyle::Glass,
             |c| c.width += 1, |c| c.height += 1, |c| c.island_width += 1,
             |c| c.dock_mode = DockMode::MiniRight, |c| c.card_style = CardStyle::Portrait,
@@ -537,6 +549,7 @@ mod tests {
             |c| c.enable_clipboard = !c.enable_clipboard,
             |c| c.enable_quota = !c.enable_quota,
             |c| c.enable_notifications = !c.enable_notifications,
+            |c| c.enable_mail = !c.enable_mail,
             |c| c.notifications_wpn_db = !c.notifications_wpn_db,
             |c| c.notifications_show_body = !c.notifications_show_body,
             |c| c.enable_lyrics = !c.enable_lyrics,
@@ -592,6 +605,29 @@ mod tests {
         };
         assert!(key(1) == key(1));
         assert!(key(1) != key(2));
+    }
+
+    #[test]
+    fn mail_cache_tracks_revision_and_state() {
+        let c = Config { enable_mail: true, ..Default::default() };
+        let mut a = Animation::new();
+        a.module = ActiveModule::Mail;
+        let key = |snapshot: &crate::mail::Snapshot| {
+            let view = ModuleView { mail: Some(snapshot), ..Default::default() };
+            ListKey::new(&c, ThemePalette::preset(c.theme), 1.0, &a, view)
+        };
+        let base = crate::mail::Snapshot { revision: 1, status: "", busy: false, can_open: false, copied: None, rows: Vec::new() };
+        let stamp = key(&base);
+        assert!(key(&base) == stamp);
+        for changed in [
+            crate::mail::Snapshot { revision: 2, ..base.clone() },
+            crate::mail::Snapshot { busy: true, ..base.clone() },
+            crate::mail::Snapshot { can_open: true, ..base.clone() },
+            crate::mail::Snapshot { copied: Some(7), ..base.clone() },
+            crate::mail::Snapshot { status: "连接失败", ..base.clone() },
+        ] {
+            assert!(key(&changed) != stamp);
+        }
     }
 
     #[test]

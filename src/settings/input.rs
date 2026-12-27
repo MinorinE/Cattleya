@@ -1,6 +1,6 @@
 //! Native EDIT controls, input dispatch and settings draft reconciliation.
 use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS},
-    Hit, Motion, Page, Ui, QuotaAction, QUOTA_PAGE, PAGES};
+    Hit, Motion, Page, Ui, MailAction, QuotaAction, MAIL_PAGE, QUOTA_PAGE, PAGES};
 use crate::{config::{Config, DockMode}, render::Dib, win32::{mouse_xy, track_mouse_leave}};
 use std::time::{Duration, Instant};
 use windows::{
@@ -49,6 +49,14 @@ pub(super) unsafe fn create_quota_secret(hwnd: HWND, instance: HINSTANCE) -> Res
     create_edit(hwnd, instance, 301, ES_PASSWORD as u32)
 }
 
+pub(super) unsafe fn create_mail_text(hwnd: HWND, instance: HINSTANCE) -> Result<HWND> {
+    create_edit(hwnd, instance, 302, 0)
+}
+
+pub(super) unsafe fn create_mail_secret(hwnd: HWND, instance: HINSTANCE) -> Result<HWND> {
+    create_edit(hwnd, instance, 303, ES_PASSWORD as u32)
+}
+
 impl Page {
     pub(super) fn edit(&self, want: Key) -> Option<HWND> {
         self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
@@ -73,7 +81,9 @@ impl Page {
         if font.is_invalid() {
             return Err(Error::from_win32());
         }
-        for h in self.edits.iter().map(|(_, h)| h).chain(std::iter::once(&self.quota_secret)) {
+        for h in self.edits.iter().map(|(_, h)| h)
+            .chain([&self.quota_secret, &self.mail_text, &self.mail_secret])
+        {
             SendMessageW(*h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
         }
         *self.font.borrow_mut() = Some(EditFont(font));
@@ -83,7 +93,8 @@ impl Page {
     // paint its own glyphs and selection into the same DIB before presentation.
     pub(super) unsafe fn composite_edit(&self, dib: &Dib) {
         let edit = self.ui.borrow().editing.and_then(|key| self.edit(key))
-            .or_else(|| self.quota_edit());
+            .or_else(|| self.quota_edit())
+            .or_else(|| self.mail_edit());
         let Some(edit) = edit else { return };
         let mut pos = POINT::default();
         if !ClientToScreen(edit, &mut pos).as_bool()
@@ -164,6 +175,10 @@ impl Page {
             self.request();
             return;
         }
+        if self.mail_text == h || self.mail_secret == h {
+            self.on_mail_input(h, finish);
+            return;
+        }
         let editing = self.ui.borrow().editing;
         let Some(k) = editing else { return };
         if Some(h) != self.edit(k) {
@@ -189,6 +204,12 @@ impl Page {
     pub(super) unsafe fn blur(&self) {
         if let Some(h) = self.quota_edit() {
             self.finish_quota_edit(h);
+            if GetFocus() == h {
+                let _ = SetFocus(self.hwnd);
+            }
+        }
+        if let Some(h) = self.mail_edit() {
+            self.finish_mail_edit(h);
             if GetFocus() == h {
                 let _ = SetFocus(self.hwnd);
             }
@@ -308,6 +329,17 @@ impl Page {
             }
             Hit::Quota(action) => {
                 self.quota_action(action);
+                self.request();
+                return;
+            }
+            Hit::Mail(action) => {
+                self.mail_action(action);
+                self.request();
+                return;
+            }
+            Hit::MailOpen => {
+                if !self.ui.borrow().mail_actions_enabled() { return; }
+                self.navigate(MAIL_PAGE);
                 self.request();
                 return;
             }
@@ -449,7 +481,8 @@ impl Page {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-        if self.quota_edit() == Some(self.quota_secret)
+        if (self.quota_edit() == Some(self.quota_secret)
+            || self.mail_edit() == Some(self.mail_secret))
             && (ctrl && matches!(v, 67 | 88 | 45) || shift && v == 46)
         {
             return true; // Do not copy/cut a password, including legacy Insert/Delete shortcuts.
@@ -492,15 +525,21 @@ impl Page {
             return true;
         }
         if ctrl && (v == 13 || v == 83) {
-            if self.ui.borrow().page == QUOTA_PAGE {
+            let page = self.ui.borrow().page;
+            if page == QUOTA_PAGE {
                 self.blur();
                 self.activate(Hit::Quota(QuotaAction::Save));
+            } else if page == MAIL_PAGE {
+                self.blur();
+                self.activate(Hit::Mail(MailAction::Save));
             } else {
                 self.apply(true);
             }
             return true;
         }
-        let editing = self.ui.borrow().editing.is_some() || self.quota_edit().is_some();
+        let editing = self.ui.borrow().editing.is_some()
+            || self.quota_edit().is_some()
+            || self.mail_edit().is_some();
         if v == 9 || (v == 13 && editing) {
             self.blur();
             let targets = self.ui.borrow().keyboard_targets();
@@ -520,8 +559,13 @@ impl Page {
                     | Hit::Segment(k, _) | Hit::ResetColor(k) => Some(k),
                     Hit::Preset(_) => u.popup,
                     Hit::QuotaOpen | Hit::QuotaRefresh => Some(EnableQuota),
+                    Hit::MailOpen => Some(EnableMail),
                     Hit::Quota(a) => {
                         u.reveal_quota(a);
+                        None
+                    }
+                    Hit::Mail(a) => {
+                        u.reveal_mail(a);
                         None
                     }
                     _ => None,
@@ -532,7 +576,7 @@ impl Page {
                 }
             }
             self.ui.borrow_mut().focus = Some(id);
-            if matches!(id, Hit::Readout(_) | Hit::Quota(QuotaAction::Input))
+            if matches!(id, Hit::Readout(_) | Hit::Quota(QuotaAction::Input) | Hit::Mail(MailAction::Input(_)))
                 || matches!(id,Hit::Field(k) if matches!(k.row().kind,Text|Number|Color))
             {
                 self.activate(id);
@@ -592,8 +636,8 @@ impl Page {
             }
             (32, Some(id)) => self.activate(id),
             (13, Some(id @ Hit::Field(k))) if matches!(k.row().kind, Switch) => self.activate(id),
-            (13, Some(id @ (Hit::Button(_) | Hit::QuotaOpen | Hit::QuotaRefresh | Hit::Quota(_) | Hit::Nav(_)))) => self.activate(id),
-            (13, _) if self.ui.borrow().page == QUOTA_PAGE => return true,
+            (13, Some(id @ (Hit::Button(_) | Hit::QuotaOpen | Hit::QuotaRefresh | Hit::Quota(_) | Hit::MailOpen | Hit::Mail(_) | Hit::Nav(_)))) => self.activate(id),
+            (13, _) if matches!(self.ui.borrow().page, QUOTA_PAGE | MAIL_PAGE) => return true,
             (13, _) => self.apply(true),
             _ => return false,
         }
@@ -690,6 +734,12 @@ pub(crate) unsafe fn sync_external() {
         && (p.ui.borrow().base.enable_quota || !c.settings_advanced && p.ui.borrow().base.settings_advanced)
     {
         p.discard_quota();
+        p.ui.borrow_mut().change_page(0);
+    }
+    if p.ui.borrow().page == MAIL_PAGE && !c.enable_mail
+        && (p.ui.borrow().base.enable_mail || !c.settings_advanced && p.ui.borrow().base.settings_advanced)
+    {
+        p.discard_mail();
         p.ui.borrow_mut().change_page(0);
     }
     let (should_redraw, replace_edit) = p.ui.borrow_mut().merge_external(&c, Instant::now());

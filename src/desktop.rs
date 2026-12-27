@@ -335,7 +335,7 @@ mod hotkey_tests {
     fn tray_module_selection_restores_a_manually_hidden_card() -> Result<()> {
         use windows::Win32::System::LibraryLoader::GetModuleHandleW;
         CONFIG.set(config::Config { dock_mode: DockMode::Floating, hide_on_fullscreen: false,
-            enable_shelf: true, ..Default::default() });
+            enable_shelf: true, enable_mail: true, ..Default::default() });
         unsafe {
             let instance = HINSTANCE::from(GetModuleHandleW(None)?);
             let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW, w!("STATIC"), None, WS_POPUP,
@@ -346,6 +346,9 @@ mod hotkey_tests {
             assert!(!HIDDEN_BY_TOGGLE.get() && !FULLSCREEN_HIDDEN.get());
             assert!(IsWindowVisible(hwnd).as_bool());
             assert_eq!(crate::interaction::MODULE.get(), ActiveModule::Shelf);
+            assert!(crate::interaction::DEEP.get());
+            open_tray_module(hwnd, ActiveModule::Mail)?;
+            assert_eq!(crate::interaction::MODULE.get(), ActiveModule::Mail);
             assert!(crate::interaction::DEEP.get());
             DestroyWindow(hwnd)?;
         }
@@ -876,9 +879,9 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     GetCursorPos(&mut point)?;
     let _ = SetForegroundWindow(hwnd);
     let popup = CreatePopupMenu()?;
-    let (locked, topmost, hide, todo, clipboard, shelf) = CONFIG.with(|slot| {
+    let (locked, topmost, hide, todo, clipboard, shelf, mail) = CONFIG.with(|slot| {
         let c = slot.borrow();
-        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard, c.enable_shelf)
+        (c.click_through, c.always_on_top, c.hide_on_fullscreen, c.enable_todo, c.enable_clipboard, c.enable_shelf, c.enable_mail)
     });
     let modes=[(DockMode::Floating,w!("自由悬浮")),(DockMode::Island,w!("任务栏灵动岛")),
         (DockMode::MiniLeft,w!("左侧吸边 Mini")),(DockMode::MiniRight,w!("右侧吸边 Mini")),
@@ -892,6 +895,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
         if todo { AppendMenuW(popup, MF_STRING, 8, w!("待办清单"))?; }
         if clipboard { AppendMenuW(popup, MF_STRING, 9, w!("剪贴板历史"))?; }
         if shelf { AppendMenuW(popup, MF_STRING, 31, w!("暂存架 / Shelf"))?; }
+        if mail { AppendMenuW(popup, MF_STRING, 32, w!("邮箱验证码"))?; }
         AppendMenuW(popup, MF_SEPARATOR, 0, None)?;
         let (mode, style) = CONFIG.with(|slot| {
             let c = slot.borrow();
@@ -932,6 +936,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
         }
         4 => settings::open(hwnd)?,
         31 => open_tray_module(hwnd, ActiveModule::Shelf)?,
+        32 => open_tray_module(hwnd, ActiveModule::Mail)?,
         30 => crate::updater::check(hwnd),
         id @ (8 | 9) => {
             let module = if id == 8 { ActiveModule::Todo } else { ActiveModule::Clipboard };

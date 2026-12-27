@@ -460,6 +460,12 @@ pub(super) unsafe fn row_draw(
                 button(g, surf, u, open, a, "打开额度配置", false);
                 button(g, surf, u, refresh, b, if loading { "刷新中" } else { "立即刷新" }, false);
                 g.alpha = parent;
+            } else if k == EnableMail {
+                let open_rect = layout::mail_action(r);
+                let enabled = u.mail_actions_enabled();
+                if !enabled { g.alpha *= 0.4; }
+                button(g, surf, u, Hit::MailOpen, open_rect, "打开邮箱配置", false);
+                g.alpha = parent;
             }
             let to = flag(v == "true");
             let t = u.tween(Motion::Value(k), to, 160., 0.);

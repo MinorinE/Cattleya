@@ -12,6 +12,8 @@ use crate::{desktop::FULLSCREEN_HIDDEN, inline_edit, notifications::Snapshot, re
 pub(crate) struct Activity {
     id: u64,
     label: Rc<str>,
+    // Only the service label is kept here. The expiring code is borrowed during paint.
+    mail: Option<Rc<Snapshot>>,
     // The underlying task and its list stay in place; never save a stale lyric or row.
     home: ActiveModule,
     pub(crate) until: Option<Instant>, // None only after an explicit click.
@@ -23,21 +25,37 @@ thread_local! {
 
 pub(crate) fn active() -> bool { CURRENT.with(|slot| slot.borrow().is_some()) }
 
-fn allowed(c: &Config) -> bool {
-    c.enable_notifications && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop)
+fn allowed(c: &Config, mail: bool) -> bool {
+    (if mail { c.enable_mail } else { c.enable_notifications }) && matches!(c.dock_mode, DockMode::Island | DockMode::IslandTop)
         && !FULLSCREEN_HIDDEN.get() && !DEEP.get() && DEEP_T.get() == 0.0
         && !inline_edit::is_open() && settings::preview_page().is_none()
 }
 
 pub(crate) fn eligible(c: &Config) -> bool {
-    allowed(c) && MORPH.get() == 0.0 && !interaction::pointer_busy()
-        && CURRENT.with(|slot| slot.borrow().as_ref().is_none_or(|a| a.until.is_some()))
+    allowed(c, false) && MORPH.get() == 0.0 && !interaction::pointer_busy()
+        && CURRENT.with(|slot| slot.borrow().as_ref().is_none_or(|a| a.until.is_some() && a.mail.is_none()))
 }
 
 pub(crate) fn show(id: u64, label: String, now: Instant) {
     CURRENT.replace(Some(Activity {
-        id, label: label.into(), home: MODULE.get(), until: Some(now + Duration::from_secs(3)),
+        id, label: label.into(), mail: None, home: MODULE.get(), until: Some(now + Duration::from_secs(3)),
     }));
+}
+
+pub(crate) fn show_mail(id: u64) {
+    if !CONFIG.with(|c| allowed(&c.borrow(), true)) || MORPH.get() != 0.0 || interaction::pointer_busy()
+        || CURRENT.with(|s| s.borrow().as_ref().is_some_and(|a| a.until.is_none())) { return; }
+    let Some(view) = crate::mail::snapshot() else { return; };
+    let Some(row) = view.rows.iter().find(|row| row.id == id) else { return; };
+    let label = format!("{} · 收到验证码", row.service);
+    let entry = crate::notifications::Entry { id, app: label.clone(), time: row.time.clone(), count: 1, ..Default::default() };
+    let mail = Rc::new(Snapshot { rows: vec![entry], ..Default::default() });
+    CURRENT.replace(Some(Activity { id, mail: Some(mail), label: label.into(), home: MODULE.get(),
+        until: Some(Instant::now() + Duration::from_secs(5)) }));
+}
+
+pub(crate) fn dismiss_mail() {
+    if CURRENT.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.mail.is_some())) { dismiss(); }
 }
 
 pub(crate) fn dismiss() -> bool {
@@ -48,7 +66,7 @@ pub(crate) fn dismiss() -> bool {
 
 pub(crate) fn current(c: &Config, now: Instant) -> Option<Activity> {
     let a = CURRENT.with(|slot| slot.borrow().clone())?;
-    if !allowed(c) || a.home != MODULE.get() || !a.home.enabled(c)
+    if !allowed(c, a.mail.is_some()) || a.home != MODULE.get() || !a.home.enabled(c)
         || interaction::is_dragging() || a.until.is_some_and(|until| now >= until) {
         dismiss();
         return None;
@@ -59,6 +77,11 @@ pub(crate) fn current(c: &Config, now: Instant) -> Option<Activity> {
 impl Activity {
     fn index(&self, snapshot: &Snapshot) -> Option<usize> {
         snapshot.rows.iter().position(|entry| entry.id == self.id)
+    }
+
+    pub(crate) fn mail_view(&self) -> Option<Rc<crate::mail::Snapshot>> {
+        self.mail.as_ref()?;
+        crate::mail::snapshot()
     }
 
     pub(crate) fn view<'a>(&'a self, snapshot: &'a Snapshot, index: usize) -> render::ModuleView<'a> {
@@ -72,6 +95,11 @@ impl Activity {
 
 pub(crate) fn presentation(c: &Config, now: Instant) -> Option<(Activity, Rc<Snapshot>, usize)> {
     let a = current(c, now)?;
+    if let Some(label) = a.mail.clone() {
+        if a.mail_view().is_some_and(|m| m.rows.iter().any(|r| r.id == a.id)) { return Some((a, label, 0)); }
+        dismiss();
+        return None;
+    }
     let snapshot = NOTIFICATIONS.with(|slot| slot.try_borrow().ok()?.as_ref().map(|n| n.snapshot()));
     if let Some(snapshot) = snapshot {
         if let Some(index) = a.index(&snapshot) { return Some((a, snapshot, index)); }
@@ -123,6 +151,15 @@ pub(crate) unsafe fn release(hwnd: HWND, pressed: Hit) {
     });
     let Some((snapshot, unlocked)) = live else { dismiss(); return };
     let c = CONFIG.with(|slot| slot.borrow().clone());
+    if let Some(mut mail) = current(&c, Instant::now()).filter(|a| a.mail.is_some()) {
+        if unlocked && !c.click_through && IsWindowVisible(hwnd).as_bool() && pressed == Hit::Open(mail.id)
+            && crate::mail::copy(mail.id) && crate::mail::snapshot().is_some_and(|v| v.copied == Some(mail.id)) {
+            mail.until = Some(Instant::now() + Duration::from_millis(900));
+            mail.label = "验证码已复制".into();
+            CURRENT.replace(Some(mail));
+        }
+        return;
+    }
     let target = finish(&c, pressed, &snapshot, unlocked && IsWindowVisible(hwnd).as_bool(), Instant::now());
     if target.is_some_and(|t| t.activate()) && dismiss() {
         interaction::escape(); // collapse until the pointer leaves the old notification
@@ -140,7 +177,7 @@ mod tests {
 
     fn island(home: ActiveModule) -> Config {
         let c = Config { dock_mode: DockMode::IslandTop, enable_notifications: true,
-            enable_todo: true, enable_clipboard: true, enable_quota: true, ..Default::default() };
+            enable_todo: true, enable_clipboard: true, enable_quota: true, enable_mail: true, ..Default::default() };
         CONFIG.with(|slot| *slot.borrow_mut() = c.clone());
         MODULE.set(home);
         MORPH.set(0.0);

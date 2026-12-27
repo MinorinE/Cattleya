@@ -23,6 +23,7 @@ pub(super) use manifest::Body;
 pub(crate) enum ModuleHit {
     Quota(super::QuotaHit),
     Notifications(super::NotificationHit),
+    Mail(super::MailHit),
     TodoInput,
     TodoToggle(usize),
     TodoDelete(usize),
@@ -44,6 +45,7 @@ pub(crate) struct ModuleView<'a> {
     pub(crate) drop_hover: bool,
     pub(crate) quota: Option<&'a crate::quota::QuotaSnapshot>,
     pub(crate) notifications: Option<&'a crate::notifications::Snapshot>,
+    pub(crate) mail: Option<&'a crate::mail::Snapshot>,
     pub(crate) notification_badge: Option<&'a str>,
     pub(crate) peek: bool,
     pub(crate) activity: Option<(&'a crate::notifications::Entry, bool)>, // row, explicitly opened
@@ -122,7 +124,7 @@ impl ModuleLayout {
             }
             ActiveModule::Shelf => (view.shelf.len(), !view.shelf.is_empty()),
             ActiveModule::Clipboard => (view.clips.len(), view.clips.last().is_some_and(|e| !e.pinned)),
-            ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications => (0, false),
+            ActiveModule::Music | ActiveModule::Quota | ActiveModule::Notifications | ActiveModule::Mail => (0, false),
         };
         let can_clear = can_clear && !(todo && view.save_failed);
         let pad = (if deep { 14.0 } else { 10.0 }) * s;

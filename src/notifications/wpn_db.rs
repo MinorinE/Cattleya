@@ -57,8 +57,16 @@ struct Key {
     handler: i64,
 }
 
+#[derive(Clone, Copy)]
+pub(super) struct Policy {
+    pub(super) general: bool,
+    pub(super) details: bool,
+    pub(super) mail: bool,
+}
+
 pub(super) struct Toast {
     key: Key,
+    pub(super) code: Option<crate::mail::ToastCode>,
     pub(super) app: String,
     pub(super) target: Option<super::Target>,
     pub(super) body: Option<String>,
@@ -98,7 +106,7 @@ pub(super) struct Reader {
 }
 
 impl Reader {
-    pub(super) fn start(hwnd: HWND, generation: usize, show: bool) -> Option<Self> {
+    pub(super) fn start(hwnd: HWND, generation: usize, policy: Policy) -> Option<Self> {
         let stop = Arc::new(Event::new(true).ok()?);
         let pending = Arc::new(Mutex::new(None::<Update>));
         let (cancel, inbox, target) = (stop.clone(), pending.clone(), hwnd.0 as isize);
@@ -117,7 +125,7 @@ impl Reader {
                         *slot = Some(update);
                     }
                 };
-                if let Err(status) = directory_path().and_then(|dir| monitor(&dir, &cancel, show, &post)) {
+                if let Err(status) = directory_path().and_then(|dir| monitor(&dir, &cancel, policy, post)) {
                     post(Update { status, rows: Vec::new() });
                 }
             }).ok()?;
@@ -182,7 +190,7 @@ impl Probe {
     }
 }
 
-fn monitor(dir: &Path, stop: &Event, show: bool, post: impl Fn(Update)) -> ReadResult<()> {
+fn monitor(dir: &Path, stop: &Event, policy: Policy, post: impl Fn(Update)) -> ReadResult<()> {
     let mut watch = Watch::open(dir).map_err(|_| WATCH_FAILED)?;
     let mut base = Baseline::default();
     let mut probe = Probe::default();
@@ -193,11 +201,11 @@ fn monitor(dir: &Path, stop: &Event, show: bool, post: impl Fn(Update)) -> ReadR
         let result = match probe_files(dir) {
             Ok(before) if dirty || probe.needs_read(&before, Instant::now()) => {
                 let sql = Sqlite::load().ok_or("系统 SQLite 不可用")?;
-                let mut rows = sql.read(dir, before.file, &mut base, show);
+                let mut rows = sql.read_for(dir, before.file, &mut base, policy);
                 for _ in 0..2 {
                     if !matches!(rows, Err(BUSY)) { break; }
                     if wait(stop, None, 40) == Wake::Stop { return Ok(()); }
-                    rows = sql.read(dir, before.file, &mut base, show);
+                    rows = sql.read_for(dir, before.file, &mut base, policy);
                 }
                 probe.finish(before, matches!(rows, Err(BUSY | UNAVAILABLE)), Instant::now());
                 Some(rows)
@@ -455,8 +463,13 @@ impl Sqlite {
         }
     }
 
+    #[cfg(test)]
     fn read(&self, dir: &Path, file: FileId, base: &mut Baseline, show: bool) -> ReadResult<Vec<Toast>> {
-        let show = show && base.file == Some(file);
+        self.read_for(dir, file, base, Policy { general: true, details: show, mail: false })
+    }
+
+    fn read_for(&self, dir: &Path, file: FileId, base: &mut Baseline, policy: Policy) -> ReadResult<Vec<Toast>> {
+        let show = (policy.general && policy.details || policy.mail) && base.file == Some(file);
         let path = CString::new(dir.join(DB).to_str().ok_or(UNAVAILABLE)?).map_err(|_| UNAVAILABLE)?;
         const SQLITE_OPEN_READONLY: i32 = 1;
         let mut db = Cursor(null_mut(), self.close);
@@ -488,10 +501,12 @@ impl Sqlite {
                     let Some(source) = self.text(stmt.0, 1, 1024) else { continue; };
                     let app = app_label(&source);
                     if app.is_empty() || key.stamp <= 0 { continue; }
-                    let body = if show && Some(key) > base.newest {
+                    let target = super::Target::from_handler(source);
+                    let email = policy.mail && target.as_ref().and_then(crate::mail::client).is_some();
+                    let body = if show && Some(key) > base.newest && (email || policy.general && policy.details) {
                         self.text(stmt.0, 4, 65536)
                     } else { None };
-                    data.push(Toast { key, app, body, target: super::Target::from_handler(source) });
+                    data.push(Toast { key, app, body, target, code: None });
                 }
                 rc => return Err(sql_error(rc)),
             }
@@ -499,7 +514,19 @@ impl Sqlite {
         drop(stmt);
         drop(db);
         let mut rows = base.finish(file, data);
-        for row in &mut rows { row.body = row.body.as_deref().and_then(toast_text); }
+        // One reader, two independent permissions. Never enqueue mail text in
+        // the general history when it has been routed to the expiring inbox.
+        rows.retain_mut(|row| {
+            let text = row.body.take().as_deref().and_then(toast_text);
+            if policy.mail {
+                if let (Some(target), Some(text)) = (row.target.as_ref(), text.as_deref()) {
+                    row.code = crate::mail::toast(target, text, row.key.stamp, row.key.id, row.key.handler);
+                }
+            }
+            if row.code.is_some() { return true; }
+            if policy.general && policy.details { row.body = text; }
+            policy.general
+        });
         Ok(rows)
     }
 }
@@ -654,12 +681,52 @@ mod tests {
     }
 
     #[test]
+    fn mail_permission_routes_only_new_mail_and_never_forwards_codes_as_general_text() -> TestResult {
+        let tmp = Scratch::new()?;
+        let sql = Sqlite::load().ok_or("winsqlite3")?;
+        let db = tmp.create(&sql);
+        exec(&sql, &db, "PRAGMA journal_mode=WAL");
+        exec(&sql, &db, "INSERT INTO NotificationHandler VALUES(2,'Microsoft.OutlookForWindows_8wekyb3d8bbwe!Microsoft.OutlookForWindows')");
+        let insert = |id, handler, text: &str| exec(&sql, &db, &format!(
+            "INSERT INTO Notification VALUES({id},{handler},133000000000000000+{id},'toast','<toast><text>{text}</text></toast>')"));
+        insert(2, 2, "验证码 100002");
+        let file = probe_files(&tmp.0)?.file;
+        let mut base = Baseline::default();
+        let only_mail = Policy { general: false, details: false, mail: true };
+        assert!(sql.read_for(&tmp.0, file, &mut base, only_mail)?.is_empty());
+        insert(3, 1, "验证码 100003");
+        insert(4, 2, "普通邮件");
+        insert(5, 2, "验证码 100005");
+        let rows = sql.read_for(&tmp.0, file, &mut base, only_mail)?;
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].key.id, 5);
+        assert!(rows[0].code.is_some() && rows[0].body.is_none());
+        assert!(sql.read_for(&tmp.0, file, &mut base, only_mail)?.is_empty());
+
+        insert(6, 2, "普通邮件");
+        insert(7, 2, "Your verification code is 100007");
+        let both = Policy { general: true, details: true, mail: true };
+        let rows = sql.read_for(&tmp.0, file, &mut base, both)?;
+        assert_eq!(rows.len(), 2);
+        assert_eq!(rows[0].body.as_deref(), Some("普通邮件"));
+        assert!(rows[0].code.is_none());
+        assert!(rows[1].code.is_some() && rows[1].body.is_none());
+
+        insert(8, 2, "验证码 100008");
+        let private = Policy { general: true, details: false, mail: false };
+        let rows = sql.read_for(&tmp.0, file, &mut base, private)?;
+        assert_eq!(rows.len(), 1);
+        assert!(rows[0].code.is_none() && rows[0].body.is_none());
+        Ok(())
+    }
+
+    #[test]
     fn system_alerts_share_bounded_history_and_respect_generation() -> TestResult {
         use crate::notifications::{Event as Message, Notifications};
         let mut engine = Notifications::default();
         for i in 0..LIMIT { engine.push(format!("local {i}"), None, None); }
         let update = Update { status: READY, rows: vec![Toast {
-            key: Key { id: 1, handler: 1, stamp: 100 }, app: "Demo".into(), body: None, target: None,
+            key: Key { id: 1, handler: 1, stamp: 100 }, app: "Demo".into(), body: None, target: None, code: None,
         }] };
         engine.database = Some(Reader {
             generation: 2, stop: Arc::new(Event::new(true)?), worker: None,

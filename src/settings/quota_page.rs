@@ -80,9 +80,14 @@ impl Page {
         self.blur();
         let mut u = self.ui.borrow_mut();
         if !u.page_visible(i) || i == u.page { return; }
+        let leaving_mail = u.page == MAIL_PAGE;
         u.change_page(i);
         if i == QUOTA_PAGE { u.quota = Form::load(); }
+        else if i == MAIL_PAGE { u.mail = mail_page::Form::load(); }
         drop(u);
+        if leaving_mail {
+            self.clear_mail_edits();
+        }
         self.request();
     }
 

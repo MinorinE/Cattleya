@@ -4,6 +4,7 @@ mod card;
 mod cover;
 mod karaoke;
 mod layout;
+mod mail;
 mod mini;
 mod modules;
 mod notifications;
@@ -44,6 +45,7 @@ pub(crate) use self::layout::{
     contains_card, island_effective_scale,
     mini_base_width, physical_size, ControlButton, ControlHit, PILL_HEIGHT, TASKBAR_HEIGHT, TASKBAR_TOP,
 };
+pub(crate) use self::mail::MailHit;
 pub(crate) use self::surface::{rect, Dib, Image, RectF, Surface};
 pub(crate) use self::text::{rasterize_text, GlyphMask};
 pub(crate) use self::theme::{contrast_ratio, refresh_taskbar, taskbar_palette, ThemePalette};
@@ -92,7 +94,7 @@ struct LabelMask {
 #[derive(Default)]
 struct Cache {
     volume_digits: Option<(f32, [GlyphMask; 11])>,
-    module_labels: [Option<GlyphMask>; ActiveModule::ORDER.len() + 2],
+    module_labels: [Option<(u32, GlyphMask)>; ActiveModule::ORDER.len() + 2],
     quota_masks: quota::QuotaMasks,
     notification_icons: cache::IconCache<crate::notifications::Target>,
     shelf_icons: cache::IconCache<std::path::PathBuf>,
@@ -421,7 +423,12 @@ impl Renderer {
         let old_depth = self.depth.value;
         let moving = self.advance_levels(c.dock_mode, expanded, deep, now);
         let caption_fading = self.cache.update_caption(caption, now);
-        self.animation.module = module.resolve(c);
+        let mail_activity = c.enable_mail && view.activity.is_some() && view.mail.is_some();
+        self.animation.module = if mail_activity && module == ActiveModule::Notifications {
+            ActiveModule::Notifications
+        } else {
+            module.resolve(c)
+        };
         let music = self.animation.module == ActiveModule::Music;
         self.cache.update_cover(media, c.cover_transition, !self.suspended && (music || old_morph < 1.0), now);
         let resumed = self.suspended;
@@ -514,6 +521,7 @@ impl Renderer {
             ActiveModule::Music => media.map_or(0, |m| m.track_id),
             ActiveModule::Quota => view.quota.map_or(0, |q| q.epoch),
             ActiveModule::Notifications => view.notifications.map_or(0, |n| n.revision),
+            ActiveModule::Mail => view.mail.map_or(0, |m| m.revision),
             _ => 0,
         };
         let pose = CardPose {
@@ -896,6 +904,7 @@ mod tests {
         for card_style in CardStyle::ALL {
             let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
                 enable_todo: true, enable_clipboard: true, enable_quota: true, enable_notifications: true,
+                enable_mail: true,
                 ..Default::default() };
             let tokens = ThemePalette::preset(c.theme);
             let s = effective_scale(&c, 120);
@@ -909,7 +918,7 @@ mod tests {
             let fonts = renderer.fonts.as_ref().ok_or(E_FAIL)?;
             for (module, deep_t) in [(Music, 1.0), (Todo, 1.0), (Clipboard, 0.5),
                 (Quota, 1.0), (Quota, 0.0), (Notifications, 0.0), (Notifications, 1.0),
-                (Shelf, 0.0), (Shelf, 1.0), (Music, 0.0)] {
+                (Shelf, 0.0), (Shelf, 1.0), (Mail, 0.0), (Mail, 1.0), (Music, 0.0)] {
                 renderer.animation.module = module;
                 renderer.animation.deep_t = deep_t;
                 let view = ModuleView::default();

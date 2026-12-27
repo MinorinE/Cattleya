@@ -38,8 +38,8 @@ pub(super) fn row_layout(width: f32, minimum_control_width: f32) -> RowLayout {
 }
 
 use super::{
-    area, Box2, Hit, Key, Kind::*, Row, Ui, FOOTER_HEIGHT, ROWS, SIDEBAR_WIDTH, TITLE_HEIGHT,
-    PAGES, QUOTA_PAGE,
+    area, Box2, Hit, Key, Kind::*, Row, Ui, FOOTER_HEIGHT, MAIL_PAGE, PAGES, QUOTA_PAGE, ROWS,
+    SIDEBAR_WIDTH, TITLE_HEIGHT,
 };
 
 const SEGMENT_GAP: f32 = 14.;
@@ -128,6 +128,10 @@ pub(super) fn quota_actions(r: Box2) -> [(Hit, Box2); 2] {
     ]
 }
 
+pub(super) fn mail_action(r: Box2) -> Box2 {
+    area(r.x, r.y, 110., r.h)
+}
+
 pub(super) fn preset_rect(r: Box2, i: usize) -> Box2 {
     area(r.x + 22. * i as f32, r.y + r.h + 5., 14., 14.)
 }
@@ -176,6 +180,7 @@ impl Ui {
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
             let full = matches!(row.key, Key::ClipboardWinV | Key::NeteaseCdpPort | Key::EnableLyrics | Key::KaraokeLyrics | Key::EnableQuota
+                | Key::EnableMail | Key::MailNotifications
                 | Key::EnableNotifications | Key::NotificationsWpnDb | Key::NotificationsShowBody)
                 || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
@@ -192,10 +197,11 @@ impl Ui {
                 Segments => row.key.segment_names().iter()
                     .map(|name| segment_width(name) + SEGMENT_GAP).sum::<f32>() - SEGMENT_GAP,
                 Switch if row.key == Key::EnableQuota => 244.,
+                Switch if row.key == Key::EnableMail => 150.,
                 Switch => 32.,
             };
             let mut metrics = row_layout(width, min);
-            if matches!(row.key, Key::NeteaseCdpPort | Key::NotificationsWpnDb) {
+            if matches!(row.key, Key::NeteaseCdpPort | Key::NotificationsWpnDb | Key::MailNotifications) {
                 metrics.label_width = 208.;
                 metrics.stacked = width < metrics.label_width + min;
                 metrics.control_width = if metrics.stacked { width } else { width - metrics.label_width };
@@ -265,6 +271,9 @@ impl Ui {
         if self.page == QUOTA_PAGE {
             return (self.quota_layout().bottom + self.scroll + 14. - v.y - v.h).max(0.);
         }
+        if self.page == MAIL_PAGE {
+            return (self.mail_layout().bottom + self.scroll + 14. - v.y - v.h).max(0.);
+        }
         self.rows(self.page)
             .into_iter()
             .map(|(row, _, field)| self.row_bottom(row.key, field) + self.scroll + 12. - v.y - v.h)
@@ -290,12 +299,22 @@ impl Ui {
             Hit::Close => area(w - 40., 8., 28., 28.),
             Hit::Advanced => area(w - 168., 8., 120., 28.),
             Hit::Nav(QUOTA_PAGE) if !self.draft.settings_advanced => area(12., 206., 152., 32.),
-            Hit::Nav(i) => area(
+            Hit::Nav(MAIL_PAGE) if !self.draft.settings_advanced => area(
                 12.,
-                56. + 36. * i as f32 + if i >= 3 { 16. } else { 0. },
+                if self.base.enable_quota { 242. } else { 206. },
                 152.,
                 32.,
             ),
+            Hit::Nav(i) if i >= 3 => {
+                let start_y = 56. + 36. * 3. + 16.;
+                let footer_y = self.bounds.h - FOOTER_HEIGHT;
+                let avail = (footer_y - 8. - start_y).max(160.);
+                let adv_count = (PAGES.len() - 3) as f32;
+                let step = (avail / adv_count).min(36.);
+                let h = (step - 4.).clamp(24., 32.);
+                area(12., start_y + step * (i - 3) as f32, 152., h)
+            }
+            Hit::Nav(i) => area(12., 56. + 36. * i as f32, 152., 32.),
             Hit::Button(0) => area(16., y, 166., 32.),
             Hit::Button(1) => area(w - 174., y, 52., 32.),
             Hit::Button(2) => area(w - 102., y, 78., 32.),
@@ -317,6 +336,10 @@ impl Ui {
         }
         if self.page == QUOTA_PAGE {
             out.extend(self.quota_layout().targets);
+            return out;
+        }
+        if self.page == MAIL_PAGE {
+            out.extend(self.mail_layout().targets);
             return out;
         }
         for (row, _, r) in self.rows(self.page) {
@@ -349,6 +372,8 @@ impl Ui {
                     out.push((Hit::Field(k), switch_rect(r)));
                     if k == Key::EnableQuota && self.quota_actions_enabled() {
                         out.extend(quota_actions(r));
+                    } else if k == Key::EnableMail && self.mail_actions_enabled() {
+                        out.push((Hit::MailOpen, mail_action(r)));
                     }
                 }
                 Text | Number => out.push((Hit::Field(k), r)),
@@ -374,9 +399,10 @@ impl Ui {
             .find(|(id, r)| {
                 let content = matches!(
                     id, Hit::Segment(..) | Hit::Readout(_) | Hit::Field(_) |
-                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_) | Hit::QuotaOpen | Hit::QuotaRefresh
+                        Hit::Swatch(_) | Hit::ResetColor(_) | Hit::Preset(_) | Hit::QuotaOpen | Hit::QuotaRefresh | Hit::MailOpen
                 );
-                let in_body = matches!(id, Hit::Quota(a) if !a.footer());
+                let in_body = matches!(id, Hit::Quota(a) if !a.footer())
+                    || matches!(id, Hit::Mail(a) if !a.footer());
                 (!(content || in_body) || in_view) && inside(*r)
             })
             .map(|(id, _)| id)
@@ -451,5 +477,12 @@ mod tests {
         u.set(Key::EnableClipboard, "true".into());
         assert!(u.keyboard_targets().contains(&Hit::Field(Key::ClipboardWinV)));
         assert!(u.keyboard_targets().contains(&Hit::Field(Key::ClipboardLimit)));
+        assert!(!u.keyboard_targets().contains(&Hit::MailOpen));
+        assert!(!u.keyboard_targets().contains(&Hit::Field(Key::MailNotifications)));
+        u.set(Key::EnableMail, "true".into());
+        assert!(!u.keyboard_targets().contains(&Hit::MailOpen));
+        assert!(u.keyboard_targets().contains(&Hit::Field(Key::MailNotifications)));
+        u.mark_saved(u.draft.clone());
+        assert!(u.keyboard_targets().contains(&Hit::MailOpen));
     }
 }

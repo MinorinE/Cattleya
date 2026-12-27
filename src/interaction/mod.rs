@@ -455,6 +455,8 @@ pub(crate) unsafe fn pointer_message(hwnd: HWND, message: u32, wparam: WPARAM, l
                     CardTarget::Row(action) => if let Some(hit) = list::release_row(action) {
                         match hit {
                             ModuleHit::TodoInput => warn("open todo input", open_todo_input(hwnd)),
+                            ModuleHit::Mail(render::MailHit::Configure) =>
+                                warn("open mail settings", settings::open_page(hwnd, settings::MAIL_PAGE)),
                             ModuleHit::Quota(render::QuotaHit::Configure) =>
                                 warn("open quota settings", settings::open_page(hwnd, settings::QUOTA_PAGE)),
                             hit => { apply_list_action(hit); hover_list(None); }

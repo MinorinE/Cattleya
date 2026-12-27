@@ -30,6 +30,8 @@ pub(super) enum Hit {
     QuotaOpen,
     QuotaRefresh,
     Quota(QuotaAction),
+    MailOpen,
+    Mail(MailAction),
     Close,
     Preset(usize),
 }
@@ -93,6 +95,7 @@ pub(super) struct Ui {
     pub(super) popup_open: bool,
     pub(super) editing: Option<Key>,
     pub(super) quota: quota_page::Form,
+    pub(super) mail: mail_page::Form,
     pub(super) springs: HashMap<Motion, Spring>,
     pub(super) fade: Option<Fade>,
     pub(super) pulses: HashMap<Key, Instant>,
@@ -124,6 +127,7 @@ impl Ui {
             popup_open: false,
             editing: None,
             quota: Default::default(),
+            mail: Default::default(),
             springs: HashMap::new(),
             fade: None,
             pulses: HashMap::new(),
@@ -165,6 +169,8 @@ impl Ui {
         if self.page != page {
             if self.page == QUOTA_PAGE {
                 self.quota = Default::default();
+            } else if self.page == MAIL_PAGE {
+                self.mail = Default::default();
             }
             self.focus = Some(Hit::Nav(page));
             self.reset_armed = None;
@@ -234,6 +240,9 @@ impl Ui {
     pub(super) fn quota_actions_enabled(&self) -> bool {
         self.base.enable_quota && self.draft.enable_quota
     }
+    pub(super) fn mail_actions_enabled(&self) -> bool {
+        self.base.enable_mail && self.draft.enable_mail
+    }
 
     pub(super) fn mark_saved(&mut self, draft: Config) {
         self.base = draft;
@@ -250,7 +259,7 @@ impl Ui {
         self.popup_open = false;
         self.popup = None;
         self.pressed = None;
-        if self.page == QUOTA_PAGE || !self.page_visible(self.page) {
+        if self.page == QUOTA_PAGE || self.page == MAIL_PAGE || !self.page_visible(self.page) {
             self.change_page(0);
             self.focus = None;
         }
@@ -299,7 +308,8 @@ impl Ui {
     }
     pub(super) fn page_visible(&self, i: usize) -> bool {
         i < 3 || i < PAGES.len() && (self.draft.settings_advanced
-            || i == QUOTA_PAGE && self.base.enable_quota)
+            || i == QUOTA_PAGE && self.base.enable_quota
+            || i == MAIL_PAGE && self.base.enable_mail)
     }
     pub(super) fn drag(&mut self, id: Hit, x: i32, scale: f32) {
         if let Hit::Field(k) = id {

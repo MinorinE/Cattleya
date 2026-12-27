@@ -30,6 +30,7 @@ extern "system" {
     fn OpenClipboard(hwnd: HWND) -> BOOL;
     fn CloseClipboard() -> BOOL;
     fn GetClipboardOwner() -> HWND;
+    fn RegisterClipboardFormatW(name: windows::core::PCWSTR) -> u32;
     fn GetClipboardSequenceNumber() -> u32;
     fn GetClipboardData(format: u32) -> HGLOBAL;
     fn EmptyClipboard() -> BOOL;
@@ -329,6 +330,25 @@ pub(crate) fn write_clipboard(hwnd: HWND, format: u32, bytes: &[u8]) -> Option<u
         },
         || unsafe { GetClipboardSequenceNumber() },
     )
+}
+
+// The application HWND owns this write, so its own history ignores it. Ask
+// Windows to exclude the same write from Win+V history and cross-device sync.
+pub(crate) fn copy_private_text(hwnd: HWND, text: &str) -> bool {
+    use windows::core::w;
+    if hwnd.0.is_null() || text.is_empty() || text.contains('\0') { return false; }
+    let format = unsafe { RegisterClipboardFormatW(w!("ExcludeClipboardContentFromMonitorProcessing")) };
+    if format == 0 { return false; }
+    let bytes = crate::quota::Sensitive(text.encode_utf16().chain([0]).flat_map(u16::to_le_bytes).collect());
+    let Some(data) = Allocation::copy(&bytes.0) else { return false };
+    let Some(exclude) = Allocation::copy(&1u32.to_le_bytes()) else { return false };
+    complete_write(|| Open::acquire(hwnd), || unsafe {
+        if !EmptyClipboard().as_bool() || SetClipboardData(format, exclude.0).is_invalid() { return false; }
+        forget(exclude);
+        if SetClipboardData(CF_UNICODETEXT, data.0).is_invalid() { return false; }
+        forget(data);
+        true
+    }, || unsafe { GetClipboardSequenceNumber() }).is_some()
 }
 
 // Windows can advance the clipboard sequence when CloseClipboard runs, not

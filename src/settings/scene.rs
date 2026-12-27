@@ -255,7 +255,7 @@ impl Graphics {
         button(g, surf, u, Hit::Close, close, "\u{E711}", false);
         g.fill(surf, area(20., 168., 136., hairline), 0., palette.line, 1.);
         for (i, title) in PAGES.iter().enumerate() {
-            let alpha = if i == QUOTA_PAGE {
+            let alpha = if i == QUOTA_PAGE || i == MAIL_PAGE {
                 flag(u.page_visible(i))
             } else if i >= 3 {
                 u.tween(
@@ -293,7 +293,7 @@ impl Graphics {
             );
             g.stroke(surf, r, 8., palette.focus, focus * 0.6);
             if selected {
-                g.fill(surf, area(r.x + 3., r.y + 9., 2., 14.), 1., palette.focus, 1.);
+                g.fill(surf, area(r.x + 3., r.y + (r.h - 14.) * 0.5, 2., 14.), 1., palette.focus, 1.);
             }
         }
         g.alpha = 1.;
@@ -309,7 +309,8 @@ impl Graphics {
                 1.,
             );
         }
-        if !u.draft.settings_advanced || footer > 392. {
+        let last_nav = u.chrome(Hit::Nav(PAGES.len() - 1));
+        if !u.draft.settings_advanced || footer - (last_nav.y + last_nav.h) > 36. {
             g.text(surf, area(24., footer - 32., 132., 24.),
                 crate::updater::TAG, 1, LEFT, palette.dim, 1.);
         }
@@ -326,6 +327,8 @@ impl Graphics {
         g.text(surf, heading, PAGES[u.page], 2, LEFT, WHITE, 1.);
         if u.page == QUOTA_PAGE {
             quota_view::draw(g, surf, u, false);
+        } else if u.page == MAIL_PAGE {
+            mail_view::draw(g, surf, u, false);
         }
         let rows = u.rows(u.page);
         // Follow the actual grid, including wrapped segments and expanded colour presets.
@@ -389,6 +392,10 @@ impl Graphics {
         g.fill(surf, area(0., footer, bounds.w, hairline), 0., palette.line, 1.);
         if u.page == QUOTA_PAGE {
             quota_view::draw(g, surf, u, true);
+            return Ok(());
+        }
+        if u.page == MAIL_PAGE {
+            mail_view::draw(g, surf, u, true);
             return Ok(());
         }
         for (i, title) in ["恢复默认", "应用", "保存", "取消"].into_iter().enumerate() {

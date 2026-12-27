@@ -162,6 +162,10 @@ pub(super) fn stop_lyrics() {
 // trim history or load a todo file. ClipboardStore clamps the limit and clears
 // even pinned entries before unregistering, including on unregistration failure.
 pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()> {
+    apply_checked_modules(hwnd, c, crate::mail::ProfileSource::Current)
+}
+
+pub(super) unsafe fn apply_checked_modules(hwnd: HWND, c: &config::Config, mail: crate::mail::ProfileSource) -> Result<()> {
     // Preview isolates module permissions. Enabling lyrics can therefore
     // change the folded Strip for the first time only on Apply.
     let resize_strip = CONFIG.with(|slot| {
@@ -172,7 +176,8 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
     let (changed, closing, lyrics_changed, reset_notifications) = CONFIG.with(|slot| {
         let mut shown = slot.borrow_mut();
         let flags = |v: &config::Config| (v.enable_shelf, v.enable_todo, v.enable_clipboard, v.clipboard_limit,
-            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics);
+            v.enable_quota, v.enable_lyrics, v.lyrics_in_island, v.lyrics_translation, v.karaoke_lyrics,
+            v.enable_mail, v.mail_notifications);
         let notification_options = |v: &config::Config|
             (v.enable_notifications, v.notifications_show_body, v.notifications_wpn_db);
         let reset_notifications = notification_options(&shown) != notification_options(c);
@@ -181,6 +186,7 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
             || (shown.enable_shelf && !c.enable_shelf)
             || (shown.enable_todo && !c.enable_todo)
             || (shown.enable_clipboard && !c.enable_clipboard)
+            || (shown.enable_mail && !c.enable_mail)
             || (shown.enable_quota && !c.enable_quota)
             || (shown.enable_lyrics && !c.enable_lyrics);
         let lyrics_changed = shown.enable_lyrics != c.enable_lyrics;
@@ -194,12 +200,19 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         interaction::DROP_HOVER.set(false);
     }
     if !c.enable_todo { crate::inline_edit::hide(); }
-    if reset_notifications || !c.enable_notifications { stop_notifications(); }
+    let session = c.enable_notifications || c.enable_mail;
+    if reset_notifications || !session { stop_notifications(); }
     if closing { try_update_renderer(render::Renderer::release_modules); }
-    if c.enable_notifications && NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
-        let engine = notifications::Notifications::start(hwnd, c.notifications_show_body, c.notifications_wpn_db);
-        NOTIFICATIONS.replace(Some(engine));
+    if session {
+        if NOTIFICATIONS.with(|slot| slot.borrow().is_none()) {
+            NOTIFICATIONS.replace(Some(notifications::Notifications::start(hwnd, c)));
+        } else {
+            NOTIFICATIONS.with(|slot| {
+                if let Some(engine) = slot.borrow_mut().as_mut() { engine.configure_reader(hwnd, c); }
+            });
+        }
     }
+    crate::mail::apply(hwnd, c, mail);
     if c.enable_quota {
         QUOTA.with(|slot| {
             // The initial CONFIG already contains the saved flags on startup.

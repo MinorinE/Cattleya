@@ -10,6 +10,7 @@ mod frame;
 mod inline_edit;
 mod interaction;
 mod lyrics;
+mod mail;
 mod netease_cdp;
 mod netease_log;
 mod notice;
@@ -382,24 +383,45 @@ unsafe fn receive_notification(event: notifications::Event) {
     if repaint && !FULLSCREEN_HIDDEN.get() { warn("notification ready", redraw(hwnd)); }
 }
 
-unsafe fn reload(hwnd: HWND) -> Result<()> {
-    let loaded = with_system_autostart(config::Config::reload().map_err(|err| {
-        Error::new(windows::Win32::Foundation::E_FAIL, format!("无法读取 config.ini，未更改现有设置：{err}"))
-    })?);
+pub(crate) unsafe fn reload_with(
+    hwnd: HWND,
+    loaded: config::Config,
+    prepare_mail: impl FnOnce(&config::Config) -> mail::Checked<Option<mail::Profile>>,
+    preview: impl FnOnce(HWND, &config::Config) -> Result<()>,
+    apply: impl FnOnce(HWND, &config::Config, Option<mail::Profile>),
+) -> Result<()> {
     if !render::card_size_within_budget(&loaded, GetDpiForWindow(hwnd)) {
         return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG, "配置尺寸超出当前显示器的位图预算，未更改设置。"));
     }
+    let mail = prepare_mail(&loaded).map_err(|reason| {
+        Error::new(windows::Win32::Foundation::E_FAIL, format!("{reason}，未更改现有设置和记录。"))
+    })?;
     let hotkeys = desktop::prepare_hotkeys(hwnd, Some(&loaded), false)?;
     if !loaded.enable_todo && !inline_edit::finish(false) {
         warn("show pending todo", redraw(hwnd));
         return Err(Error::new(windows::Win32::Foundation::E_FAIL, "请先保存或取消待办草稿。"));
     }
-    preview_settings(hwnd, &loaded)?;
+    preview(hwnd, &loaded)?;
     hotkeys.commit();
-    warn("reload modules", apply_modules(hwnd, &loaded));
-    // Only explicit external changes are reconciled with an open editor.
-    settings::sync_external();
+    apply(hwnd, &loaded, mail);
     Ok(())
+}
+
+unsafe fn reload(hwnd: HWND) -> Result<()> {
+    let loaded = with_system_autostart(config::Config::reload().map_err(|err| {
+        Error::new(windows::Win32::Foundation::E_FAIL, format!("无法读取 config.ini，未更改现有设置：{err}"))
+    })?);
+    reload_with(
+        hwnd,
+        loaded,
+        mail::prepare_reload,
+        |hwnd, loaded| unsafe { preview_settings(hwnd, loaded) },
+        |hwnd, loaded, mail| unsafe {
+            warn("reload modules", runtime::apply_checked_modules(hwnd, loaded, mail::ProfileSource::Checked(mail)));
+            // Only explicit external changes are reconciled with an open editor.
+            settings::sync_external();
+        },
+    )
 }
 
 /// Project a validated draft (or the editor's saved baseline) through the real card.
@@ -515,6 +537,14 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         // Deliver the heart click without activating the card or focusing the player.
         WM_MOUSEACTIVATE if (lparam.0 >> 16) as u32 == WM_LBUTTONDOWN
             && interaction::over_favorite(hwnd) => return LRESULT(MA_NOACTIVATE as isize),
+        mail::WM_READY => {
+            mail::drain(hwnd);
+            return LRESULT(0);
+        }
+        WM_TIMER if wparam.0 == mail::EXPIRY_TIMER => {
+            mail::expire(hwnd);
+            return LRESULT(0);
+        }
         WM_TIMER if frame::handle_timer(hwnd, wparam.0) => return LRESULT(0),
         WM_APP_SYNC_FOREGROUND => {
             warn("fullscreen visibility", sync_fullscreen(hwnd));
@@ -576,6 +606,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_WTSSESSION_CHANGE => {
+            mail::clear_session(hwnd);
             clipboard::win_v::reset_press();
             clipboard::popup::dismiss();
             if frame::dismiss_notification() { warn("notification session", redraw(hwnd)); }
@@ -687,6 +718,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_DESTROY => {
             warn("remove hotkeys", desktop::sync_hotkeys(hwnd, None));
             clipboard::popup::shutdown();
+            mail::shutdown();
             stop_notifications();
             inline_edit::shutdown();
             stop_lyrics();

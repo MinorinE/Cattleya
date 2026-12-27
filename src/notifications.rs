@@ -173,6 +173,7 @@ pub(crate) struct Notifications {
     hook: Option<Hook>,
     pipe: Option<pipe::Server>,
     database: Option<wpn_db::Reader>,
+    mail_toasts: bool,
     session_window: Option<HWND>,
     show_body: bool,
     snapshot: Rc<Snapshot>,
@@ -180,13 +181,13 @@ pub(crate) struct Notifications {
 }
 
 impl Notifications {
-    pub(crate) fn start(hwnd: HWND, show_body: bool, read_db: bool) -> Self {
+    pub(crate) fn start(hwnd: HWND, c: &crate::config::Config) -> Self {
         static NEXT: AtomicUsize = AtomicUsize::new(1);
-        let hook = Hook::install();
+        let show_body = c.enable_notifications && c.notifications_show_body;
+        let read_db = c.enable_notifications && c.notifications_wpn_db;
+        let hook = c.enable_notifications.then(Hook::install).flatten();
         let generation = NEXT.fetch_add(1, Ordering::Relaxed);
-        let pipe = pipe::Server::start(hwnd, generation, show_body);
-        let database = if read_db { wpn_db::Reader::start(hwnd, generation, show_body) } else { None };
-        let db_status = if !read_db { "" } else if database.is_some() { "通知库启动中" } else { "通知库不可用" };
+        let pipe = if c.enable_notifications { pipe::Server::start(hwnd, generation, show_body) } else { None };
         let status = match (hook.is_some(), pipe.is_some()) {
             (true, true) => "任务栏 + 本机",
             (true, false) => "仅任务栏 · 推送不可用",
@@ -196,8 +197,27 @@ impl Notifications {
         };
         let session_window = unsafe { WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION) }
             .ok().map(|_| hwnd);
-        Self { hook, pipe, database, session_window, show_body, recent: Vec::new(),
-            snapshot: Rc::new(Snapshot { status, db_status, revision: 1, rows: Vec::new() }) }
+        let mut engine = Self { hook, pipe, session_window, show_body, mail_toasts: false,
+            database: None, recent: Vec::new(), snapshot: Rc::new(Snapshot { status, revision: 1, ..Default::default() }) };
+        engine.configure_reader(hwnd, c);
+        engine
+    }
+
+    pub(crate) fn configure_reader(&mut self, hwnd: HWND, c: &crate::config::Config) {
+        static READER: AtomicUsize = AtomicUsize::new(1);
+        let general = c.enable_notifications && c.notifications_wpn_db;
+        let mail = c.enable_mail && c.mail_notifications;
+        let enabled = general || mail;
+        if self.mail_toasts == mail && self.database.is_some() == enabled { return; }
+        self.database = None;
+        self.mail_toasts = mail;
+        if enabled {
+            self.database = wpn_db::Reader::start(hwnd, READER.fetch_add(1, Ordering::Relaxed),
+                wpn_db::Policy { general, details: self.show_body, mail });
+        }
+        let s = Rc::make_mut(&mut self.snapshot);
+        s.db_status = if !general { "" } else if self.database.is_some() { "通知库启动中" } else { "通知库不可用" };
+        s.revision = s.revision.wrapping_add(1);
     }
 
     pub(crate) fn snapshot(&self) -> Rc<Snapshot> { self.snapshot.clone() }
@@ -224,15 +244,21 @@ impl Notifications {
         match event {
             Event::Wpn(id) => {
                 let Some(update) = self.database.as_ref().and_then(|db| db.drain(id)) else { return false; };
-                if self.snapshot.db_status != update.status {
+                let before = self.snapshot.revision;
+                if self.mail_toasts { crate::mail::notification_status(update.status); }
+                if !self.snapshot.db_status.is_empty() && self.snapshot.db_status != update.status {
                     let snapshot = Rc::make_mut(&mut self.snapshot);
                     snapshot.db_status = update.status;
                     snapshot.revision = snapshot.revision.wrapping_add(1);
-                } else if update.rows.is_empty() { return false; }
-                for row in update.rows {
-                    self.push(format!("系统 · {}", row.app), row.body, row.target);
                 }
-                true
+                for row in update.rows {
+                    if let Some(code) = row.code {
+                        if self.mail_toasts && self.session_unlocked() { crate::mail::enqueue(code); }
+                    } else {
+                        self.push(format!("系统 · {}", row.app), row.body, row.target);
+                    }
+                }
+                before != self.snapshot.revision
             }
             Event::Pipe(id) => {
                 let Some(server) = &self.pipe else { return false; };
