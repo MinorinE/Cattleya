@@ -7,6 +7,15 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+## [v0.4.2] - 2026-12-27
+
+- Added mail verification code extraction from configured email sources.
+- Added an opt-in `Win+V` clipboard popup near the pointer that restores focus before pasting and samples the clipboard sequence after closing to avoid false copy failures.
+- Added an optional in-memory Shelf with copy-only OLE drag and drop, off-thread file preview resolution, and preservation of pre-Shelf layouts when loading legacy settings.
+- Added an animated volume overlay for `Shift` + wheel adjustments in folded and expanded views while blocking underlying card actions.
+- Hardened configuration reload and startup behavior: explicit reloads validate the full file before replacing live state (preserving current settings and memory on missing, empty, or invalid files), hotkey registrations are staged before replacing working bindings, and autostart registry updates restore the previous value if saving fails.
+- Improved lyrics, quota, dock, and rendering reliability: Windows automatic proxy support for lyrics and updater (`WinHTTP` handle unification), metadata identity and worker backoff fixes, independent quota refresh publishing, DPI-aware dock restoration and taskbar island opening direction, stale media discarding in SMTC, and Clippy/draw-pass refactoring.
+
 ## [v0.4.1] - 2026-12-14
 
 - Added three card surface materials (`Flat`, `Glass` with specular top rim, and `Luminous` diagonal sheen), decoupled background opacity from foreground text and icons, and introduced the `Taskbar` theme that follows Windows taskbar light/dark and accent colors in real time.
