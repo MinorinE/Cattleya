@@ -326,6 +326,7 @@ mod tests {
         u.set(EnableLyrics, "true".into());
         u.set(EnableTodo, "true".into());
         u.set(EnableClipboard, "true".into());
+        u.set(ClipboardWinV, "true".into());
         u.set(ClipboardLimit, "63".into());
         assert!(u.preview_candidate(&saved, 96).is_none());
         u.set(KaraokeLyrics, "true".into());
@@ -340,7 +341,7 @@ mod tests {
         u.set(EnableClipboard, "false".into());
         assert!(u.invalid(96).is_none());
         let restored = u.reset_to_saved();
-        assert!(restored.enable_todo && u.dirty() == 0);
+        assert!(restored.enable_todo && restored.clipboard_win_v && u.dirty() == 0);
     }
 
     #[test]

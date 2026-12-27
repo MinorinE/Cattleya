@@ -175,7 +175,7 @@ impl Ui {
         let mut tallest = 0_f32;
         let mut rows = Vec::new();
         for &row in ROWS.iter().filter(|row| row.page == page) {
-            let full = matches!(row.key, Key::NeteaseCdpPort | Key::EnableLyrics | Key::KaraokeLyrics | Key::EnableQuota
+            let full = matches!(row.key, Key::ClipboardWinV | Key::NeteaseCdpPort | Key::EnableLyrics | Key::KaraokeLyrics | Key::EnableQuota
                 | Key::EnableNotifications | Key::NotificationsWpnDb | Key::NotificationsShowBody)
                 || !matches!(row.kind, Switch | Number);
             if full && column > 0 {
@@ -447,7 +447,9 @@ mod tests {
         u.mark_saved(u.draft.clone());
         assert!(u.keyboard_targets().contains(&Hit::QuotaRefresh));
         assert!(!u.keyboard_targets().contains(&Hit::Field(Key::ClipboardLimit)));
+        assert!(!u.keyboard_targets().contains(&Hit::Field(Key::ClipboardWinV)));
         u.set(Key::EnableClipboard, "true".into());
+        assert!(u.keyboard_targets().contains(&Hit::Field(Key::ClipboardWinV)));
         assert!(u.keyboard_targets().contains(&Hit::Field(Key::ClipboardLimit)));
     }
 }

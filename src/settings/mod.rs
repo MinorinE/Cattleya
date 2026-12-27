@@ -136,6 +136,8 @@ impl Key {
                 Some(false) => "当前歌曲仅有整句歌词，无法逐字高亮。",
                 None => "有逐字时间时高亮，否则显示整句。",
             }),
+            ClipboardWinV => Some("开启后用 Win+V 在鼠标旁打开剪贴板，关闭后由 Windows 处理。"),
+            HotkeyClipboard => Some("此快捷键打开主卡。使用 Win+V 请开启上方的鼠标旁弹出开关。"),
             ClipboardLimit => Some("记录新复制的文本和图片。置顶不占条数，图片含置顶最多 5 张。关闭或退出即清空。"),
             Alpha if c.bg_alpha == 0 => Some("背景透明，文字带轻阴影，高光和描边保留。"),
             _ => None,

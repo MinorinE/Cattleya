@@ -79,11 +79,16 @@ enum Shortcut { Toggle, PlayPause, Open(ActiveModule) }
 type HotkeyBinding = Option<(Shortcut, u32)>;
 // Up to four existing chords plus four new chords staged before Apply commits.
 const HOTKEY_SLOTS: usize = 8;
+const WIN_V_CHORD: u32 = ((b'V' as u32) << 16) | MOD_WIN.0;
 
 thread_local! {
     // Store only successful registrations, including the chord for queued WM_HOTKEYs.
     static REGISTERED: Cell<[HotkeyBinding; HOTKEY_SLOTS]> = const { Cell::new([None; HOTKEY_SLOTS]) };
     static HIDDEN_BY_TOGGLE: Cell<bool> = const { Cell::new(false) };
+}
+
+fn win_v_requested(config: Option<&config::Config>) -> bool {
+    config.is_some_and(|c| c.enable_clipboard && c.clipboard_win_v)
 }
 
 fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
@@ -104,6 +109,7 @@ fn global_chord(spec: &str) -> Option<(HOT_KEY_MODIFIERS, u32)> {
 fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[HotkeyBinding; 4]> {
     let mut requested = [None; 4];
     let Some(c) = config else { return Ok(requested); };
+    let win_v = win_v_requested(Some(c));
     let bindings = [
         (Shortcut::Toggle, "Toggle", &c.hotkey_toggle),
         (Shortcut::PlayPause, "Play-Pause", &c.hotkey_play_pause),
@@ -117,6 +123,19 @@ fn requested_hotkeys(config: Option<&config::Config>, startup: bool) -> Result<[
             return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG, format!("{name}: invalid shortcut {spec}")));
         };
         let chord = (key << 16) | flags.0;
+        // Never try to register the system clipboard chord when the user
+        // turns takeover off, including with Win+V in the legacy text field.
+        if chord == WIN_V_CHORD && matches!(action, Shortcut::Open(ActiveModule::Clipboard)) {
+            continue;
+        }
+        if win_v && chord == WIN_V_CHORD {
+            if startup {
+                log(format_args!("WARN {name}: shortcut conflicts with Win+V"));
+                continue;
+            }
+            return Err(Error::new(windows::Win32::Foundation::E_INVALIDARG,
+                format!("{name}: shortcut {spec} conflicts with Win+V")));
+        }
         if seen.contains(&Some(chord)) {
             if startup {
                 log(format_args!("WARN {name}: duplicate shortcut"));
@@ -137,6 +156,7 @@ pub(crate) struct HotkeyChange {
     hwnd: HWND,
     next: [HotkeyBinding; HOTKEY_SLOTS],
     added: u8,
+    win_v: crate::clipboard::win_v::Change,
 }
 
 impl HotkeyChange {
@@ -148,6 +168,7 @@ impl HotkeyChange {
                 warn("unregister old hotkey", UnregisterHotKey(self.hwnd, id as i32));
             }
         }
+        self.win_v.commit();
         let has_toggle = self.next.iter().flatten().any(|(action, _)| matches!(action, Shortcut::Toggle));
         if !has_toggle && HIDDEN_BY_TOGGLE.replace(false) {
             warn("restore card", sync_fullscreen(self.hwnd));
@@ -167,7 +188,12 @@ impl Drop for HotkeyChange {
 
 pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>, startup: bool) -> Result<HotkeyChange> {
     let old = REGISTERED.get();
-    let mut change = HotkeyChange { hwnd, next: [None; HOTKEY_SLOTS], added: 0 };
+    let mut change = HotkeyChange {
+        hwnd,
+        next: [None; HOTKEY_SLOTS],
+        added: 0,
+        win_v: crate::clipboard::win_v::Change::noop(),
+    };
     for (action, chord) in requested_hotkeys(config, startup)?.into_iter().flatten() {
         // Keep previously registered chords reserved, even when two actions swap.
         if let Some(id) = old.iter().position(|v| v.is_some_and(|(_, key)| key == chord)) {
@@ -189,6 +215,7 @@ pub(crate) unsafe fn prepare_hotkeys(hwnd: HWND, config: Option<&config::Config>
             change.next[id] = Some((action, chord));
         }
     }
+    change.win_v = crate::clipboard::win_v::prepare(hwnd, win_v_requested(config), startup)?;
     Ok(change)
 }
 
@@ -268,6 +295,9 @@ pub(crate) unsafe fn send_hotkey(spec: &str) -> bool {
     }
     hotkey.dispatch(|events| SendInput(events, std::mem::size_of::<INPUT>() as i32) as usize)
 }
+
+#[cfg(test)]
+mod win_v_tests;
 
 #[cfg(test)]
 mod hotkey_tests {

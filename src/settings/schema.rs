@@ -157,7 +157,7 @@ impl Key {
             Distance => !c.edge_snap_enabled,
             DurationSec => !c.peek_on_track_change,
             LyricsInIsland | LyricsTranslation | KaraokeLyrics => !c.enable_lyrics,
-            ClipboardLimit => !c.enable_clipboard,
+            ClipboardWinV | ClipboardLimit => !c.enable_clipboard,
             NotificationsWpnDb | NotificationsShowBody => !c.enable_notifications,
             Fallback => c.preferred_app.is_none(),
             Bg | TitleColor | ArtistColor | Accent => matches!(c.theme, Theme::Ambient | Theme::Taskbar),
@@ -177,14 +177,14 @@ mod tests {
 
     #[test]
     fn inventory_dim_rules_and_field_copy_agree() {
-        assert_eq!(ROWS.len(), 63);
+        assert_eq!(ROWS.len(), 64);
         for r in ROWS { assert_eq!(r.key.row().key, r.key); }
         let mut draft = Config::default();
         let mut saved = draft.clone();
         assert!(NotificationsShowBody.dim(&draft) && LyricsInIsland.dim(&draft) && ClipboardLimit.dim(&draft));
         for (k, v) in [(ResetToMusic, "true"), (EnableNotifications, "true"),
             (NotificationsWpnDb, "true"), (EnableLyrics, "true"),
-            (EnableShelf, "false"), (EnableClipboard, "true"), (ClipboardLimit, "73"), (NeteaseCdpPort, "9223"),
+            (EnableShelf, "false"), (EnableClipboard, "true"), (ClipboardWinV, "true"), (ClipboardLimit, "73"), (NeteaseCdpPort, "9223"),
             (CjkFamily, "Noto Serif SC"), (FavoriteHotkey, "Ctrl+Shift+F9")] {
             assert!(k.assign(&mut draft, v).is_ok());
             copy_field(&mut saved, &draft, k);

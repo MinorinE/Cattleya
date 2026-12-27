@@ -527,13 +527,17 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             }
             return DefWindowProcW(hwnd, message, wparam, lparam);
         }
+        clipboard::win_v::WM_TOGGLE => {
+            warn("Win+V", clipboard::popup::toggle());
+            return LRESULT(0);
+        }
         WM_CLIPBOARDUPDATE => {
-            if CONFIG.with(|slot| slot.borrow().enable_clipboard)
-                && CLIPBOARD.with(ClipboardStore::on_update)
-                && MODULE.get() == ActiveModule::Clipboard
-            {
-                interaction::list_changed(false);
-                if MORPH.get() > 0.0 { warn("clipboard history", redraw(hwnd)); }
+            if CONFIG.with(|slot| slot.borrow().enable_clipboard) && CLIPBOARD.with(ClipboardStore::on_update) {
+                clipboard::popup::refresh();
+                if MODULE.get() == ActiveModule::Clipboard {
+                    interaction::list_changed(false);
+                    if MORPH.get() > 0.0 { warn("clipboard history", redraw(hwnd)); }
+                }
             }
             return LRESULT(0);
         }
@@ -572,6 +576,8 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
             return LRESULT(0);
         }
         WM_WTSSESSION_CHANGE => {
+            clipboard::win_v::reset_press();
+            clipboard::popup::dismiss();
             if frame::dismiss_notification() { warn("notification session", redraw(hwnd)); }
             return LRESULT(0);
         }
@@ -680,6 +686,7 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
         WM_CLOSE => (),
         WM_DESTROY => {
             warn("remove hotkeys", desktop::sync_hotkeys(hwnd, None));
+            clipboard::popup::shutdown();
             stop_notifications();
             inline_edit::shutdown();
             stop_lyrics();

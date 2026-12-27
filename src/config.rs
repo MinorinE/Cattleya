@@ -233,7 +233,7 @@ macro_rules! config_fields {
         "\n# 频谱与进度条开关\n"
         spectrum_enabled: bool = true, value => (Spectrum, "显示频谱", 2, Switch, 15);
         "# 频谱样式 / Spectrum（spectrum_style: bars | mirror | dots | curve）\n"
-        spectrum_style: SpectrumStyle = SpectrumStyle::Bars, choice => (SpectrumLook, "频谱样式 / Spectrum", 2, Segments, 55);
+        spectrum_style: SpectrumStyle = SpectrumStyle::Bars, choice => (SpectrumLook, "频谱样式 / Spectrum", 2, Segments, 58);
         progress_enabled: bool = true, value => (Progress, "显示进度条", 2, Switch, 16);
         fps_mode: FpsMode = FpsMode::Adaptive, choice => (Fps, "帧率档位", 2, Segments, 21);
 
@@ -256,7 +256,7 @@ macro_rules! config_fields {
         island_offset_x: i32 = 12, value => (OffsetX, "灵动岛偏移 X", 5, Number, 44);
         island_offset_y: i32 = 6, value => (OffsetY, "灵动岛偏移 Y", 5, Number, 45);
         peek_on_track_change: bool = true, value => (Peek, "切歌自动弹出", 2, Switch, 13);
-        reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 53);
+        reset_to_music: bool = false, value => (ResetToMusic, "收起后回到音乐", 2, Switch, 55);
         peek_duration_sec: f32 = 1.7, (range, MIN_PEEK_DURATION_SEC, MAX_PEEK_DURATION_SEC)
             => (DurationSec, "停留时长", 2, Slider($crate::config::MIN_PEEK_DURATION_SEC * 1000.,
                 $crate::config::MAX_PEEK_DURATION_SEC * 1000., 100.), 14);
@@ -277,32 +277,34 @@ macro_rules! config_fields {
         "\n# 工具抽屉（剪贴板历史只保存在内存中，保留条数 10 至 100）\n"
         enable_todo: bool = false, value => (EnableTodo, "待办清单", 2, Switch, 22);
         "# 暂存架 / Shelf：仅在内存中保留最近 30 条文件路径或文本\n"
-        enable_shelf: bool = true, value => (EnableShelf, "暂存架 / Shelf", 2, Switch, 62);
+        enable_shelf: bool = true, value => (EnableShelf, "暂存架 / Shelf", 2, Switch, 63);
         enable_clipboard: bool = false, value => (EnableClipboard, "剪贴板历史", 2, Switch, 23);
+        "# Win+V 仅在剪贴板历史启用时接管，关闭后恢复系统快捷键。\n"
+        clipboard_win_v: bool = false, value => (ClipboardWinV, "Win+V 鼠标旁弹出", 2, Switch, 24);
         clipboard_limit: u32 = 30, (limit, MIN_CLIPBOARD_LIMIT, MAX_CLIPBOARD_LIMIT)
-            => (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.), 24);
+            => (ClipboardLimit, "剪贴板保留条数", 2, Slider(MIN_CLIPBOARD_LIMIT as f32, MAX_CLIPBOARD_LIMIT as f32, 1.), 25);
 
         "\n# Agent 额度：在设置页启用数据源，仅主动进入或手动刷新时查询\n"
-        enable_quota: bool = false, value => (EnableQuota, "Agent 额度", 2, Switch, 25);
+        enable_quota: bool = false, value => (EnableQuota, "Agent 额度", 2, Switch, 26);
 
         "\n# 任务栏闪烁和本机 --notify 提醒。仅保留 30 条内存历史；详情含窗口标题或推送正文。\n"
-        enable_notifications: bool = false, value => (EnableNotifications, "闪烁与本机提醒", 2, Switch, 26);
+        enable_notifications: bool = false, value => (EnableNotifications, "闪烁与本机提醒", 2, Switch, 27);
 
         "# 读取当前账户新入库的 Windows 通知（实验，需同时打开提醒）；关闭详情不读取正文。\n"
-        notifications_wpn_db: bool = false, value => (NotificationsWpnDb, "读取 Windows 通知库（实验）", 2, Switch, 27);
-        notifications_show_body: bool = false, value => (NotificationsShowBody, "显示提醒详情", 2, Switch, 28);
+        notifications_wpn_db: bool = false, value => (NotificationsWpnDb, "读取 Windows 通知库（实验）", 2, Switch, 28);
+        notifications_show_body: bool = false, value => (NotificationsShowBody, "显示提醒详情", 2, Switch, 29);
 
         "\n# 同步歌词（优先用歌曲 ID 查询 AMLL 和网易云，回退至 LRCLIB）\n"
-        enable_lyrics: bool = false, value => (EnableLyrics, "同步歌词", 2, Switch, 29);
-        lyrics_in_island: bool = true, value => (LyricsInIsland, "灵动岛歌词", 2, Switch, 30);
-        lyrics_translation: bool = true, value => (LyricsTranslation, "歌词译文", 2, Switch, 31);
-        karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 52);
+        enable_lyrics: bool = false, value => (EnableLyrics, "同步歌词", 2, Switch, 30);
+        lyrics_in_island: bool = true, value => (LyricsInIsland, "灵动岛歌词", 2, Switch, 31);
+        lyrics_translation: bool = true, value => (LyricsTranslation, "歌词译文", 2, Switch, 52);
+        karaoke_lyrics: bool = false, value => (KaraokeLyrics, "逐字高亮歌词", 2, Switch, 53);
 
         "\n# 全局快捷键 / Global hotkeys (Ctrl/Alt/Shift/Win + A-Z/0-9/F1-F12/Space, e.g. Alt+Shift+C). 留空禁用 / Blank disables.\n"
-        hotkey_toggle: String = String::new(), hotkey => (HotkeyToggle, "主卡键 / Toggle", 2, Text, 58);
-        hotkey_play_pause: String = String::new(), hotkey => (HotkeyPlayPause, "播放键 / Play-Pause", 2, Text, 59);
-        hotkey_todo: String = String::new(), hotkey => (HotkeyTodo, "待办键 / Todo", 2, Text, 60);
-        hotkey_clipboard: String = String::new(), hotkey => (HotkeyClipboard, "剪贴板键 / Clips", 2, Text, 61);
+        hotkey_toggle: String = String::new(), hotkey => (HotkeyToggle, "主卡键 / Toggle", 2, Text, 59);
+        hotkey_play_pause: String = String::new(), hotkey => (HotkeyPlayPause, "播放键 / Play-Pause", 2, Text, 60);
+        hotkey_todo: String = String::new(), hotkey => (HotkeyTodo, "待办键 / Todo", 2, Text, 61);
+        hotkey_clipboard: String = String::new(), hotkey => (HotkeyClipboard, "剪贴板主卡快捷键", 2, Text, 62);
 
         "\n# 设置窗界面状态（坐标留空表示居中）\n"
         settings_w: i32 = 760, (limit, MIN_SETTINGS_WIDTH, 3840);
@@ -485,6 +487,7 @@ impl Config {
     pub(crate) fn copy_modules_from(&mut self, other: &Self) {
         self.enable_todo = other.enable_todo;
         self.enable_clipboard = other.enable_clipboard;
+        self.clipboard_win_v = other.clipboard_win_v;
         self.enable_shelf = other.enable_shelf;
         self.clipboard_limit = other.clipboard_limit;
         self.enable_quota = other.enable_quota;
@@ -550,13 +553,32 @@ impl Config {
     }
 
     pub fn load() -> Self {
-        Self::reload().unwrap_or_else(|err| {
+        Self::load_at_startup().unwrap_or_else(|err| {
             crate::log(format_args!("WARN config.ini: {err}; using defaults"));
             Self::default()
         })
     }
 
+    // An explicit reload must never turn a missing or broken file into a
+    // request to disable history and discard the user's in-memory entries.
     pub(crate) fn reload() -> io::Result<Self> {
+        let text = fs::read_to_string(app_data_dir()?.join("config.ini"))?;
+        Self::validated_reload(&text)
+    }
+
+    fn validated_reload(text: &str) -> io::Result<Self> {
+        if !text.trim_start_matches('\u{feff}').lines().map(str::trim)
+            .any(|s| !s.is_empty() && !s.starts_with(['#', ';'])) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "配置文件为空"));
+        }
+        let mut error = None;
+        let (config, _) = Self::parse(text, |warning| {
+            error.get_or_insert_with(|| io::Error::new(io::ErrorKind::InvalidData, warning.to_string()));
+        });
+        error.map_or(Ok(config), Err)
+    }
+
+    fn load_at_startup() -> io::Result<Self> {
         let (_, text) = config_text()?;
         let (config, legacy_portrait) = Self::parse(&text, crate::log);
         if legacy_portrait {
@@ -723,7 +745,9 @@ mod tests {
             c.enable_shelf = false;
             assert!(!c.toolbox_enabled());
             c.enable_todo = true;
+            assert!(!c.clipboard_win_v);
             c.enable_clipboard = true;
+            c.clipboard_win_v = true;
             c.clipboard_limit = 53;
             c.enable_quota = true;
             c.enable_notifications = true;
@@ -771,6 +795,17 @@ mod tests {
     }
 
     #[test]
+    fn explicit_reload_rejects_a_broken_clipboard_draft_before_applying() {
+        for text in ["", "\u{feff}\r\n# empty\n; comment", "enable_clipboard=true\nclipboard_win_v=maybe",
+            "enable_clipboard=false\nclipboard_limit=invalid", "clipboard_win_v=true\nnot a field"] {
+            assert!(Config::validated_reload(text).is_err());
+        }
+        let saved = Config::validated_reload("enable_clipboard=true\nclipboard_win_v=true").unwrap();
+        assert!(saved.enable_clipboard && saved.clipboard_win_v);
+        assert!(!Config::validated_reload("enable_clipboard=true").unwrap().clipboard_win_v);
+    }
+
+    #[test]
     fn global_hotkeys_default_off_and_round_trip_independently() {
         let legacy = "favorite_hotkey=Ctrl+Alt+L\r\n";
         let old = Config::parse(legacy, |w| panic!("{w}")).0;
@@ -810,7 +845,7 @@ mod tests {
             .collect::<std::collections::BTreeSet<_>>();
         let defaults = Config::default();
         assert!(Config::parse(&template, |w| panic!("{w}")).0 == defaults);
-        assert_eq!(keys(&template).len(), 69);
+        assert_eq!(keys(&template).len(), 70);
         assert!(!defaults.reset_to_music);
         assert_eq!(keys(&template), keys(&defaults.serialize("")));
         let saved = Config { reset_to_music: true, settings_w: 1200, settings_h: 910, settings_advanced: true,

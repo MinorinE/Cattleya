@@ -1,5 +1,8 @@
 //! Opt-in, in-memory clipboard history on the window thread.
 mod image;
+mod panel;
+pub(crate) mod popup;
+pub(crate) mod win_v;
 
 use image::{ClipImage, Dib};
 
@@ -112,24 +115,25 @@ impl Clipboard {
     }
 
     pub(crate) fn copy(state: &RefCell<Self>, index: usize) -> bool {
+        Self::copy_sequence(state, index).is_some()
+    }
+
+    // The popup must verify the sequence of this exact write after focus is
+    // restored. Sampling the sequence later could identify a different copy.
+    fn copy_sequence(state: &RefCell<Self>, index: usize) -> Option<u32> {
         let (hwnd, seen, payload) = {
             let history = state.borrow();
-            let Some(hwnd) = history.active() else { return false };
-            let Some(entry) = history.items().get(index) else { return false };
-            (hwnd, history.last_seen, entry.payload.clone())
+            (history.active()?, history.last_seen, history.items().get(index)?.payload.clone())
         };
         let (format, bytes) = match payload {
             Payload::Text(text) => (CF_UNICODETEXT, text.encode_utf16().chain([0])
                 .flat_map(u16::to_le_bytes).collect()),
-            Payload::Image(image) => {
-                let Ok(dib) = image.to_dib() else { return false };
-                (CF_DIB, dib)
-            }
+            Payload::Image(image) => (CF_DIB, image.to_dib().ok()?),
         };
-        let Some(sequence) = write_clipboard(hwnd, format, &bytes) else { return false };
-        if unsafe { GetClipboardSequenceNumber() } != sequence { return false; }
+        let sequence = write_clipboard(hwnd, format, &bytes)?;
+        if unsafe { GetClipboardSequenceNumber() } != sequence { return None; }
         let history = state.borrow();
-        history.active() == Some(hwnd) && history.last_seen == seen
+        (history.active() == Some(hwnd) && history.last_seen == seen).then_some(sequence)
     }
 
     // Most writes are uniquely owned. Copy only if Win32 re-enters while
@@ -315,11 +319,29 @@ fn decode_text(words: impl IntoIterator<Item = u16>) -> Option<String> {
 pub(crate) fn write_clipboard(hwnd: HWND, format: u32, bytes: &[u8]) -> Option<u32> {
     // Allocate and fill first: an allocation/lock failure must not empty the clipboard.
     let owned = Allocation::copy(bytes)?;
-    let _open = Open::acquire(hwnd)?;
-    if !unsafe { EmptyClipboard() }.as_bool() { return None; }
-    if unsafe { SetClipboardData(format, owned.0) }.is_invalid() { return None; }
-    forget(owned); // Only a successful SetClipboardData transfers the HGLOBAL.
-    Some(unsafe { GetClipboardSequenceNumber() })
+    complete_write(
+        || Open::acquire(hwnd),
+        || {
+            if !unsafe { EmptyClipboard() }.as_bool() { return false; }
+            if unsafe { SetClipboardData(format, owned.0) }.is_invalid() { return false; }
+            forget(owned); // Only a successful SetClipboardData transfers the HGLOBAL.
+            true
+        },
+        || unsafe { GetClipboardSequenceNumber() },
+    )
+}
+
+// Windows can advance the clipboard sequence when CloseClipboard runs, not
+// inside SetClipboardData. Drop the open guard before sampling the sequence.
+fn complete_write<G>(
+    open: impl FnOnce() -> Option<G>,
+    write: impl FnOnce() -> bool,
+    sequence: impl FnOnce() -> u32,
+) -> Option<u32> {
+    let guard = open()?;
+    if !write() { return None; }
+    drop(guard);
+    Some(sequence())
 }
 
 #[cfg(test)]
@@ -497,6 +519,28 @@ mod tests {
         assert_eq!(texts(&h), ["a"]);
         assert!(h.remove(0));
         assert!(h.items().is_empty());
+    }
+
+    #[test]
+    fn write_sequence_is_read_after_closing_the_clipboard() {
+        use std::cell::Cell;
+        use std::rc::Rc;
+        struct CloseGuard(Rc<Cell<u32>>);
+        impl Drop for CloseGuard {
+            fn drop(&mut self) { self.0.set(self.0.get() + 1); }
+        }
+        let sequence = Rc::new(Cell::new(10));
+        let returned = complete_write(
+            || Some(CloseGuard(sequence.clone())),
+            || { sequence.set(sequence.get() + 1); true },
+            || sequence.get(),
+        );
+        // 10 -> SetClipboardData 11 -> CloseClipboard 12.
+        assert_eq!(returned, Some(12));
+        assert_eq!(sequence.get(), 12);
+        let failed = complete_write(|| Some(CloseGuard(sequence.clone())), || false, || 999);
+        assert_eq!(failed, None);
+        assert_eq!(sequence.get(), 13);
     }
 
     #[test]

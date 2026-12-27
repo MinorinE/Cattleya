@@ -219,6 +219,12 @@ pub(super) unsafe fn apply_modules(hwnd: HWND, c: &config::Config) -> Result<()>
         if c.enable_lyrics { sync_lyrics(hwnd); } else { stop_lyrics(); }
     }
     let listening = CLIPBOARD.with(|slot| slot.borrow_mut().configure(hwnd, c.enable_clipboard, c.clipboard_limit));
+    if listening.is_err() || !c.enable_clipboard || !c.clipboard_win_v {
+        crate::clipboard::win_v::stop();
+        crate::clipboard::popup::dismiss();
+    } else {
+        crate::clipboard::popup::refresh();
+    }
     if !c.enable_todo {
         if let Some(mut store) = TODOS.take() { store.clear_and_shrink(); }
     }
