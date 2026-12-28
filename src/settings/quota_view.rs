@@ -25,9 +25,9 @@ impl Ui {
         let mut toggles = [Box2::default(); SOURCES.len()];
         let mut dividers = Vec::with_capacity(SOURCES.len());
         let mut add = |a, r| targets.push((Hit::Quota(a), r));
-        for i in 0..SOURCES.len() {
+        for (i, toggle) in toggles.iter_mut().enumerate() {
             let pill = area(right - 34., y + 6., 28., 14.);
-            toggles[i] = pill;
+            *toggle = pill;
             add(Enable(i), layout::switch_hit_rect(area(h.x, y, width, 46.), pill, None));
             dividers.push(y + 52.);
             y += 58.;
