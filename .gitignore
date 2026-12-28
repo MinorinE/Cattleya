@@ -6,6 +6,9 @@
 *.exp
 *.obj
 
+# ── Local agent instructions ────────────────────────────────────
+/AGENTS.md
+
 # ── Local runtime artifacts ──────────────────────────────────────
 /config.ini
 /config.*.ini.bak
