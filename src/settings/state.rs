@@ -5,14 +5,14 @@ use crate::smtc::MediaSnapshot;
 // The sample is display-only. Never publish it to SMTC, transport, audio or the tray.
 pub(crate) fn media_for_card(live: Option<&MediaSnapshot>, editing: bool) -> Option<&MediaSnapshot> {
     if !editing || live.is_some_and(|m| !m.title.trim().is_empty() || !m.artist.trim().is_empty()
-        || !m.album.trim().is_empty() || !m.cover_bytes.is_empty() || m.timeline.is_some()) {
+        || !m.album.trim().is_empty() || m.thumbnail.len != 0 || m.timeline.is_some()) {
         return live;
     }
     static SAMPLE: std::sync::OnceLock<MediaSnapshot> = std::sync::OnceLock::new();
     Some(SAMPLE.get_or_init(|| MediaSnapshot {
         track_id: 0, ncm_id: None, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "Paused",
         title: "示例曲目".into(), artist: "示例歌手".into(), album: String::new(),
-        cover_bytes: [].as_slice().into(), cover_hash: 0,
+        thumbnail: Default::default(), cover_hash: 0,
     }))
 }
 

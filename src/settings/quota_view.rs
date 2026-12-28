@@ -7,6 +7,9 @@ use crate::quota::SOURCES;
 pub(super) struct Layout {
     pub(super) targets: Vec<(Hit, Box2)>,
     pub(super) bottom: f32,
+    card: Box2,
+    toggles: [Box2; SOURCES.len()],
+    dividers: Vec<f32>,
     status: Box2,
 }
 
@@ -14,36 +17,43 @@ impl Ui {
     pub(super) fn quota_layout(&self) -> Layout {
         use Action::*;
         let h = self.page_heading();
-        let mut y = h.y + h.h + 10.;
         let width = h.w.min(770.);
         let right = h.x + width;
+        let card_top = h.y + h.h + 8.;
+        let mut y = card_top + 10.;
         let mut targets = Vec::new();
+        let mut toggles = [Box2::default(); SOURCES.len()];
+        let mut dividers = Vec::with_capacity(SOURCES.len());
         let mut add = |a, r| targets.push((Hit::Quota(a), r));
         for i in 0..SOURCES.len() {
-            add(Enable(i), area(right - 34., y + 6., 28., 14.));
-            y += 60.;
+            let pill = area(right - 34., y + 6., 28., 14.);
+            toggles[i] = pill;
+            add(Enable(i), layout::switch_hit_rect(area(h.x, y, width, 46.), pill, None));
+            dividers.push(y + 52.);
+            y += 58.;
         }
-        add(Input, area(h.x, y, width - 88., 30.));
-        add(Clear, area(right - 80., y, 80., 30.));
+        let input_y = y + 2.;
+        add(Input, area(h.x, input_y, width - 88., 30.));
+        add(Clear, area(right - 80., input_y, 80., 30.));
+        let card_bottom = input_y + 30. + 12.;
+        let card = area(h.x - 12., card_top, width + 24., card_bottom - card_top);
         let fy = self.bounds.h - FOOTER_HEIGHT + 12.;
-        add(Save, area(self.bounds.w - 142., fy, 118., 32.));
-        Layout { targets, bottom: y + 32., status: area(20., fy, self.bounds.w - 184., 32.) }
+        add(Save, area(self.bounds.w - 138., fy, 118., 32.));
+        Layout {
+            targets,
+            bottom: card_bottom,
+            card,
+            toggles,
+            dividers,
+            status: area(16., fy, (self.bounds.w - 166.).max(80.), 32.),
+        }
     }
 
     pub(super) fn reveal_quota(&mut self, action: Action) -> Option<Box2> {
         let (_, r) = self.quota_layout().targets.into_iter().find(|(id, _)| *id == Hit::Quota(action))?;
         if action.footer() { return Some(r); }
-        let view = self.viewport();
-        let previous = self.scroll;
-        let delta = if r.y < view.y + 6. {
-            r.y - view.y - 6.
-        } else {
-            (r.y + r.h + 6. - view.y - view.h).max(0.)
-        };
-        self.scroll = (previous + delta).clamp(0., self.scroll_limit());
-        self.scroll_goal = self.scroll;
-        self.springs.remove(&Motion::Scroll);
-        Some(r.offset(0., previous - self.scroll))
+        let shift = self.reveal_span(r.y, r.y + r.h, 6.);
+        Some(r.offset(0., shift))
     }
 }
 
@@ -52,11 +62,26 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
     let form = u.quota_layout();
     let h = u.page_heading();
     if footer {
-        g.text(surf, form.status, u.quota.notice, 1, LEFT, PALETTE.label, 1.);
+        if !u.quota.notice.is_empty() && form.status.w > 24. {
+            let dot = area(form.status.x, form.status.y + 13., 6., 6.);
+            g.fill(surf, dot, 3., PALETTE.label, 1.);
+            g.text(
+                surf,
+                area(form.status.x + 12., form.status.y, (form.status.w - 12.).max(40.), form.status.h),
+                u.quota.notice,
+                1,
+                LEFT,
+                PALETTE.label,
+                1.,
+            );
+        }
     } else {
-        let card = area(h.x - 12., h.y + h.h + 2., h.w.min(770.) + 24., form.bottom - h.y - h.h + 8.);
-        g.fill(surf, card, 12., PALETTE.card, 1.);
-        g.stroke(surf, card, 12., PALETTE.line, 1.);
+        g.fill(surf, form.card, 12., PALETTE.card, 1.);
+        g.stroke(surf, form.card, 12., PALETTE.line, 0.9);
+        let hairline = 1. / g.s;
+        for dy in &form.dividers {
+            g.fill(surf, area(h.x, *dy, h.w.min(770.), hairline), 0., PALETTE.line, 0.55);
+        }
     }
     for (id, r) in form.targets {
         let Hit::Quota(action) = id else { continue };
@@ -64,10 +89,11 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
         match action {
             Enable(i) => {
                 let enabled = u.quota.data.enabled[i];
-                widgets::toggle(g, surf, r, flag(enabled), effects(u, id));
-                let title = area(h.x, r.y - 6., r.x - h.x - 12., 26.);
+                let pill = form.toggles[i];
+                widgets::toggle(g, surf, pill, flag(enabled), effects(u, id));
+                let title = area(h.x, pill.y - 6., pill.x - h.x - 12., 26.);
                 g.text(surf, title, SOURCES[i], 0, LEFT, WHITE, 1.);
-                let status = area(h.x, r.y + 21., r.x - h.x + r.w, 21.);
+                let status = area(h.x, pill.y + 21., pill.x - h.x + pill.w, 21.);
                 g.text(surf, status, u.quota.source_hint(i), 1, LEFT, PALETTE.label, 1.);
             }
             Input => {

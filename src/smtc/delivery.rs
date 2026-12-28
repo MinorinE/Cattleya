@@ -20,6 +20,7 @@ pub(super) struct Inbox {
     reference: Option<TimelineSnapshot>,
     pending: Change,
     queued: bool,
+    pub(super) initial_delivered: bool,
 }
 
 pub(super) type Shared = Arc<Mutex<Inbox>>;
@@ -31,7 +32,7 @@ impl Inbox {
         };
         let Some(b) = next else { return Change::Track };
         if a.track_id != b.track_id || a.app != b.app || a.title != b.title || a.artist != b.artist
-            || a.album != b.album || a.cover_hash != b.cover_hash || a.cover_bytes.len() != b.cover_bytes.len() {
+            || a.album != b.album || a.cover_hash != b.cover_hash || a.thumbnail.len != b.thumbnail.len {
             return Change::Track;
         }
         if a.status != b.status || a.order != b.order || a.liked != b.liked { return Change::Playback; }
@@ -77,6 +78,7 @@ impl Inbox {
     pub(super) fn drain(&mut self) -> Change {
         // Release the wake reservation before calling any reentrant UI code.
         self.queued = false;
+        self.initial_delivered = true;
         std::mem::take(&mut self.pending)
     }
 }
@@ -84,7 +86,9 @@ impl Inbox {
 pub(super) fn wake(shared: &Shared, post: impl FnOnce() -> Result<bool>) -> Result<bool> {
     {
         let mut slot = shared.lock().unwrap_or_else(|e| e.into_inner());
-        if slot.queued || slot.pending == Change::None { return Ok(true); }
+        // An empty initial scan completes startup too. Subsequent empty
+        // scans must stay quiet and never manufacture a track change.
+        if slot.queued || (slot.initial_delivered && slot.pending == Change::None) { return Ok(true); }
         slot.queued = true;
     }
     let sent = post();
@@ -104,7 +108,7 @@ mod tests {
     fn song(now: Instant, pos: i64) -> MediaSnapshot {
         MediaSnapshot {
             track_id: 8, ncm_id: None, app: "player".into(), title: "synthetic".into(), artist: String::new(),
-            album: String::new(), status: "Playing", cover_hash: 0, cover_bytes: Arc::from([]),
+            album: String::new(), status: "Playing", cover_hash: 0, thumbnail: Default::default(),
             order: Default::default(), liked: None,
             timeline: Some(TimelineSnapshot { track_id: 8, start_ms: 0, end_ms: 200_000,
                 position_ms: pos, captured_at: now, frozen: false }),
@@ -141,6 +145,22 @@ mod tests {
         assert_eq!(inbox.drain(), Change::Track);
         inbox.publish(None, false);
         assert_eq!(inbox.drain(), Change::Track);
+    }
+
+    #[test]
+    fn initial_empty_scan_wakes_once_without_changing_the_track() -> Result<()> {
+        let shared = Shared::default();
+        assert!(wake(&shared, || Ok(true))?);
+        assert!(wake(&shared, || panic!("already queued"))?);
+        {
+            let mut inbox = shared.lock().unwrap();
+            assert!(inbox.queued && !inbox.initial_delivered);
+            assert_eq!(inbox.drain(), Change::None);
+            assert!(inbox.initial_delivered);
+            assert_eq!(inbox.generation, 0);
+        }
+        assert!(wake(&shared, || panic!("idle scan posted again"))?);
+        Ok(())
     }
 
     #[test]

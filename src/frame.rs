@@ -168,6 +168,11 @@ unsafe fn redraw_inner(hwnd: HWND) -> Result<()> {
                 Ok(pace) => *pace,
                 Err(_) => Pace::Idle,
             };
+            if pace == Pace::Idle && frame.is_ok() && !PAINT_AGAIN.get() && !interaction::pointer_busy()
+                && module == render::ActiveModule::Music && notice.is_none() && preview.is_none()
+                && renderer.volume.deadline.is_none() && HOVER.get().is_none() {
+                renderer.compact_idle_frame(config, media);
+            }
             let previous = PACE.replace(pace);
             if IsWindow(hwnd).as_bool() {
                 sync_window_timer(hwnd)?;
@@ -292,18 +297,30 @@ pub(crate) unsafe fn modal<T>(hwnd: HWND, run: impl FnOnce() -> T) -> T {
     result
 }
 
+unsafe fn is_dialog_message(msg: &MSG) -> bool {
+    settings::is_dialog_message(msg) || settings::is_welcome_message(msg)
+}
+
 pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>) -> Result<()> {
     let mut msg = MSG::default();
     let mut main_period = None;
     let mut main_deadline = Instant::now();
     let mut armed_for = None;
+    let mut starting = true;
     FALLBACK_TIMER.set(timer.is_none());
     loop {
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
             if msg.message == WM_QUIT { return Ok(()); }
-            if settings::is_dialog_message(&msg) { continue; }
+            if is_dialog_message(&msg) { continue; }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
+        }
+        // Run the existing one-shot startup trim only after the tray, first
+        // SMTC snapshot and cover animation have finished using their scratch
+        // pages. No timer, per-track trims or repeated evictions during playback.
+        if starting && PACE.get() != Pace::High && smtc::initial_scan_handled() {
+            starting = false;
+            crate::trim_memory();
         }
         sync_window_timer(hwnd)?;
         let interval = frame_interval(PACE.get());
@@ -356,7 +373,7 @@ pub(crate) unsafe fn dispatch_messages(hwnd: HWND, mut timer: Option<FrameTimer>
         match GetMessageW(&mut msg, None, 0, 0).0 {
             -1 => return Err(Error::from_win32()),
             0 => return Ok(()),
-            _ if !settings::is_dialog_message(&msg) => {
+            _ if !is_dialog_message(&msg) => {
                 let _ = TranslateMessage(&msg);
                 DispatchMessageW(&msg);
             }

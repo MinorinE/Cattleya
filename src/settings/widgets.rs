@@ -187,6 +187,89 @@ pub(super) fn effects(u: &mut Ui, id: Hit) -> (f32, f32, f32) {
         ),
     )
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) enum ButtonTone {
+    Primary,
+    Secondary,
+    Ghost,
+    Warn,
+    Danger,
+}
+
+pub(super) unsafe fn button_styled(
+    g: &mut Canvas,
+    surf: &mut Surface<'_>,
+    u: &mut Ui,
+    id: Hit,
+    r: Box2,
+    title: &str,
+    tone: ButtonTone,
+) {
+    let visual = effects(u, id);
+    paint_button(g, surf, r, title, tone, id == Hit::Close, visual);
+}
+
+pub(super) unsafe fn paint_button(
+    g: &mut Canvas,
+    surf: &mut Surface<'_>,
+    r: Box2,
+    title: &str,
+    tone: ButtonTone,
+    close: bool,
+    (h, p, f): (f32, f32, f32),
+) {
+    match tone {
+        ButtonTone::Primary => {
+            g.fill(surf, r, 8., PALETTE.focus, 0.92 + 0.08 * h - 0.08 * p);
+            g.stroke(surf, r.inset(-2.), 10., PALETTE.focus, 0.8 * f);
+            g.text(surf, r, title, 4, CENTER, WIN, 1.);
+        }
+        ButtonTone::Secondary => {
+            g.fill(surf, r, 8., PALETTE.card, 0.95);
+            g.fill(surf, r, 8., WHITE, 0.06 + 0.06 * h + 0.08 * p);
+            g.stroke(surf, r, 8., WHITE, 0.18 + 0.12 * h + 0.45 * f);
+            g.text(surf, r, title, 0, CENTER, WHITE, 0.96);
+        }
+        ButtonTone::Ghost => {
+            g.fill(
+                surf,
+                r,
+                8.,
+                WHITE,
+                (if close { 0. } else { 0.02 }) + 0.06 * h + 0.09 * p,
+            );
+            if !close || f > 0. {
+                g.stroke(
+                    surf,
+                    r,
+                    8.,
+                    WHITE,
+                    if close { 0.55 * f } else { 0.11 + 0.12 * h + 0.45 * f },
+                );
+            }
+            g.text(
+                surf,
+                r,
+                title,
+                if close { 5 } else { 0 },
+                CENTER,
+                if close { WHITE } else { PALETTE.label },
+                if close { 0.7 + 0.3 * h } else { 0.84 + 0.16 * h },
+            );
+        }
+        ButtonTone::Warn => {
+            g.fill(surf, r, 8., PALETTE.warn, 0.16 + 0.08 * h + 0.08 * p);
+            g.stroke(surf, r, 8., PALETTE.warn, 0.55 + 0.25 * h + 0.2 * f);
+            g.text(surf, r, title, 4, CENTER, PALETTE.warn, 1.);
+        }
+        ButtonTone::Danger => {
+            g.fill(surf, r, 8., PALETTE.err, 0.16 + 0.08 * h + 0.08 * p);
+            g.stroke(surf, r, 8., PALETTE.err, 0.55 + 0.25 * h + 0.2 * f);
+            g.text(surf, r, title, 4, CENTER, PALETTE.err, 1.);
+        }
+    }
+}
+
 pub(super) unsafe fn button(
     g: &mut Canvas,
     surf: &mut Surface<'_>,
@@ -196,44 +279,14 @@ pub(super) unsafe fn button(
     title: &str,
     primary: bool,
 ) {
-    let (h, p, f) = effects(u, id);
-    let secondary = id == Hit::Button(1);
-    let close = id == Hit::Close;
-    g.fill(
-        surf,
-        r,
-        8.,
-        WHITE,
-        if primary {
-            0.92 + 0.08 * h - 0.08 * p
-        } else {
-            (if secondary { 0.05 } else { 0. }) + 0.06 * h + 0.10 * p
-        },
-    );
-    if primary {
-        g.stroke(surf, r.inset(-2.), 10., PALETTE.focus, 0.8 * f);
-    } else if !close || f > 0. {
-        g.stroke(
-            surf,
-            r,
-            8.,
-            WHITE,
-            if close { 0.55 * f } else { 0.12 + 0.1 * h + 0.45 * f },
-        );
-    }
-    g.text(
-        surf,
-        r,
-        title,
-        if close { 5 } else { 0 },
-        CENTER,
-        if primary { WIN } else { WHITE },
-        if primary || secondary {
-            1.
-        } else {
-            0.62 + 0.38 * h
-        },
-    );
+    let tone = if primary {
+        ButtonTone::Primary
+    } else if id == Hit::Button(1) {
+        ButtonTone::Secondary
+    } else {
+        ButtonTone::Ghost
+    };
+    button_styled(g, surf, u, id, r, title, tone);
 }
 unsafe fn field_box(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, k: Key, id: Hit, r: Box2) {
     let (h, p, f) = effects(u, id);

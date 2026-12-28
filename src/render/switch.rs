@@ -47,6 +47,15 @@ impl Shape {
     }
 }
 
+// The layered window retains the published pixels. For a settled music card
+// we can reconstruct the old image on the rare configuration switch using
+// the same inputs and cached masks, without sampling the player a second time.
+pub(super) struct IdleFrame {
+    config: Config,
+    pose: super::CardPose,
+    media: Option<std::sync::Arc<crate::smtc::MediaSnapshot>>,
+}
+
 pub(super) struct Switch {
     start: Instant,
     from: Shape,
@@ -58,6 +67,38 @@ pub(super) struct Switch {
 impl Renderer {
     pub(crate) fn switching(&self) -> bool { self.switch.is_some() }
 
+    pub(crate) unsafe fn compact_idle_frame(&mut self, config: Config,
+        media: Option<std::sync::Arc<crate::smtc::MediaSnapshot>>) {
+        if self.switch.is_some() || self.volume.is_active() || self.cache.karaoke.time.is_some() { return; }
+        if let Some(card) = &self.presented {
+            let pose = card.pose;
+            if pose.module != super::ActiveModule::Music || pose.morph != 1.0 { return; }
+            self.idle_frame = Some(Box::new(IdleFrame { config, pose, media }));
+            self.dib = None;
+            self.cache.placeholder = None;
+            return;
+        }
+        // Folded docks may contain a badge outside the music snapshot. Keep
+        // their exact visible pixels, without the transparent expansion area.
+        let (Some(shape), Some(dib)) = (self.last_shape, &mut self.dib) else { return };
+        let r = shape.bounds;
+        let size = SIZE { cx: r.right - r.left, cy: r.bottom - r.top };
+        let stride = dib.size.cx as usize;
+        if r.left < 0 || r.top < 0 || r.right > dib.size.cx || r.bottom > dib.size.cy
+            || size.cx <= 0 || size.cy <= 0 || size.cx * size.cy * 2 > dib.size.cx * dib.size.cy {
+            return;
+        }
+        // Allocation failure just keeps the original usable canvas.
+        let Ok(mut compact) = Dib::new(size) else { return };
+        let src = dib.as_slice_mut().chunks_exact(stride).skip(r.top as usize);
+        for (to, from) in compact.as_slice_mut().chunks_exact_mut(size.cx as usize).zip(src) {
+            to.copy_from_slice(&from[r.left as usize..r.right as usize]);
+        }
+        self.dib = Some(compact);
+        self.cache.placeholder = None;
+        self.mini_stamp = None;
+    }
+
     pub(crate) unsafe fn begin_switch(&mut self, hwnd: HWND) -> Result<()> {
         // A second preview can arrive before the first frame. The unpainted
         // flight already owns the correct source; paint reads the latest target.
@@ -65,6 +106,17 @@ impl Renderer {
         let Some(last) = self.last_shape else { return Ok(()) };
         let mut win = RECT::default();
         GetWindowRect(hwnd, &mut win)?;
+        if let Some(idle) = self.idle_frame.take() {
+            let (cx, cy) = idle.pose.size;
+            let mut source = Dib::new_with_budget(SIZE { cx, cy }, super::MAX_CARD_DIB_BYTES)?;
+            let view = super::ModuleView { peek: idle.pose.peek, ..Default::default() };
+            let plan = CardManifest::prepare(&idle.config, idle.pose, view);
+            let fonts = self.fonts.as_ref().ok_or(windows::Win32::Foundation::E_FAIL)?;
+            let ctx = super::card::DrawCtx { c: &idle.config, tokens: &self.theme.tokens(),
+                fonts, write: &self.write, a: &self.animation };
+            self.cache.draw(&mut Surface::new(&mut source), ctx, idle.media.as_deref(), view, &plan)?;
+            self.dib = Some(source);
+        }
         // On interruption take the last *presented* composite, not the target
         // currently being painted behind it. No stack of transition images.
         let source = match self.switch.take() {
@@ -72,8 +124,14 @@ impl Renderer {
             None => self.dib.take(),
         };
         if let Some(source) = source {
+            let r = last.bounds;
+            // The compact DIB starts at (0,0); the on-screen shape still uses
+            // the window's original origin including all transparent margins.
+            let crop = if (r.right - r.left, r.bottom - r.top) == (source.size.cx, source.size.cy) {
+                RECT { right: source.size.cx, bottom: source.size.cy, ..Default::default() }
+            } else { r };
             self.switch = Some(Switch { start: Instant::now(), from: last.offset(win.left, win.top),
-                source, crop: last.bounds, canvas: None });
+                source, crop, canvas: None });
             self.mini_stamp = None;
             self.clear_static_cache();
         }
@@ -187,6 +245,36 @@ mod tests {
     }
 
     #[test]
+    fn idle_music_rebuilds_identical_switch_pixels_even_after_hit_map_invalidation() -> Result<()> {
+        use crate::render::{ActiveModule, ModuleView, Spring};
+        use windows::core::w;
+        use windows::Win32::Foundation::{E_FAIL, HINSTANCE};
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows::Win32::UI::WindowsAndMessaging::{CreateWindowExW, DestroyWindow, WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_POPUP};
+        unsafe {
+            let hwnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_LAYERED, w!("STATIC"), None, WS_POPUP,
+                -500, -500, 320, 200, None, None, HINSTANCE::from(GetModuleHandleW(None)?), None)?;
+            for deep in [false, true] {
+                let c = Config { dock_mode: DockMode::Floating, enable_shelf: true, ..Default::default() };
+                let mut r = Renderer::new(1.)?;
+                if deep { r.depth = Spring::fixed(1., Instant::now()); }
+                r.paint(hwnd, &c, 144, None, None, true, deep, ActiveModule::Music, ModuleView::default(), None, None)?;
+                let original = r.dib.as_mut().ok_or(E_FAIL)?.as_slice_mut().to_vec();
+                assert!(r.cache.placeholder.is_some());
+                r.compact_idle_frame(c, None);
+                assert!(r.dib.is_none() && r.cache.placeholder.is_none() && r.presented.is_some());
+                r.clear_static_cache();
+                r.begin_switch(hwnd)?;
+                let source = &mut r.switch.as_mut().ok_or(E_FAIL)?.source;
+                assert!(source.as_slice_mut() == original);
+                assert!(r.idle_frame.is_none());
+            }
+            DestroyWindow(hwnd)?;
+        }
+        Ok(())
+    }
+
+    #[test]
     fn layered_switch_retargets_from_the_actual_frame_then_returns_to_idle() -> Result<()> {
         use crate::render::{ActiveModule, ModuleView, Pace};
         use windows::core::w;
@@ -201,8 +289,18 @@ mod tests {
             let draw = |r: &mut Renderer, c: &Config| r.paint(hwnd, c, 96, None, None, false, false,
                 ActiveModule::Music, ModuleView::default(), None, None);
             assert!(draw(&mut r, &c)? == Pace::Idle);
+            let bounds = r.last_shape.ok_or(E_FAIL)?.bounds;
+            let original = r.dib.as_mut().ok_or(E_FAIL)?;
+            let mut expected = Vec::new();
+            assert!(Surface::new(original).save_region(bounds, &mut expected));
+            assert!(expected.len() * 2 < original.as_slice_mut().len());
+            r.compact_idle_frame(c.clone(), None);
+            assert_eq!(r.dib.as_mut().ok_or(E_FAIL)?.as_slice_mut(), expected);
             r.begin_switch(hwnd)?;
-            let start = r.switch.as_ref().ok_or(E_FAIL)?.start;
+            let initial = r.switch.as_ref().ok_or(E_FAIL)?;
+            assert_eq!(initial.crop, RECT { right: bounds.right - bounds.left,
+                bottom: bounds.bottom - bounds.top, ..Default::default() });
+            let start = initial.start;
             r.begin_switch(hwnd)?;
             assert_eq!(r.switch.as_ref().ok_or(E_FAIL)?.start, start);
             c.strip_spectrum = true;

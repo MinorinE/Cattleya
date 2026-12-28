@@ -98,10 +98,6 @@ pub(super) fn start_workers(hwnd: HWND, config: &config::Config) -> Result<()> {
         Error::new(windows::Win32::Foundation::E_FAIL, format!("Cannot start SMTC thread: {err}"))
     })?;
     WORKER.with(|slot| *slot.borrow_mut() = Some(smtc_handle));
-    match audio::start(hwnd) {
-        Ok(handle) => AUDIO.with(|slot| *slot.borrow_mut() = Some(handle)),
-        Err(err) => log(format_args!("WARN audio worker: {err}")),
-    }
     Ok(())
 }
 
@@ -134,8 +130,22 @@ pub(crate) fn sync_audio() {
             })
         })
         && smtc::shared_snapshot().1.is_some_and(|media| media.status == "Playing");
+    // Avoid a dormant COM apartment and thread until a visible meter has
+    // actual playback. Keep the worker across pauses and module changes.
     AUDIO.with(|slot| {
-        if let Some(handle) = slot.borrow().as_ref() { handle.set_active(active); }
+        if let Some(handle) = slot.borrow().as_ref() {
+            handle.set_active(active);
+            return;
+        }
+        if !active { return; }
+        let Some(hwnd) = MAIN_HWND.get() else { return };
+        match audio::start(hwnd) {
+            Ok(handle) => {
+                handle.set_active(true);
+                *slot.borrow_mut() = Some(handle);
+            }
+            Err(err) => log(format_args!("WARN audio worker: {err}")),
+        }
     });
 }
 

@@ -289,6 +289,30 @@ impl PlaybackOrder {
     }
 }
 
+// All position updates for one track share the pending stream. The first
+// render replaces it with immutable pixels, even if more snapshots survive.
+#[derive(Default)]
+pub(crate) struct Thumbnail {
+    pub(crate) len: usize,
+    format: &'static str,
+    encoded: Mutex<Vec<u8>>,
+    decoded: OnceLock<Option<Arc<crate::render::Image>>>,
+}
+
+impl Thumbnail {
+    pub(crate) fn new(bytes: Vec<u8>) -> Self {
+        Self { len: bytes.len(), format: format_of(&bytes), encoded: Mutex::new(bytes), decoded: OnceLock::new() }
+    }
+
+    pub(crate) fn image(&self, decode: impl FnOnce(&[u8]) -> Option<Arc<crate::render::Image>>)
+        -> Option<Arc<crate::render::Image>> {
+        self.decoded.get_or_init(|| {
+            let bytes = std::mem::take(&mut *self.encoded.lock().unwrap_or_else(|e| e.into_inner()));
+            decode(&bytes)
+        }).clone()
+    }
+}
+
 #[derive(Clone)]
 pub(crate) struct MediaSnapshot {
     pub(crate) ncm_id: Option<u64>,
@@ -301,7 +325,7 @@ pub(crate) struct MediaSnapshot {
     pub(crate) title: String,
     pub(crate) artist: String,
     pub(crate) album: String,
-    pub(crate) cover_bytes: Arc<[u8]>,
+    pub(crate) thumbnail: Arc<Thumbnail>,
     pub(crate) cover_hash: u64,
 }
 
@@ -485,6 +509,10 @@ pub(crate) fn shared_snapshot() -> (u64, Option<Arc<MediaSnapshot>>) {
     shared.lock().unwrap_or_else(|err| err.into_inner()).current()
 }
 
+pub(crate) fn initial_scan_handled() -> bool {
+    SNAPSHOT.get().is_some_and(|shared| shared.lock().unwrap_or_else(|e| e.into_inner()).initial_delivered)
+}
+
 pub(crate) fn take_update() -> Change {
     let Some(shared) = SNAPSHOT.get() else { return Change::None };
     shared.lock().unwrap_or_else(|e| e.into_inner()).drain()
@@ -492,7 +520,7 @@ pub(crate) fn take_update() -> Change {
 
 fn diagnostic(m: &MediaSnapshot) -> String {
     format!("status={} cover bytes={} format={} order={:?} order_next={:?}",
-        m.status, m.cover_bytes.len(), format_of(&m.cover_bytes), m.order.mode, m.order.next())
+        m.status, m.thumbnail.len, m.thumbnail.format, m.order.mode, m.order.next())
 }
 
 pub(crate) fn log_update() {
@@ -639,6 +667,8 @@ pub(crate) fn start(hwnd: HWND, config: &Config) -> std::io::Result<Handle> {
         if let Err(err) = monitor(shared, sender, rx, worker_cancel.clone(), sources) {
             if !worker_cancel.is_shutdown() {
                 log(format_args!("ERROR SMTC worker: {err}"));
+                // Complete startup even if the system media manager is unavailable.
+                let _ = worker_cancel.post_update();
             }
         }
     })?;
@@ -974,7 +1004,7 @@ fn read_snapshot(session: &Session, cancel: &Arc<Cancel>) -> Result<MediaSnapsho
         artist: props.Artist()?.to_string_lossy(),
         album: props.AlbumTitle()?.to_string_lossy(),
         cover_hash: fnv1a64(&cover_bytes),
-        cover_bytes: cover_bytes.into(),
+        thumbnail: Arc::new(Thumbnail::new(cover_bytes)),
     })
 }
 
@@ -1037,7 +1067,7 @@ mod tests {
         MediaSnapshot {
             track_id: 19, ncm_id: None, liked: None, order: PlaybackOrder::default(), timeline: None,
             app: app.into(), status: "Playing", title: "A".into(), artist: "B".into(),
-            album: String::new(), cover_bytes: Arc::from([]), cover_hash: 0,
+            album: String::new(), thumbnail: Default::default(), cover_hash: 0,
         }
     }
 
@@ -1076,6 +1106,25 @@ mod tests {
         assert_eq!(track(0, 100).seek_ticks(f32::NAN, 0, 0), None);
         assert_eq!(track(100, 100).seek_ticks(0.5, 0, 0), None);
         assert_eq!(track(100, 200).seek_ticks(0.5, 2_000_000, 1_000_000), None);
+    }
+
+    #[test]
+    fn rendering_releases_the_stream_and_shares_the_result_across_snapshots() {
+        let mut a = player("test");
+        a.thumbnail = Arc::new(Thumbnail::new(vec![1; 512 * 1024]));
+        let b = a.clone();
+        let first = a.thumbnail.image(|bytes| {
+            assert_eq!(bytes.len(), 512 * 1024);
+            Some(Arc::new(crate::render::Image { w: 1, h: 1, pixels: vec![42] }))
+        }).unwrap();
+        assert_eq!(b.thumbnail.encoded.lock().unwrap().capacity(), 0);
+        assert_eq!(b.thumbnail.len, 512 * 1024);
+        let second = b.thumbnail.image(|_| panic!("a timeline update decoded the cover again")).unwrap();
+        assert!(Arc::ptr_eq(&first, &second));
+        let bad = Thumbnail::new(vec![1; 1024]);
+        assert!(bad.image(|_| None).is_none());
+        assert_eq!(bad.encoded.lock().unwrap().capacity(), 0);
+        assert!(bad.image(|_| panic!("retried malformed bytes")).is_none());
     }
 
     #[test]

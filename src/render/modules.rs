@@ -563,7 +563,7 @@ impl Cache {
         let radius = c.corner_radius.clamp(4.0, 18.0) * s;
         surf.reset_transform();
         surf.set_clip(g.body);
-        if let Some(image) = self.cover.as_ref().or(self.placeholder.as_ref()) {
+        if let Some(image) = self.cover.as_deref().or(self.placeholder.as_ref()) {
             if let Some(fade) = &self.fade {
                 fade.draw(surf, image, art, radius, 0.0);
             } else {

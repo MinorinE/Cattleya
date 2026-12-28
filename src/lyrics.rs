@@ -899,7 +899,7 @@ mod tests {
                 frozen: false, captured_at: Instant::now(),
             }),
             app: "player".into(), status: "Playing", title: "A 星".into(), artist: "B".into(),
-            album: String::new(), cover_bytes: Arc::from([]), cover_hash: 0,
+            album: String::new(), thumbnail: Default::default(), cover_hash: 0,
         }
     }
 

@@ -623,10 +623,15 @@ pub(crate) unsafe fn mail_updated() {
 impl Page {
     pub(super) fn mail_edit(&self) -> Option<HWND> {
         let editing = self.ui.borrow().mail.editing?;
-        Some(if editing.is_secret() { self.mail_secret } else { self.mail_text })
+        if editing.is_secret() {
+            self.edits.mail_secret()
+        } else {
+            self.edits.mail_text()
+        }
     }
 
     unsafe fn reset_mail_edit(&self, edit: HWND) {
+        if edit.is_invalid() { return; }
         self.programmatic.set(true);
         let _ = SetWindowTextW(edit, w!(""));
         let _ = ShowWindow(edit, SW_HIDE);
@@ -635,21 +640,33 @@ impl Page {
 
     pub(super) unsafe fn clear_mail_edits(&self) {
         self.ui.borrow_mut().mail.editing = None;
-        self.reset_mail_edit(self.mail_text);
-        self.reset_mail_edit(self.mail_secret);
+        if let Some(edit) = self.edits.mail_text() {
+            self.reset_mail_edit(edit);
+        }
+        if let Some(edit) = self.edits.mail_secret() {
+            self.reset_mail_edit(edit);
+        }
     }
 
     pub(super) unsafe fn discard_mail(&self) {
         self.ui.borrow_mut().mail = Form::default();
-        self.reset_mail_edit(self.mail_text);
-        self.reset_mail_edit(self.mail_secret);
+        if let Some(edit) = self.edits.mail_text() {
+            self.reset_mail_edit(edit);
+        }
+        if let Some(edit) = self.edits.mail_secret() {
+            self.reset_mail_edit(edit);
+        }
     }
 
     pub(super) unsafe fn on_mail_input(&self, edit: HWND, finish: bool) {
         let editing = self.ui.borrow().mail.editing;
         let Some(field) = editing else { return };
-        let expected = if field.is_secret() { self.mail_secret } else { self.mail_text };
-        if edit != expected {
+        let expected = if field.is_secret() {
+            self.edits.mail_secret()
+        } else {
+            self.edits.mail_text()
+        };
+        if expected != Some(edit) {
             return;
         }
         if field.is_secret() {
@@ -678,7 +695,7 @@ impl Page {
 
     pub(super) unsafe fn finish_mail_edit(&self, edit: HWND) {
         let Some(field) = self.ui.borrow_mut().mail.editing.take() else { return };
-        if field.is_secret() && edit == self.mail_secret {
+        if field.is_secret() && self.edits.mail_secret() == Some(edit) {
             let mut text = Sensitive(vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1]);
             let len = GetWindowTextW(edit, &mut text.0);
             text.0.truncate(len.max(0) as usize);
@@ -690,7 +707,7 @@ impl Page {
                 u.mail.delete_armed = false;
                 u.mail.set_notice(Tone::Info, "已输入新凭据 · 点击「保存账号」提交");
             }
-        } else if !field.is_secret() && edit == self.mail_text {
+        } else if !field.is_secret() && self.edits.mail_text() == Some(edit) {
             let mut buf = vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1];
             let len = GetWindowTextW(edit, &mut buf);
             let text = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
@@ -698,7 +715,7 @@ impl Page {
             let mut u = self.ui.borrow_mut();
             u.mail.draft.set_field_text(field, text);
             u.mail.delete_armed = false;
-        } else {
+        } else if self.edits.mail_text() == Some(edit) || self.edits.mail_secret() == Some(edit) {
             self.reset_mail_edit(edit);
         }
     }
@@ -729,21 +746,42 @@ impl Page {
                 self.ui.borrow_mut().mail.select_provider(i);
             }
             Input(field) => {
-                let (rect, value) = {
+                let rect = {
                     let mut u = self.ui.borrow_mut();
+                    if u.fade.is_some() { return; }
                     let Some(rect) = u.reveal_mail(Input(field)) else { return };
+                    rect
+                };
+                let target = if field.is_secret() {
+                    self.edits.ensure_mail_secret(self.scale.get())
+                } else {
+                    self.edits.ensure_mail_text(self.scale.get())
+                };
+                let target = match target {
+                    Ok(target) => target,
+                    Err(e) => {
+                        crate::warn("mail input", Err(e));
+                        return;
+                    }
+                };
+                let value = {
+                    let mut u = self.ui.borrow_mut();
+                    if u.page != MAIL_PAGE || u.fade.is_some() { return; }
                     u.mail.editing = Some(field);
                     u.mail.delete_armed = false;
-                    let value = if field.is_secret() {
+                    if field.is_secret() {
                         String::new()
                     } else {
                         u.mail.draft.field_text(field).to_owned()
-                    };
-                    (rect, value)
+                    }
                 };
-                let target = if field.is_secret() { self.mail_secret } else { self.mail_text };
                 if let Err(e) = self.place_edit(target, value, rect) {
-                    self.ui.borrow_mut().mail.editing = None;
+                    {
+                        let mut u = self.ui.borrow_mut();
+                        if u.mail.editing == Some(field) {
+                            u.mail.editing = None;
+                        }
+                    }
                     self.reset_mail_edit(target);
                     crate::warn("mail input", Err(e));
                 }

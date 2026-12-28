@@ -110,7 +110,7 @@ struct Cache {
     deep_labels: [Option<LabelMask>; 3],
     cover_id: Option<CoverId>,
     attempted_cover: Option<CoverId>,
-    cover: Option<Image>,
+    cover: Option<std::sync::Arc<Image>>,
     placeholder: Option<Image>,
     fade: Option<CoverFade>,
     previous_click: Option<Instant>,
@@ -171,6 +171,7 @@ pub(crate) struct Renderer {
     pub(crate) presented: Option<CardManifest>,
     dib: Option<Dib>,
     last_shape: Option<switch::Shape>,
+    idle_frame: Option<Box<switch::IdleFrame>>,
     switch: Option<switch::Switch>,
     fonts: Option<Fonts>,
     icon_family: PCWSTR,
@@ -206,10 +207,11 @@ impl Renderer {
             morph: Spring::fixed(initial, Instant::now()),
             depth: Spring::fixed(0.0, Instant::now()),
             theme: ThemeAnimator::new(),
-            cache: Cache { placeholder: app_image(256).ok(), ..Cache::default() },
+            cache: Cache::default(),
             presented: None,
             dib: None,
             last_shape: None,
+            idle_frame: None,
             switch: None,
             fonts: None,
             icon_family,
@@ -273,6 +275,9 @@ impl Renderer {
         self.suspended = true;
         self.volume = Default::default();
         self.switch = None;
+        self.dib = None;
+        self.idle_frame = None;
+        self.cache.placeholder = None;
         self.last_shape = None;
         self.cache.update_caption(None, Instant::now());
         self.mini.stop(Instant::now());
@@ -345,6 +350,8 @@ impl Renderer {
         // A configuration transition can own a second copy of the old pixels.
         self.switch = None;
         self.dib = None;
+        self.idle_frame = None;
+        self.cache.placeholder = None;
         self.last_shape = None;
         self.mini_stamp = None;
         self.cache.update_caption(None, Instant::now());
@@ -416,6 +423,7 @@ impl Renderer {
         pressed: Option<ControlButton>,
     ) -> Result<Pace> {
         // An unsuccessful/partial frame cannot leave the old hit map live.
+        self.idle_frame = None;
         let prior = self.presented.take();
         self.volume_hit = None;
         let now = Instant::now();
@@ -465,7 +473,7 @@ impl Renderer {
         let pace = self.volume.pace(pace, settled_fold && !theme_moving);
         self.animation.mini = c.dock_mode.is_mini().then_some(self.mini.frame);
         let steady_media = media.filter(|_| {
-            music && matches!(pace, Pace::Steady | Pace::Progress)
+            music && !hud && matches!(pace, Pace::Steady | Pace::Progress)
                 && self.animation.playing
                 && hovered.is_none()
                 && pressed.is_none()
@@ -484,7 +492,7 @@ impl Renderer {
         }
 
         let scale = layout::effective_scale(c, dpi);
-        let size = physical_size(c, scale);
+        let size = layout::frame_size(c, scale, self.depth.value);
         let landing = crate::interaction::landing_origin(c, scale, self.morph.value, self.depth.value, now);
         let stamp = (folded && !hud && landing.is_none() && !cover_moving && !theme_moving).then(|| {
             mini::Stamp::new(c, scale, tokens, self.cache.cover_id, self.mini.frame)
@@ -900,7 +908,7 @@ mod tests {
         use ActiveModule::*;
         const PIXEL: u32 = 0xffc81374;
         let mut renderer = unsafe { Renderer::new(1.0)? };
-        renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] });
+        renderer.cache.cover = Some(Image { w: 1, h: 1, pixels: vec![PIXEL] }.into());
         for card_style in CardStyle::ALL {
             let c = Config { card_style, dock_mode: DockMode::Floating, bg_alpha: 0,
                 enable_todo: true, enable_clipboard: true, enable_quota: true, enable_notifications: true,

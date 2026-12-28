@@ -92,10 +92,11 @@ impl Page {
     }
 
     pub(super) fn quota_edit(&self) -> Option<HWND> {
-        self.ui.borrow().quota.editing.then_some(self.quota_secret)
+        self.ui.borrow().quota.editing.then(|| self.edits.quota_secret()).flatten()
     }
 
     unsafe fn reset_quota_edit(&self, edit: HWND) {
+        if edit.is_invalid() { return; }
         self.programmatic.set(true);
         let _ = SetWindowTextW(edit, w!(""));
         let _ = ShowWindow(edit, SW_HIDE);
@@ -103,13 +104,14 @@ impl Page {
     }
 
     pub(super) unsafe fn discard_quota(&self) {
-        let edit = self.quota_edit();
+        let edit = self.edits.quota_secret();
         self.ui.borrow_mut().quota = Form::default();
         if let Some(edit) = edit { self.reset_quota_edit(edit); }
     }
 
     pub(super) unsafe fn finish_quota_edit(&self, edit: HWND) {
         if !std::mem::take(&mut self.ui.borrow_mut().quota.editing) { return; }
+        if self.edits.quota_secret() != Some(edit) { return; }
         let mut text = Sensitive(vec![0u16; GetWindowTextLengthW(edit).max(0) as usize + 1]);
         let len = GetWindowTextW(edit, &mut text.0);
         text.0.truncate(len.max(0) as usize);
@@ -124,12 +126,24 @@ impl Page {
         match action {
             Enable(i) => u.quota.data.enabled[i] ^= true,
             Input => {
+                if u.fade.is_some() { return; }
                 let Some(rect) = u.reveal_quota(Input) else { return };
-                u.quota.editing = true;
                 drop(u);
-                if let Err(e) = self.place_edit(self.quota_secret, String::new(), rect) {
+                let edit = match self.edits.ensure_quota_secret(self.scale.get()) {
+                    Ok(edit) => edit,
+                    Err(e) => {
+                        crate::warn("quota input", Err(e));
+                        return;
+                    }
+                };
+                {
+                    let mut u = self.ui.borrow_mut();
+                    if u.page != QUOTA_PAGE || u.fade.is_some() { return; }
+                    u.quota.editing = true;
+                }
+                if let Err(e) = self.place_edit(edit, String::new(), rect) {
                     self.ui.borrow_mut().quota.editing = false;
-                    self.reset_quota_edit(self.quota_secret);
+                    self.reset_quota_edit(edit);
                     crate::warn("quota input", Err(e));
                 }
             }

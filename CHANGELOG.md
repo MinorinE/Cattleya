@@ -7,6 +7,9 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/). Rel
 
 ## [Unreleased]
 
+- Added a first-run guide for the desktop card and tray settings, styled to match the settings window. Existing installations are not interrupted.
+- Grouped settings into nine pages with a scrollable content area and fixed action bar, and reduced repeated layout and background drawing when scrolling at high DPI.
+
 ## [v0.4.2] - 2026-12-27
 
 - Added mail verification code extraction from configured email sources.

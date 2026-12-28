@@ -2,7 +2,7 @@
 use super::{layout, page, schema::{copy_field, Key, Key::*, Kind::*, ROWS},
     Hit, Motion, Page, Ui, MailAction, QuotaAction, MAIL_PAGE, QUOTA_PAGE, PAGES};
 use crate::{config::{Config, DockMode}, render::Dib, win32::{mouse_xy, track_mouse_leave}};
-use std::time::{Duration, Instant};
+use std::{cell::{OnceCell, RefCell}, time::{Duration, Instant}};
 use windows::{
     core::{w, Error, Result, HSTRING},
     Win32::{
@@ -12,31 +12,70 @@ use windows::{
     },
 };
 
-pub(super) struct EditFont(HFONT);
+struct EditFont {
+    handle: HFONT,
+    height: i32,
+}
 impl Drop for EditFont {
     fn drop(&mut self) {
         unsafe {
-            let _ = DeleteObject(self.0);
+            let _ = DeleteObject(self.handle);
         }
     }
 }
 
-pub(super) unsafe fn create_edits(hwnd: HWND, instance: HINSTANCE) -> Result<Vec<(Key, HWND)>> {
-    let mut edits = Vec::new();
-    let fields = ROWS
-        .iter()
-        .filter(|r| matches!(r.kind, Color | Number | Text | Slider(..)))
-        .map(|r| r.key);
-    for (i, key) in fields.enumerate() {
-        let num = if matches!(key, Width | Height | ClipboardLimit | NeteaseCdpPort) {
-            ES_NUMBER
-        } else {
-            0
-        };
-        let edit = create_edit(hwnd, instance, 100 + i, num as u32)?;
-        edits.push((key, edit));
+const EDIT_COUNT: usize = {
+    let mut count = 0;
+    let mut i = 0;
+    while i < ROWS.len() {
+        if matches!(ROWS[i].kind, Color | Number | Text | Slider(..)) {
+            count += 1;
+        }
+        i += 1;
     }
-    Ok(edits)
+    count
+};
+
+fn field_edit_spec(want: Key) -> Option<(usize, usize, u32)> {
+    ROWS.iter()
+        .filter(|r| matches!(r.kind, Color | Number | Text | Slider(..)))
+        .enumerate()
+        .find(|(_, r)| r.key == want)
+        .map(|(i, _)| {
+            let style = if matches!(want, Width | Height | ClipboardLimit | NeteaseCdpPort) {
+                ES_NUMBER as u32
+            } else {
+                0
+            };
+            (i, 100 + i, style)
+        })
+}
+
+fn font_height(scale: f32) -> i32 {
+    -(13. * scale).round() as i32
+}
+
+unsafe fn create_font(height: i32) -> Result<HFONT> {
+    let font = CreateFontW(
+        height,
+        0,
+        0,
+        0,
+        FW_NORMAL.0 as i32,
+        0,
+        0,
+        0,
+        DEFAULT_CHARSET.0 as u32,
+        0,
+        0,
+        CLEARTYPE_QUALITY.0 as u32,
+        0,
+        w!("Microsoft YaHei UI"),
+    );
+    if font.is_invalid() {
+        return Err(Error::from_win32());
+    }
+    Ok(font)
 }
 
 unsafe fn create_edit(hwnd: HWND, instance: HINSTANCE, id: usize, style: u32) -> Result<HWND> {
@@ -57,37 +96,192 @@ pub(super) unsafe fn create_mail_secret(hwnd: HWND, instance: HINSTANCE) -> Resu
     create_edit(hwnd, instance, 303, ES_PASSWORD as u32)
 }
 
-impl Page {
-    pub(super) fn edit(&self, want: Key) -> Option<HWND> {
-        self.edits.iter().find(|(k, _)| *k == want).map(|(_, h)| *h)
+fn is_secret_edit(
+    active_quota: Option<HWND>,
+    quota_secret: Option<HWND>,
+    active_mail: Option<HWND>,
+    mail_secret: Option<HWND>,
+) -> bool {
+    active_quota.is_some_and(|h| quota_secret == Some(h))
+        || active_mail.is_some_and(|h| mail_secret == Some(h))
+}
+
+fn clip_edit_to_viewport(
+    pos: POINT,
+    edit_rect: RECT,
+    view: crate::render::RectF,
+    dib_size: SIZE,
+) -> Option<RECT> {
+    let left = pos.x.max(view.left.round() as i32).max(0);
+    let top = pos.y.max(view.top.round() as i32).max(0);
+    let right = (pos.x + edit_rect.right)
+        .min(view.right.round() as i32)
+        .min(dib_size.cx);
+    let bottom = (pos.y + edit_rect.bottom)
+        .min(view.bottom.round() as i32)
+        .min(dib_size.cy);
+    (left < right && top < bottom).then_some(RECT {
+        left,
+        top,
+        right,
+        bottom,
+    })
+}
+
+pub(super) struct Edits {
+    hwnd: HWND,
+    instance: HINSTANCE,
+    font: RefCell<Option<EditFont>>,
+    fields: [OnceCell<HWND>; EDIT_COUNT],
+    quota_secret: OnceCell<HWND>,
+    mail_text: OnceCell<HWND>,
+    mail_secret: OnceCell<HWND>,
+}
+
+impl Edits {
+    pub(super) fn new(hwnd: HWND, instance: HINSTANCE) -> Self {
+        Self {
+            hwnd,
+            instance,
+            font: RefCell::default(),
+            fields: std::array::from_fn(|_| OnceCell::new()),
+            quota_secret: OnceCell::new(),
+            mail_text: OnceCell::new(),
+            mail_secret: OnceCell::new(),
+        }
     }
-    pub(super) unsafe fn new_font(&self) -> Result<()> {
-        let font = CreateFontW(
-            -(13. * self.scale.get()).round() as i32,
-            0,
-            0,
-            0,
-            FW_NORMAL.0 as i32,
-            0,
-            0,
-            0,
-            DEFAULT_CHARSET.0 as u32,
-            0,
-            0,
-            CLEARTYPE_QUALITY.0 as u32,
-            0,
-            w!("Microsoft YaHei UI"),
-        );
-        if font.is_invalid() {
+
+    pub(super) fn field(&self, want: Key) -> Option<HWND> {
+        let (index, _, _) = field_edit_spec(want)?;
+        self.fields[index].get().copied()
+    }
+
+    pub(super) fn quota_secret(&self) -> Option<HWND> {
+        self.quota_secret.get().copied()
+    }
+
+    pub(super) fn mail_text(&self) -> Option<HWND> {
+        self.mail_text.get().copied()
+    }
+
+    pub(super) fn mail_secret(&self) -> Option<HWND> {
+        self.mail_secret.get().copied()
+    }
+
+    fn created_handles(&self) -> impl Iterator<Item = HWND> + '_ {
+        self.fields
+            .iter()
+            .chain([&self.quota_secret, &self.mail_text, &self.mail_secret])
+            .filter_map(|slot| slot.get().copied())
+    }
+
+    unsafe fn ensure_font(&self, scale: f32) -> Result<HFONT> {
+        let height = font_height(scale);
+        if let Some(font) = self.font.borrow().as_ref().filter(|f| f.height == height) {
+            return Ok(font.handle);
+        }
+        let handle = create_font(height)?;
+        for h in self.created_handles() {
+            SendMessageW(h, WM_SETFONT, WPARAM(handle.0 as usize), LPARAM(1));
+        }
+        *self.font.borrow_mut() = Some(EditFont { handle, height });
+        Ok(handle)
+    }
+
+    unsafe fn ensure_slot(
+        &self,
+        slot: &OnceCell<HWND>,
+        scale: f32,
+        create: impl FnOnce(HWND, HINSTANCE) -> Result<HWND>,
+    ) -> Result<HWND> {
+        if let Some(&h) = slot.get() {
+            return Ok(h);
+        }
+        let h = create(self.hwnd, self.instance)?;
+        if h.is_invalid() {
             return Err(Error::from_win32());
         }
-        for h in self.edits.iter().map(|(_, h)| h)
-            .chain([&self.quota_secret, &self.mail_text, &self.mail_secret])
-        {
-            SendMessageW(*h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if let Some(&existing) = slot.get() {
+            let _ = DestroyWindow(h);
+            return Ok(existing);
         }
-        *self.font.borrow_mut() = Some(EditFont(font));
+        let font = match self.ensure_font(scale) {
+            Ok(font) => font,
+            Err(e) => {
+                let _ = DestroyWindow(h);
+                return Err(e);
+            }
+        };
+        SendMessageW(h, WM_SETFONT, WPARAM(font.0 as usize), LPARAM(1));
+        if slot.set(h).is_err() {
+            let _ = DestroyWindow(h);
+            return slot.get().copied().ok_or_else(Error::from_win32);
+        }
+        Ok(h)
+    }
+
+    pub(super) unsafe fn ensure_field(&self, want: Key, scale: f32) -> Result<Option<HWND>> {
+        let Some((index, id, style)) = field_edit_spec(want) else {
+            return Ok(None);
+        };
+        self.ensure_slot(&self.fields[index], scale, |hwnd, instance| {
+            create_edit(hwnd, instance, id, style)
+        })
+        .map(Some)
+    }
+
+    pub(super) unsafe fn ensure_quota_secret(&self, scale: f32) -> Result<HWND> {
+        self.ensure_slot(&self.quota_secret, scale, |hwnd, instance| {
+            create_quota_secret(hwnd, instance)
+        })
+    }
+
+    pub(super) unsafe fn ensure_mail_text(&self, scale: f32) -> Result<HWND> {
+        self.ensure_slot(&self.mail_text, scale, |hwnd, instance| {
+            create_mail_text(hwnd, instance)
+        })
+    }
+
+    pub(super) unsafe fn ensure_mail_secret(&self, scale: f32) -> Result<HWND> {
+        self.ensure_slot(&self.mail_secret, scale, |hwnd, instance| {
+            create_mail_secret(hwnd, instance)
+        })
+    }
+
+    pub(super) unsafe fn refresh_font(&self, scale: f32) -> Result<()> {
+        if self.created_handles().next().is_none() {
+            *self.font.borrow_mut() = None;
+            return Ok(());
+        }
+        self.ensure_font(scale)?;
         Ok(())
+    }
+
+    #[cfg(test)]
+    pub(super) fn has_font(&self) -> bool {
+        self.font.borrow().is_some()
+    }
+
+    #[cfg(test)]
+    pub(super) fn created_count(&self) -> usize {
+        self.created_handles().count()
+    }
+}
+
+impl Page {
+    pub(super) fn edit(&self, want: Key) -> Option<HWND> {
+        self.edits.field(want)
+    }
+    pub(super) unsafe fn new_font(&self) -> Result<()> {
+        self.edits.refresh_font(self.scale.get())
+    }
+    pub(super) fn editing_secret(&self) -> bool {
+        is_secret_edit(
+            self.quota_edit(),
+            self.edits.quota_secret(),
+            self.mail_edit(),
+            self.edits.mail_secret(),
+        )
     }
     // ULW presents the DIB, not a redirected child-window surface. Let the real EDIT
     // paint its own glyphs and selection into the same DIB before presentation.
@@ -106,12 +300,22 @@ impl Page {
         if GetClientRect(edit, &mut rect).is_err() {
             return;
         }
+        let view = self.ui.borrow().viewport().physical(self.scale.get());
+        let Some(clipped) = clip_edit_to_viewport(pos, rect, view, dib.size) else {
+            return;
+        };
         let saved = SaveDC(dib.dc);
         if saved == 0 {
             return;
         }
         let _ = SetViewportOrgEx(dib.dc, pos.x, pos.y, None);
-        IntersectClipRect(dib.dc, 0, 0, rect.right, rect.bottom);
+        IntersectClipRect(
+            dib.dc,
+            clipped.left - pos.x,
+            clipped.top - pos.y,
+            clipped.right - pos.x,
+            clipped.bottom - pos.y,
+        );
         SendMessageW(
             edit,
             WM_PRINTCLIENT,
@@ -121,15 +325,18 @@ impl Page {
         let _ = RestoreDC(dib.dc, saved);
         let _ = GdiFlush();
         // GDI text can zero the alpha byte. The focused field lies on opaque chrome.
-        for y in pos.y.max(0)..(pos.y + rect.bottom).min(dib.size.cy) {
-            for x in pos.x.max(0)..(pos.x + rect.right).min(dib.size.cx) {
+        for y in clipped.top..clipped.bottom {
+            for x in clipped.left..clipped.right {
                 *dib.pixels
                     .add(y as usize * dib.size.cx as usize + x as usize) |= 0xff000000;
             }
         }
     }
-    unsafe fn show_edit(&self, k: Key) -> Result<()> {
-        let Some(h) = self.edit(k) else {
+    pub(super) unsafe fn show_edit(&self, k: Key) -> Result<()> {
+        if field_edit_spec(k).is_none() || self.ui.borrow().fade.is_some() {
+            return Ok(());
+        }
+        let Some(h) = self.edits.ensure_field(k, self.scale.get())? else {
             return Ok(());
         };
         let (value, r) = {
@@ -137,12 +344,31 @@ impl Page {
             if u.fade.is_some() {
                 return Ok(());
             }
+            if u.page == k.row().page {
+                u.reveal(k);
+            } else {
+                u.springs.remove(&Motion::Scroll);
+                u.scroll_goal = u.scroll;
+            }
             u.editing = Some(k);
             (u.value(k), u.edit_rect(k))
         };
-        self.place_edit(h, value, r)
+        if let Err(e) = self.place_edit(h, value, r) {
+            {
+                let mut u = self.ui.borrow_mut();
+                if u.editing == Some(k) {
+                    u.editing = None;
+                }
+            }
+            let _ = ShowWindow(h, SW_HIDE);
+            return Err(e);
+        }
+        Ok(())
     }
     pub(super) unsafe fn place_edit(&self, h: HWND, value: String, r: super::Box2) -> Result<()> {
+        if h.is_invalid() {
+            return Err(Error::from_win32());
+        }
         self.programmatic.set(true);
         let result = SetWindowTextW(h, &HSTRING::from(value));
         self.programmatic.set(false);
@@ -165,17 +391,17 @@ impl Page {
         Ok(())
     }
     pub(super) unsafe fn input(&self, h: HWND, finish: bool) {
-        if self.programmatic.get() {
+        if self.programmatic.get() || h.is_invalid() {
             return;
         }
-        if self.quota_secret == h {
+        if self.edits.quota_secret() == Some(h) {
             if finish && self.quota_edit() == Some(h) {
                 self.finish_quota_edit(h);
             }
             self.request();
             return;
         }
-        if self.mail_text == h || self.mail_secret == h {
+        if self.edits.mail_text() == Some(h) || self.edits.mail_secret() == Some(h) {
             self.on_mail_input(h, finish);
             return;
         }
@@ -481,8 +707,7 @@ impl Page {
         let shift = GetKeyState(VK_SHIFT.0 as i32) < 0;
         let ctrl = GetKeyState(VK_CONTROL.0 as i32) < 0;
         let alt = GetKeyState(VK_MENU.0 as i32) < 0;
-        if (self.quota_edit() == Some(self.quota_secret)
-            || self.mail_edit() == Some(self.mail_secret))
+        if self.editing_secret()
             && (ctrl && matches!(v, 67 | 88 | 45) || shift && v == 46)
         {
             return true; // Do not copy/cut a password, including legacy Insert/Delete shortcuts.
@@ -872,5 +1097,178 @@ mod tests {
         assert_eq!(u.base.height, external.height);
         assert!(!u.notice.is_empty());
         assert!(u.pulses.is_empty());
+    }
+
+    #[test]
+    fn lazy_edits_allocate_controls_and_font_only_on_first_use_and_preserve_ids_styles_and_dpi() -> Result<()> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            let edits = Edits::new(owner, instance);
+            assert_eq!(edits.created_count(), 0);
+            assert!(!edits.has_font());
+            assert!(FindWindowExW(owner, None, w!("EDIT"), None).is_err());
+
+            edits.refresh_font(1.5)?;
+            assert_eq!(edits.created_count(), 0);
+            assert!(!edits.has_font());
+
+            assert_eq!(edits.ensure_field(ThemeKey, 1.0)?, None);
+            assert_eq!(edits.ensure_field(Autostart, 1.0)?, None);
+            assert_eq!(edits.created_count(), 0);
+            assert!(!edits.has_font());
+
+            let width_spec = field_edit_spec(Width).expect("Width edit spec");
+            let width = edits.ensure_field(Width, 1.0)?.expect("Width edit");
+            assert_eq!(edits.created_count(), 1);
+            assert!(edits.has_font());
+            assert_eq!(GetWindowLongW(width, GWL_ID) as usize, width_spec.1);
+            let width_style = GetWindowLongW(width, GWL_STYLE);
+            assert_ne!(width_style & ES_AUTOHSCROLL, 0);
+            assert_ne!(width_style & ES_NUMBER, 0);
+            assert_eq!(width_style & ES_PASSWORD, 0);
+            let f1 = HFONT(SendMessageW(width, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+            assert!(!f1.is_invalid());
+            assert_eq!(edits.ensure_field(Width, 1.0)?, Some(width));
+            assert_eq!(edits.field(CjkFamily), None);
+            assert_eq!(edits.quota_secret(), None);
+            assert_eq!(edits.mail_text(), None);
+            assert_eq!(edits.mail_secret(), None);
+
+            let cjk_spec = field_edit_spec(CjkFamily).expect("CjkFamily edit spec");
+            let cjk = edits.ensure_field(CjkFamily, 1.0)?.expect("CjkFamily edit");
+            assert_eq!(edits.created_count(), 2);
+            assert_eq!(GetWindowLongW(cjk, GWL_ID) as usize, cjk_spec.1);
+            let cjk_style = GetWindowLongW(cjk, GWL_STYLE);
+            assert_ne!(cjk_style & ES_AUTOHSCROLL, 0);
+            assert_eq!(cjk_style & ES_NUMBER, 0);
+            assert_eq!(cjk_style & ES_PASSWORD, 0);
+            assert_eq!(HFONT(SendMessageW(cjk, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _), f1);
+            assert_eq!(edits.quota_secret(), None);
+            assert_eq!(edits.mail_text(), None);
+            assert_eq!(edits.mail_secret(), None);
+
+            let quota = edits.ensure_quota_secret(1.0)?;
+            assert_eq!(edits.created_count(), 3);
+            assert_eq!(GetWindowLongW(quota, GWL_ID), 301);
+            assert_ne!(GetWindowLongW(quota, GWL_STYLE) & ES_PASSWORD, 0);
+            assert_eq!(edits.mail_text(), None);
+            assert_eq!(edits.mail_secret(), None);
+
+            let mail_plain = edits.ensure_mail_text(1.0)?;
+            assert_eq!(edits.created_count(), 4);
+            assert_eq!(GetWindowLongW(mail_plain, GWL_ID), 302);
+            assert_eq!(GetWindowLongW(mail_plain, GWL_STYLE) & ES_PASSWORD, 0);
+            assert_eq!(edits.mail_secret(), None);
+
+            let mail_pw = edits.ensure_mail_secret(1.0)?;
+            assert_eq!(edits.created_count(), 5);
+            assert_eq!(GetWindowLongW(mail_pw, GWL_ID), 303);
+            assert_ne!(GetWindowLongW(mail_pw, GWL_STYLE) & ES_PASSWORD, 0);
+
+            edits.refresh_font(1.5)?;
+            assert_eq!(edits.created_count(), 5);
+            let f2 = HFONT(SendMessageW(width, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+            assert!(!f2.is_invalid());
+            assert_ne!(f2, f1);
+            for h in [width, cjk, quota, mail_plain, mail_pw] {
+                assert_eq!(HFONT(SendMessageW(h, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _), f2);
+            }
+            let mut logfont = LOGFONTW::default();
+            let size = std::mem::size_of::<LOGFONTW>() as i32;
+            assert_eq!(GetObjectW(f2, size, Some(std::ptr::addr_of_mut!(logfont).cast())), size);
+            assert_eq!(logfont.lfHeight, font_height(1.5));
+
+            let family = edits.ensure_field(Family, 1.5)?.expect("Family edit");
+            assert_eq!(edits.created_count(), 6);
+            assert_eq!(HFONT(SendMessageW(family, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _), f2);
+
+            DestroyWindow(owner)?;
+            drop(edits);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn lazy_edits_handle_creation_failure_without_caching_null_or_font() -> Result<()> {
+        use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+
+        unsafe {
+            let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+            let owner = CreateWindowExW(
+                WS_EX_TOOLWINDOW,
+                w!("STATIC"),
+                None,
+                WS_POPUP,
+                0,
+                0,
+                1,
+                1,
+                None,
+                None,
+                instance,
+                None,
+            )?;
+            DestroyWindow(owner)?;
+            let edits = Edits::new(owner, instance);
+            assert!(edits.ensure_field(Width, 1.0).is_err());
+            assert!(edits.ensure_quota_secret(1.0).is_err());
+            assert!(edits.ensure_mail_text(1.0).is_err());
+            assert!(edits.ensure_mail_secret(1.0).is_err());
+            assert_eq!(edits.created_count(), 0);
+            assert!(!edits.has_font());
+            assert_eq!(edits.field(Width), None);
+            assert_eq!(edits.quota_secret(), None);
+            assert_eq!(edits.mail_text(), None);
+            assert_eq!(edits.mail_secret(), None);
+            edits.refresh_font(1.0)?;
+            assert!(!edits.has_font());
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn secret_edit_guard_ignores_uncreated_handles_and_plain_mail_edit() {
+        let q = HWND(std::ptr::dangling_mut());
+        let plain = HWND(2 as *mut _);
+        let secret = HWND(3 as *mut _);
+        assert!(!is_secret_edit(None, None, None, None));
+        assert!(!is_secret_edit(None, None, Some(plain), None));
+        assert!(!is_secret_edit(None, None, Some(plain), Some(secret)));
+        assert!(!is_secret_edit(Some(q), None, None, None));
+        assert!(is_secret_edit(Some(q), Some(q), None, None));
+        assert!(is_secret_edit(None, None, Some(secret), Some(secret)));
+    }
+
+    #[test]
+    fn clip_edit_to_viewport_bounds_partial_and_offscreen_editors() {
+        let view = crate::render::RectF { left: 177., top: 44., right: 640., bottom: 364. };
+        let dib = SIZE { cx: 640, cy: 420 };
+        let edit = RECT { left: 0, top: 0, right: 120, bottom: 20 };
+
+        let top_clip = clip_edit_to_viewport(POINT { x: 200, y: 36 }, edit, view, dib).unwrap();
+        assert_eq!((top_clip.left, top_clip.top, top_clip.right, top_clip.bottom), (200, 44, 320, 56));
+
+        let bottom_clip = clip_edit_to_viewport(POINT { x: 560, y: 356 }, edit, view, dib).unwrap();
+        assert_eq!((bottom_clip.left, bottom_clip.top, bottom_clip.right, bottom_clip.bottom), (560, 356, 640, 364));
+
+        assert!(clip_edit_to_viewport(POINT { x: 200, y: 20 }, edit, view, dib).is_none());
+        assert!(clip_edit_to_viewport(POINT { x: 200, y: 364 }, edit, view, dib).is_none());
+        assert!(clip_edit_to_viewport(POINT { x: 50, y: 100 }, edit, view, dib).is_none());
     }
 }

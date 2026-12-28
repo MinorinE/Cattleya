@@ -250,6 +250,7 @@ struct StaticKey {
     appearance: AppearanceKey,
     cjk_font_family: Rc<str>,
     dib_size: (i32, i32),
+    bounds: windows::Win32::Foundation::RECT,
     scale_bits: u32,
     deep_bits: u32,
     playing: bool,
@@ -265,6 +266,7 @@ struct StaticKey {
 pub(super) struct StaticBase {
     key: StaticKey,
     text: [String; 4], // resolved font, title, artist, app
+    region: windows::Win32::Foundation::RECT,
     pixels: Vec<u32>,
     controls_dynamic: bool,
     masked: bool,
@@ -318,6 +320,31 @@ fn rect_clears_card_corners(
     })
 }
 
+fn meter_bounds(style: CardStyle, music: &CompactMusic, s: f32) -> RectF {
+    match style {
+        CardStyle::Portrait => rect(62.0 * s, 150.0 * s, 131.0 * s, 172.0 * s),
+        CardStyle::Horizontal => {
+            let h = music.size.cy as f32;
+            let left = 98.0 * s;
+            rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s)
+        }
+    }
+}
+
+// Everything outside the changing pixels is already present in the live DIB.
+// Include a pixel of antialiasing on each edge after transforming to device space.
+fn playback_region(c: &Config, music: &CompactMusic, plan: &CardManifest) -> windows::Win32::Foundation::RECT {
+    let (k, x, y) = music.transform;
+    let track = music.track;
+    let meter = if c.spectrum_enabled { meter_bounds(c.card_style, music, plan.pose.scale) } else { track };
+    let mut r = plan.bounds;
+    r.left = r.left.max((x + k * track.left.min(meter.left)).floor() as i32 - 1);
+    r.top = r.top.max((y + k * track.top.min(meter.top)).floor() as i32 - 1);
+    r.right = r.right.min((x + k * track.right.max(meter.right)).ceil() as i32 + 1);
+    r.bottom = r.bottom.min((y + k * track.bottom.max(meter.bottom)).ceil() as i32 + 1);
+    if r.left < r.right && r.top < r.bottom { r } else { plan.bounds }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn dynamic_clears_corners(
     c: &Config,
@@ -333,17 +360,7 @@ fn dynamic_clears_corners(
     if c.progress_enabled && track.right > track.left && !clears(track) {
         return false;
     }
-    if c.spectrum_enabled {
-        let area = match c.card_style {
-            CardStyle::Portrait => rect(62.0 * s, 150.0 * s, 131.0 * s, 172.0 * s),
-            CardStyle::Horizontal => {
-                let h = music.size.cy as f32;
-                let left = 98.0 * s;
-                rect(left, h - 40.0 * s, left + 69.0 * s, h - 18.0 * s)
-            }
-        };
-        if !clears(area) { return false; }
-    }
+    if c.spectrum_enabled && !clears(meter_bounds(c.card_style, music, s)) { return false; }
     !controls_dynamic || (c.bg_alpha > 0 && music.buttons().all(|(_, (_, area))| clears(area)))
 }
 
@@ -362,6 +379,7 @@ impl Cache {
             cjk_font_family: fonts.cjk_font_family.clone(),
             appearance: AppearanceKey::new(c, *tokens),
             dib_size: plan.pose.size,
+            bounds: plan.bounds,
             scale_bits: s.to_bits(),
             deep_bits: a.deep_t.to_bits(),
             playing: a.playing,
@@ -384,7 +402,7 @@ impl Cache {
             .as_ref()
             .filter(|base| base.matches(&key, text))
             .and_then(|base| {
-                surf.copy_from(&base.pixels)
+                surf.restore_region(base.region, &base.pixels)
                     .then_some((base.controls_dynamic, base.masked))
             });
 
@@ -399,16 +417,21 @@ impl Cache {
             };
             self.draw_inner(surf, ctx, Some(media), ModuleView::default(), plan,
                 DrawPass { dynamic: false, controls: !controls_dynamic, mask: masked })?;
-            let src = surf.pixels();
             let mut pixels = self.static_base.take().map(|b| b.pixels).unwrap_or_default();
-            pixels.clear();
-            if pixels.try_reserve_exact(src.len()).is_err() {
+            // Animated controls, karaoke, and an unmasked plate can all draw
+            // outside the meter. A volume HUD bypasses this cache entirely.
+            let region = match &plan.body {
+                Body::Music(music) if masked && !controls_dynamic && self.karaoke.time.is_none() =>
+                    playback_region(c, music, plan),
+                _ => plan.bounds,
+            };
+            if !surf.save_region(region, &mut pixels) {
                 crate::log(format_args!("WARN steady static base allocation skipped"));
             } else {
-                pixels.extend_from_slice(src);
                 self.static_base = Some(StaticBase {
                     key,
                     text: text.map(str::to_owned),
+                    region,
                     pixels,
                     controls_dynamic,
                     masked,
@@ -631,20 +654,65 @@ mod tests {
     }
 
     #[test]
+    fn cached_playback_matches_a_fresh_frame_when_meter_and_track_shrink() -> Result<()> {
+        use super::super::{ensure_fonts_for, layout::frame_size, Dib, Renderer};
+        use windows::Win32::Foundation::E_FAIL;
+        let mut r = unsafe { Renderer::new(1.)? };
+        let media = crate::settings::media_for_card(None, true).ok_or(E_FAIL)?;
+        r.animation.playing = true;
+        r.animation.bar.value = 1.;
+        for (card_style, dock_mode, s) in [(CardStyle::Horizontal, DockMode::Floating, 1.5),
+            (CardStyle::Portrait, DockMode::Island, 1.25), (CardStyle::Horizontal, DockMode::MiniRight, 1.)] {
+            for spectrum_style in crate::config::SpectrumStyle::ALL {
+                let c = Config { dock_mode, card_style, spectrum_style, enable_shelf: true,
+                    spectrum_enabled: true, progress_enabled: true, ..Default::default() };
+                let size = frame_size(&c, s, 0.);
+                let mut plan = CardManifest::sample(&c, ActiveModule::Music, s, 1., 0., ModuleView::default());
+                plan.pose.size = (size.cx, size.cy);
+                let tokens = ThemePalette::preset(c.theme);
+                unsafe {
+                    ensure_fonts_for(&r.write, &r.catalog, r.icon_family, &mut r.fonts, &mut r.cache, &c, s)?;
+                    let mut dib = Dib::new(size)?;
+                    let mut draw = |r: &mut Renderer, level: f32| -> Result<Vec<u32>> {
+                        r.animation.progress = level / 22.;
+                        for band in &mut r.animation.bands { band.value = level; }
+                        r.animation.peaks.fill(level);
+                        let ctx = DrawCtx { c: &c, tokens: &tokens, fonts: r.fonts.as_ref().ok_or(E_FAIL)?,
+                            write: &r.write, a: &r.animation };
+                        let mut surf = Surface::new(&mut dib);
+                        r.cache.draw_steady(&mut surf, ctx, media, &plan)?;
+                        Ok(surf.pixels().to_vec())
+                    };
+                    r.cache.clear_static_base();
+                    let loud = draw(&mut r, 22.)?;
+                    let quiet = draw(&mut r, 2.)?;
+                    assert!(loud != quiet);
+                    let saved = r.cache.static_base.take().ok_or(E_FAIL)?;
+                    assert!(saved.pixels.len() * 2 < loud.len());
+                    assert!(quiet == draw(&mut r, 2.)?, "stale pixels in {card_style:?} {spectrum_style:?}");
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn static_base_invalidates_on_render_inputs_and_text() {
         let c = Config::default();
         let appearance = AppearanceKey::new(&c, ThemePalette::preset(c.theme));
         let live = StaticKey {
             cjk_font_family: Rc::from(""),
-            appearance, dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
+            appearance, bounds: Default::default(), dib_size: (2, 3), scale_bits: 1.0f32.to_bits(), deep_bits: 0, playing: true,
             peek: false, has_cover: false, cover: None, order_mode: None, order_enabled: false, liked: None, clock: None,
         };
         let text = ["font", "title", "artist", "app"];
-        let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), pixels: vec![], controls_dynamic: false, masked: false };
+        let base = StaticBase { key: live.clone(), text: text.map(str::to_owned), region: live.bounds,
+            pixels: vec![], controls_dynamic: false, masked: false };
         assert!(base.matches(&live, text));
         for changed in [
             StaticKey { cjk_font_family: Rc::from("Yu Gothic UI"), ..live.clone() },
             StaticKey { dib_size: (3, 2), ..live.clone() }, StaticKey { scale_bits: 1.5f32.to_bits(), ..live.clone() },
+            StaticKey { bounds: windows::Win32::Foundation::RECT { top: 1, ..live.bounds }, ..live.clone() },
             StaticKey { deep_bits: 1.0f32.to_bits(), ..live.clone() },
             StaticKey { clock: Some((61, 120)), ..live.clone() },
             StaticKey { peek: true, ..live.clone() },

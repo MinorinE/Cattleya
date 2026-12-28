@@ -279,6 +279,9 @@ impl Cache {
         let music = matches!(plan.body, Body::Music(_) | Body::DeepMusic(_));
         let deep_music = matches!(plan.body, Body::DeepMusic(_));
         let detail = modules::detail_alpha(a.deep_t);
+        if (music || (!strip && ac > 0.001)) && self.cover.is_none() && self.placeholder.is_none() {
+            self.placeholder = super::app_image(256).ok();
+        }
         if !deep_music && (music || (!strip && ac > 0.001)) {
             let cover_alpha = if strip { ae } else if music { 1.0 - folded_alpha * a.volume_visibility } else { ac };
             surf.set_opacity(detail * cover_alpha);
@@ -381,7 +384,7 @@ impl Cache {
         let rotation = mini_cover.zip(a.mini)
             .filter(|_| self.cover.is_some())
             .map_or(0.0, |(shape, frame)| shape.cover_angle(frame, m));
-        if let Some(cover) = self.cover.as_ref().or(self.placeholder.as_ref()) {
+        if let Some(cover) = self.cover.as_deref().or(self.placeholder.as_ref()) {
             if let Some(fade) = &self.fade {
                 fade.draw(surf, cover, tile, r, rotation);
             } else if rotation != 0.0 {

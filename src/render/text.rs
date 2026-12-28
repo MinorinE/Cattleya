@@ -326,15 +326,29 @@ pub(crate) unsafe fn rasterize_text(
     rasterize_layout(write, &layout, w, h)
 }
 
-const BUNDLED_FONTS: [(PCWSTR, [&[u8]; 2]); 2] = [
-    (w!("Inter"), [
-        include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
-        include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
-    ]),
-    (w!("IBM Plex Sans"), [
-        include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf"),
-        include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
-    ]),
+struct BundledSpec {
+    name: &'static str,
+    wide_name: PCWSTR,
+    faces: [&'static [u8]; 2],
+}
+
+const BUNDLED_FONTS: [BundledSpec; 2] = [
+    BundledSpec {
+        name: "Inter",
+        wide_name: w!("Inter"),
+        faces: [
+            include_bytes!("../../assets/fonts/Inter-Regular.ttf"),
+            include_bytes!("../../assets/fonts/Inter-SemiBold.ttf"),
+        ],
+    },
+    BundledSpec {
+        name: "IBM Plex Sans",
+        wide_name: w!("IBM Plex Sans"),
+        faces: [
+            include_bytes!("../../assets/fonts/IBMPlexSans-Regular.ttf"),
+            include_bytes!("../../assets/fonts/IBMPlexSans-SemiBold.ttf"),
+        ],
+    },
 ];
 
 struct RegisteredLoader {
@@ -348,17 +362,27 @@ impl Drop for RegisteredLoader {
     }
 }
 
+struct BundledFamily {
+    // Release formats first (see Fonts), then the collection, then its loader.
+    collection: IDWriteFontCollection1,
+    _registration: RegisteredLoader,
+}
+
 pub(super) struct FontCatalog {
-    embedded: IDWriteFontCollection1,
     system: IDWriteFontCollection,
     segoe: (&'static str, Option<IDWriteFontCollection2>),
-    _registration: RegisteredLoader,
+    factory: Option<IDWriteFactory5>,
+}
+
+enum FontSource<'a> {
+    System(&'a IDWriteFontCollection),
+    Embedded(&'a IDWriteFactory5, &'static BundledSpec),
 }
 
 pub(super) struct ResolvedFont<'a> {
     pub(super) family: String,
     pub(super) is_fallback: bool,
-    pub(super) collection: &'a IDWriteFontCollection,
+    source: FontSource<'a>,
 }
 
 unsafe fn has_family(collection: &IDWriteFontCollection, family: &str) -> Result<bool> {
@@ -371,42 +395,47 @@ unsafe fn has_family(collection: &IDWriteFontCollection, family: &str) -> Result
 
 impl FontCatalog {
     pub(super) unsafe fn new(write: &IDWriteFactory2) -> Result<Self> {
-        let factory = write.cast::<IDWriteFactory5>()?;
-        let loader = factory.CreateInMemoryFontFileLoader()?;
-        factory.RegisterFontFileLoader(&loader)?;
-        let registration = RegisteredLoader { factory, loader };
-        let builder = registration.factory.CreateFontSetBuilder()?;
-        for (family, faces) in BUNDLED_FONTS {
-            let property = |id, value| DWRITE_FONT_PROPERTY {
-                propertyId: id,
-                propertyValue: value,
-                localeName: w!("en-us"),
-            };
-            for (bytes, (weight, style_name)) in faces.into_iter().zip([
-                (w!("400"), w!("Regular")),
-                (w!("600"), w!("SemiBold")),
-            ]) {
-                let file = registration.loader.CreateInMemoryFontFileReference(
-                    write, bytes.as_ptr().cast(), bytes.len() as u32, None::<&IUnknown>,
-                )?;
-                let face = registration.factory.CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE)?;
-                // Group the static faces by the preset name even when their legacy family names differ.
-                builder.AddFontFaceReference(&face, &[
-                    property(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, family),
-                    property(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, family),
-                    property(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME, style_name),
-                    property(DWRITE_FONT_PROPERTY_ID_WEIGHT, weight),
-                    property(DWRITE_FONT_PROPERTY_ID_STRETCH, w!("5")),
-                    property(DWRITE_FONT_PROPERTY_ID_STYLE, w!("0")),
-                ])?;
-            }
-        }
-        let embedded = registration.factory.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
         let mut system = None;
         write.GetSystemFontCollection(&mut system, false)?;
         let system = system.ok_or(E_FAIL)?;
         let segoe = Self::default_segoe(write, &system)?;
-        Ok(Self { embedded, system, segoe, _registration: registration })
+        Ok(Self { system, segoe, factory: write.cast().ok() })
+    }
+
+    unsafe fn load_bundled(factory: &IDWriteFactory5, spec: &BundledSpec) -> Result<BundledFamily> {
+        let loader = factory.CreateInMemoryFontFileLoader()?;
+        factory.RegisterFontFileLoader(&loader)?;
+        let registration = RegisteredLoader { factory: factory.clone(), loader };
+        let builder = factory.CreateFontSetBuilder()?;
+        // The bytes and our stateless COM renderer both live in the executable
+        // for the entire process. A non-null owner makes DWrite borrow the
+        // bytes. Its AddRef/Release are no-ops and it owns no factory or file.
+        let owner = IUnknown::from_raw(std::ptr::addr_of!(TR_OBJ).cast_mut().cast());
+        let property = |id, value| DWRITE_FONT_PROPERTY {
+            propertyId: id,
+            propertyValue: value,
+            localeName: w!("en-us"),
+        };
+        for (bytes, (weight, style_name)) in spec.faces.into_iter().zip([
+            (w!("400"), w!("Regular")),
+            (w!("600"), w!("SemiBold")),
+        ]) {
+            let file = registration.loader.CreateInMemoryFontFileReference(
+                factory, bytes.as_ptr().cast(), u32::try_from(bytes.len()).map_err(|_| E_INVALIDARG)?, &owner,
+            )?;
+            let face = factory.CreateFontFaceReference(&file, 0, DWRITE_FONT_SIMULATIONS_NONE)?;
+            // Group the static faces by the preset name even when their legacy family names differ.
+            builder.AddFontFaceReference(&face, &[
+                property(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FAMILY_NAME, spec.wide_name),
+                property(DWRITE_FONT_PROPERTY_ID_TYPOGRAPHIC_FAMILY_NAME, spec.wide_name),
+                property(DWRITE_FONT_PROPERTY_ID_WEIGHT_STRETCH_STYLE_FACE_NAME, style_name),
+                property(DWRITE_FONT_PROPERTY_ID_WEIGHT, weight),
+                property(DWRITE_FONT_PROPERTY_ID_STRETCH, w!("5")),
+                property(DWRITE_FONT_PROPERTY_ID_STYLE, w!("0")),
+            ])?;
+        }
+        let collection = factory.CreateFontCollectionFromFontSet(&builder.CreateFontSet()?)?;
+        Ok(BundledFamily { collection, _registration: registration })
     }
 
     unsafe fn default_segoe(
@@ -436,16 +465,19 @@ impl FontCatalog {
     }
 
     pub(super) unsafe fn resolve_font_family(&self, requested: &str) -> Result<ResolvedFont<'_>> {
-        if has_family(&self.embedded, requested)? {
-            return Ok(ResolvedFont { family: requested.to_owned(), is_fallback: false, collection: &self.embedded });
+        if let Some(factory) = &self.factory {
+            if let Some(spec) = BUNDLED_FONTS.iter().find(|f| f.name.eq_ignore_ascii_case(requested)) {
+                return Ok(ResolvedFont { family: requested.to_owned(), is_fallback: false,
+                    source: FontSource::Embedded(factory, spec) });
+            }
         }
         let is_segoe_preset = requested.eq_ignore_ascii_case(crate::config::SEGOE_PRESET_FAMILY);
         if !is_segoe_preset && has_family(&self.system, requested)? {
-            return Ok(ResolvedFont { family: requested.to_owned(), is_fallback: false, collection: &self.system });
+            return Ok(ResolvedFont { family: requested.to_owned(), is_fallback: false, source: FontSource::System(&self.system) });
         }
         let (family, collection) = &self.segoe;
         let collection = collection.as_ref().map_or(&self.system, |fonts| -> &IDWriteFontCollection { fonts });
-        Ok(ResolvedFont { family: (*family).to_owned(), is_fallback: !is_segoe_preset, collection })
+        Ok(ResolvedFont { family: (*family).to_owned(), is_fallback: !is_segoe_preset, source: FontSource::System(collection) })
     }
 }
 
@@ -512,6 +544,8 @@ pub(super) struct Fonts {
     pub(super) play_mask: GlyphMask,
     pub(super) pause_mask: GlyphMask,
     pub(super) note_mask: GlyphMask,
+    // Keep last so text formats drop before the bundled font collection and loader unregister.
+    bundled: Option<Rc<BundledFamily>>,
 }
 
 pub(super) unsafe fn font(
@@ -602,12 +636,27 @@ pub(super) unsafe fn ensure_fonts_for(
         cache.clear_text();
         cache.clear_static_base();
         let resolved = catalog.resolve_font_family(requested)?;
+        // Settings can query a name without registering a loader. Only a live
+        // text format needs the family. Reuse it across scale and CJK changes.
+        let mut bundled = None;
+        let collection: &IDWriteFontCollection = match resolved.source {
+            FontSource::System(system) => system,
+            FontSource::Embedded(factory, spec) => {
+                let active = slot.as_ref().filter(|f| f.requested.eq_ignore_ascii_case(requested))
+                    .and_then(|f| f.bundled.clone());
+                let family = match active {
+                    Some(loaded) => loaded,
+                    None => Rc::new(FontCatalog::load_bundled(factory, spec)?),
+                };
+                &bundled.insert(family).collection
+            }
+        };
         let name = HSTRING::from(resolved.family.as_str());
         let family = PCWSTR(name.as_ptr());
         let title = font(
             write,
             family,
-            Some(resolved.collection),
+            Some(collection),
             title_size * scale,
             DWRITE_FONT_WEIGHT_SEMI_BOLD,
             false,
@@ -615,7 +664,7 @@ pub(super) unsafe fn ensure_fonts_for(
         let artist = font(
             write,
             family,
-            Some(resolved.collection),
+            Some(collection),
             artist_size * scale,
             DWRITE_FONT_WEIGHT_NORMAL,
             false,
@@ -686,6 +735,7 @@ pub(super) unsafe fn ensure_fonts_for(
             play_mask,
             pause_mask,
             note_mask,
+            bundled,
         });
     }
     Ok(())
@@ -746,6 +796,7 @@ mod tests {
                 assert_eq!(fonts.title.cjk.is_some(), custom);
                 assert_eq!(fonts.artist.cjk.is_some(), custom);
             }
+            assert!(slot.as_ref().is_some_and(|f| f.bundled.is_none()));
         }
         Ok(())
     }
@@ -755,31 +806,66 @@ mod tests {
         unsafe {
             let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_ISOLATED)?;
             let catalog = FontCatalog::new(&write)?;
-            for preset in [FontPreset::Inter, FontPreset::Plex] {
+            for (index, preset) in [FontPreset::Inter, FontPreset::Plex].into_iter().enumerate() {
                 let resolved = catalog.resolve_font_family(preset.family())?;
                 assert!(!resolved.is_fallback);
-                assert!(std::ptr::eq(resolved.collection, &*catalog.embedded));
+                let FontSource::Embedded(factory, spec) = resolved.source else { return Err(E_FAIL.into()) };
+                let loaded = FontCatalog::load_bundled(factory, spec)?;
+                let collection = &loaded.collection;
+                assert_eq!(loaded._registration.loader.GetFileCount(), 2);
+                assert!(!has_family(collection, BUNDLED_FONTS[1 - index].name)?);
                 let name = HSTRING::from(resolved.family.as_str());
                 let name = PCWSTR(name.as_ptr());
-                let mut index = 0;
+                let mut family_index = 0;
                 let mut found = BOOL::default();
-                resolved.collection.FindFamilyName(name, &mut index, &mut found)?;
+                collection.FindFamilyName(name, &mut family_index, &mut found)?;
                 assert!(found.as_bool());
-                let family = resolved.collection.GetFontFamily(index)?;
+                let family = collection.GetFontFamily(family_index)?;
                 for weight in [DWRITE_FONT_WEIGHT_NORMAL, DWRITE_FONT_WEIGHT_SEMI_BOLD] {
                     let matched = family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?;
                     assert_eq!(matched.GetWeight(), weight, "{}", resolved.family);
-                    let format = font(&write, name, Some(resolved.collection), 16.0, weight, false)?;
+                    let format = font(&write, name, Some(collection), 16.0, weight, false)?;
                     let mask = rasterize_text(&write, "Cattleya", &format, 100.0, 24.0)?;
                     assert!(mask.alpha.iter().any(|&a| a > 0));
                 }
             }
             let system = catalog.resolve_font_family(SEGOE_PRESET_FAMILY)?;
             assert!(!system.is_fallback);
-            assert!(has_family(system.collection, &system.family)?);
+            let FontSource::System(collection) = system.source else { return Err(E_FAIL.into()) };
+            assert!(has_family(collection, &system.family)?);
             let missing = catalog.resolve_font_family("Cattleya Test Font That Does Not Exist")?;
             assert!(missing.is_fallback);
             assert_eq!(missing.family, system.family);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn only_the_active_embedded_family_is_retained() -> Result<()> {
+        unsafe {
+            let write = DWriteCreateFactory::<IDWriteFactory2>(DWRITE_FACTORY_TYPE_ISOLATED)?;
+            let catalog = FontCatalog::new(&write)?;
+            let mut slot = None;
+            let mut cache = Cache::default();
+            let mut c = Config::default();
+            let mut select = |name: &str, scale| -> Result<_> {
+                c.set_font_family(name.into());
+                ensure_fonts_for(&write, &catalog, w!("Segoe UI"), &mut slot, &mut cache, &c, scale)?;
+                let fonts = slot.as_ref().ok_or(E_FAIL)?;
+                let mask = fonts.title.rasterize(&write, "Cattleya", 160., 40.)?;
+                assert!(mask.alpha.iter().any(|&a| a > 0));
+                Ok(fonts.bundled.as_ref().map(Rc::downgrade))
+            };
+            for system in [SEGOE_PRESET_FAMILY, "Consolas", "Cattleya Missing Family"] {
+                assert!(select(system, 1.)?.is_none());
+            }
+            let inter = select("iNtEr", 1.)?.ok_or(E_FAIL)?;
+            assert!(inter.ptr_eq(&select("Inter", 1.5)?.ok_or(E_FAIL)?));
+            let plex = select("IBM Plex Sans", 1.5)?.ok_or(E_FAIL)?;
+            assert!(inter.upgrade().is_none());
+            assert!(select(SEGOE_PRESET_FAMILY, 1.5)?.is_none());
+            assert!(plex.upgrade().is_none());
+            assert!(select("Inter", 1.)?.is_some());
         }
         Ok(())
     }

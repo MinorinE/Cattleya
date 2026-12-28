@@ -3,12 +3,12 @@ use super::theme::{extract_ambient, ThemePalette};
 use super::Cache;
 use crate::config::{Config, CoverTransition, Theme};
 use crate::smtc::MediaSnapshot;
+use std::sync::Arc;
 use std::time::Instant;
 use windows::core::{Error, Result};
 use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
 use windows::Win32::Graphics::Imaging::*;
 use windows::Win32::System::Com::{CoCreateInstance, CLSCTX_INPROC_SERVER};
-use windows::Win32::UI::Shell::SHCreateMemStream;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct CoverId {
@@ -20,13 +20,13 @@ impl CoverId {
     pub(super) fn of(media: &MediaSnapshot) -> Self {
         Self {
             hash: media.cover_hash,
-            len: media.cover_bytes.len(),
+            len: media.thumbnail.len,
         }
     }
 }
 
 pub(super) struct CoverFade {
-    old: Image,
+    old: Arc<Image>,
     style: CoverTransition,
     direction: f32,
     start: Instant,
@@ -96,7 +96,10 @@ impl Cache {
     unsafe fn decode(bytes: &[u8], limit: u32) -> Result<Image> {
         let wic: IWICImagingFactory =
             CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER)?;
-        let stream = SHCreateMemStream(Some(bytes)).ok_or_else(|| Error::from(E_OUTOFMEMORY))?;
+        // WIC reads this borrowed slice only until CopyPixels returns. Drop
+        // the stream and all dependent COM objects before releasing the bytes.
+        let stream = wic.CreateStream()?;
+        stream.InitializeFromMemory(bytes)?;
         let decoder =
             wic.CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)?;
         let frame = decoder.GetFrame(0)?;
@@ -147,7 +150,7 @@ impl Cache {
     }
 
     pub(super) unsafe fn update_cover(&mut self, media: Option<&MediaSnapshot>, style: CoverTransition, animate: bool, now: Instant) {
-        let Some(m) = media.filter(|m| !m.cover_bytes.is_empty()) else {
+        let Some(m) = media.filter(|m| m.thumbnail.len != 0) else {
             self.cover = None;
             self.cover_id = None;
             self.attempted_cover = None;
@@ -158,21 +161,30 @@ impl Cache {
         };
         // Metadata and thumbnail notifications can arrive in different snapshots.
         let id = Some(CoverId::of(m));
+        let decoded = m.thumbnail.image(|bytes| {
+            if self.cover_id == id { return self.cover.clone(); }
+            if self.attempted_cover == id { return None; }
+            match Self::decode(bytes, 256) {
+                Ok(image) => Some(Arc::new(image)),
+                Err(err) => {
+                    crate::log(format_args!("WARN cover decode: {err}"));
+                    None
+                }
+            }
+        });
         if self.attempted_cover == id { return; }
         self.attempted_cover = id;
         if self.cover_id == id { return; }
-        match Self::decode(&m.cover_bytes, 256) {
-            Ok(decoded) => {
-                let previous = self.previous_click.take().is_some_and(|click|
-                    now.saturating_duration_since(click).as_millis() < 2500);
-                self.ambient = Some(extract_ambient(&decoded));
-                self.fade = self.cover.replace(decoded).filter(|_| animate).map(|old| CoverFade {
-                    old, style, direction: if previous { -1.0 } else { 1.0 },
-                    start: Instant::now(), progress: 0.0,
-                });
-                self.cover_id = id;
-            }
-            Err(err) => crate::log(format_args!("WARN cover decode: {err}")),
+        if let Some(decoded) = decoded {
+            let previous = self.previous_click.take().is_some_and(|click|
+                now.saturating_duration_since(click).as_millis() < 2500);
+            self.placeholder = None;
+            self.ambient = Some(extract_ambient(&decoded));
+            self.fade = self.cover.replace(decoded).filter(|_| animate).map(|old| CoverFade {
+                old, style, direction: if previous { -1.0 } else { 1.0 },
+                start: Instant::now(), progress: 0.0,
+            });
+            self.cover_id = id;
         }
     }
 
@@ -203,7 +215,7 @@ mod tests {
         MediaSnapshot {
             track_id: 0, ncm_id: None, liked: None, order: Default::default(), timeline: None, app: String::new(), status: "",
             title: String::new(), artist: String::new(), album: String::new(),
-            cover_hash: hash, cover_bytes: bytes.into(),
+            cover_hash: hash, thumbnail: Arc::new(crate::smtc::Thumbnail::new(bytes.to_vec())),
         }
     }
 
@@ -237,7 +249,7 @@ mod tests {
         let repeat = snapshot(2, &bmp); // same identity as bad: would succeed if retried
         let next = snapshot(3, &bmp);
         let _apartment = unsafe { Apartment::enter()? };
-        let mut cache = Cache::default();
+        let mut cache = Cache { placeholder: Some(unsafe { app_image(256)? }), ..Default::default() };
         let update = |m: &MediaSnapshot, cache: &mut Cache| unsafe {
             cache.update_cover(Some(m), CoverTransition::Lens, true, Instant::now());
         };
@@ -254,6 +266,10 @@ mod tests {
         }
         update(&next, &mut cache);
         assert!(cache.cover_id == Some(CoverId::of(&next)) && cache.fade.is_some());
+        assert!(cache.placeholder.is_none());
+        unsafe { cache.update_cover(None, CoverTransition::Lens, true, Instant::now()); }
+        assert!(cache.cover.is_none() && cache.fade.is_none());
+        assert!(cache.placeholder.is_none()); // the next visible draw recreates it
         Ok(())
     }
 }

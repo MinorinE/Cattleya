@@ -58,13 +58,18 @@ extern "system" {
     fn GetCurrentProcess() -> HANDLE;
     fn GetProcessHeap() -> HANDLE;
     fn HeapCompact(heap: HANDLE, flags: u32) -> usize;
+    fn HeapSetInformation(heap: HANDLE, class: i32, info: *const core::ffi::c_void, len: usize) -> i32;
     fn SetProcessWorkingSetSize(process: HANDLE, min: usize, max: usize) -> i32;
 }
 
 pub(crate) unsafe fn trim_memory() {
-    let heap = GetProcessHeap();
-    if !heap.is_invalid() {
-        HeapCompact(heap, 0);
+    use windows::Win32::System::SystemServices::{HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, HEAP_OPTIMIZE_RESOURCES_INFORMATION};
+    // HeapOptimizeResources asks Windows to decommit unused heap pages,
+    // including free LFH blocks left over from startup or the settings UI.
+    let info = HEAP_OPTIMIZE_RESOURCES_INFORMATION { Version: HEAP_OPTIMIZE_RESOURCES_CURRENT_VERSION, Flags: 0 };
+    if HeapSetInformation(HANDLE::default(), 3, std::ptr::from_ref(&info).cast(), std::mem::size_of_val(&info)) == 0 {
+        let heap = GetProcessHeap();
+        if !heap.is_invalid() { HeapCompact(heap, 0); }
     }
     SetProcessWorkingSetSize(GetCurrentProcess(), usize::MAX, usize::MAX);
 }
@@ -108,6 +113,18 @@ fn diagnostics_enabled(args: impl Iterator<Item = std::ffi::OsString>) -> bool {
     args.eq([std::ffi::OsString::from("--diagnostics")])
 }
 
+fn is_normal_launch<I, S>(args: I, update_resume: bool) -> bool
+where
+    I: IntoIterator<Item = S>,
+    S: AsRef<std::ffi::OsStr>,
+{
+    !update_resume && args.into_iter().next().is_none()
+}
+
+fn should_show_welcome(normal_launch: bool, source: config::ConfigSource) -> bool {
+    normal_launch && source == config::ConfigSource::CreatedDefault
+}
+
 fn init_log() -> io::Result<()> {
     let exe = std::env::current_exe()?;
     let path = exe.with_file_name("debug.log");
@@ -136,8 +153,9 @@ fn main() -> ExitCode {
         // Installation folders are often read-only. Logging is never required.
         let _ = init_log();
     }
+    let normal_launch = is_normal_launch(std::env::args_os().skip(1), backup.is_some());
     let recovery = backup.as_ref().map(|backup| backup.path().to_owned());
-    match unsafe { run(backup) } {
+    match unsafe { run(backup, normal_launch) } {
         Ok(()) => {
             log(format_args!("Clean exit: window class unregistered and GDI resources released"));
             ExitCode::SUCCESS
@@ -159,7 +177,7 @@ fn main() -> ExitCode {
     }
 }
 
-unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
+unsafe fn run(backup: Option<updater::Backup>, normal_launch: bool) -> Result<()> {
     let awareness = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
     match awareness {
         Ok(()) => log(format_args!("SetProcessDpiAwarenessContext(PerMonitorAwareV2): OK")),
@@ -168,7 +186,9 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
     let module = GetModuleHandleW(None)?;
     let instance = HINSTANCE::from(module);
     let cursor = LoadCursorW(None, IDC_ARROW)?;
-    let config = with_system_autostart(config::Config::load());
+    let (loaded, config_source) = config::Config::load();
+    let config = with_system_autostart(loaded);
+    let show_welcome = should_show_welcome(normal_launch, config_source);
     CONFIG.with(|slot| *slot.borrow_mut() = config.clone());
     let class_name = w!("CattleyaWindowClass");
     let icon = desktop::window_icon(instance);
@@ -196,7 +216,7 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
         let result = CreateWindowExW(
             style, class_name, w!("Cattleya"), WS_POPUP, x, y, width, height, None, None, instance, None,
         ).and_then(|hwnd| {
-            let result = show_and_dispatch(hwnd, &config, backup, seed.is_some());
+            let result = show_and_dispatch(hwnd, &config, backup, seed.is_some(), show_welcome);
             if IsWindow(hwnd).as_bool() { destroy_main(hwnd)?; }
             result
         });
@@ -209,7 +229,7 @@ unsafe fn run(backup: Option<updater::Backup>) -> Result<()> {
 }
 
 unsafe fn show_and_dispatch(
-    hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>, monitor_seeded: bool,
+    hwnd: HWND, config: &config::Config, backup: Option<updater::Backup>, monitor_seeded: bool, show_welcome: bool,
 ) -> Result<()> {
     if !monitor_seeded {
         let dpi = GetDpiForWindow(hwnd);
@@ -259,10 +279,12 @@ unsafe fn show_and_dispatch(
     raise_above_taskbar(hwnd);
     runtime::start_workers(hwnd, config)?;
     sync_audio();
-    trim_memory();
     let result = install_tray(hwnd).and_then(|registered| {
         if let Some(old) = backup.filter(|_| registered) {
             if let Err(err) = old.cleanup() { log(format_args!("WARN retained update backup: {err}")); }
+        }
+        if show_welcome {
+            warn("open welcome", settings::open_welcome(hwnd));
         }
         dispatch_messages(hwnd, timer)
     });

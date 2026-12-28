@@ -410,26 +410,44 @@ pub(crate) fn app_data_dir() -> io::Result<PathBuf> {
         .ok_or_else(|| io::Error::new(io::ErrorKind::NotFound, "APPDATA is not an absolute path"))
 }
 
-fn config_text() -> io::Result<(PathBuf, String)> {
-    let path = app_data_dir()?.join("config.ini");
-    let text = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
-    Ok((path, text))
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ConfigSource {
+    Existing,
+    Migrated,
+    CreatedDefault,
+    FallbackDefault,
 }
 
-fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<String> {
+fn config_text() -> io::Result<(PathBuf, String, ConfigSource)> {
+    let path = app_data_dir()?.join("config.ini");
+    let (text, source) = load_or_migrate(&path, &std::env::current_exe()?.with_file_name("config.ini"))?;
+    Ok((path, text, source))
+}
+
+fn load_or_migrate(path: &Path, legacy: &Path) -> io::Result<(String, ConfigSource)> {
+    load_or_migrate_with(path, legacy, |target, text| write_atomic(target, text, false))
+}
+
+fn load_or_migrate_with(
+    path: &Path,
+    legacy: &Path,
+    publish: impl FnOnce(&Path, &str) -> io::Result<()>,
+) -> io::Result<(String, ConfigSource)> {
     match fs::read_to_string(path) {
-        Ok(text) => return Ok(text),
+        Ok(text) => return Ok((text, ConfigSource::Existing)),
         Err(err) if err.kind() == io::ErrorKind::NotFound => {}
         Err(err) => return Err(err),
     }
-    let text = match fs::read_to_string(legacy) {
-        Ok(text) => text, // Preserve comments, unknown keys, BOM and line endings; leave the original intact.
-        Err(err) if err.kind() == io::ErrorKind::NotFound => Config::template(),
+    let (text, created_source) = match fs::read_to_string(legacy) {
+        Ok(text) => (text, ConfigSource::Migrated), // Preserve comments, unknown keys, BOM and line endings; leave the original intact.
+        Err(err) if err.kind() == io::ErrorKind::NotFound => (Config::template(), ConfigSource::CreatedDefault),
         Err(err) => return Err(err),
     };
-    match write_atomic(path, &text, false) {
-        Ok(()) => Ok(text),
-        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => fs::read_to_string(path),
+    match publish(path, &text) {
+        Ok(()) => Ok((text, created_source)),
+        Err(err) if err.kind() == io::ErrorKind::AlreadyExists => {
+            Ok((fs::read_to_string(path)?, ConfigSource::Existing))
+        }
         Err(err) => Err(err),
     }
 }
@@ -549,26 +567,51 @@ impl Config {
     }
 
     pub fn save(&self) -> io::Result<()> {
-        let (path, original) = config_text()?;
+        let (path, original, _) = config_text()?;
         write_atomic(&path, &self.serialize(&original), true)
     }
 
     pub(crate) fn read_saved() -> io::Result<Self> {
-        let (_, text) = config_text()?;
+        let (_, text, _) = config_text()?;
         Ok(Self::parse(&text, crate::log).0)
     }
 
-    pub fn load() -> Self {
-        Self::load_at_startup().unwrap_or_else(|err| {
-            crate::log(format_args!("WARN config.ini: {err}; using defaults"));
-            Self::default()
+    pub(crate) fn load() -> (Self, ConfigSource) {
+        Self::load_from(config_text().map(|(_, text, source)| (text, source)), |config| {
+            update_keys(&[
+                ("dock_mode", config.dock_mode.as_str()),
+                ("card_style", config.card_style.as_str()),
+            ]);
         })
+    }
+
+    fn load_from(
+        result: io::Result<(String, ConfigSource)>,
+        on_legacy_portrait: impl FnOnce(&Self),
+    ) -> (Self, ConfigSource) {
+        match result {
+            Ok((text, source)) => {
+                let (config, legacy_portrait) = Self::parse(&text, crate::log);
+                if legacy_portrait {
+                    on_legacy_portrait(&config);
+                }
+                (config, source)
+            }
+            Err(err) => {
+                crate::log(format_args!("WARN config.ini: {err}; using defaults"));
+                (Self::default(), ConfigSource::FallbackDefault)
+            }
+        }
     }
 
     // An explicit reload must never turn a missing or broken file into a
     // request to disable history and discard the user's in-memory entries.
     pub(crate) fn reload() -> io::Result<Self> {
-        let text = fs::read_to_string(app_data_dir()?.join("config.ini"))?;
+        Self::reload_from_path(&app_data_dir()?.join("config.ini"))
+    }
+
+    fn reload_from_path(path: &Path) -> io::Result<Self> {
+        let text = fs::read_to_string(path)?;
         Self::validated_reload(&text)
     }
 
@@ -582,15 +625,6 @@ impl Config {
             error.get_or_insert_with(|| io::Error::new(io::ErrorKind::InvalidData, warning.to_string()));
         });
         error.map_or(Ok(config), Err)
-    }
-
-    fn load_at_startup() -> io::Result<Self> {
-        let (_, text) = config_text()?;
-        let (config, legacy_portrait) = Self::parse(&text, crate::log);
-        if legacy_portrait {
-            update_keys(&[("dock_mode", config.dock_mode.as_str()), ("card_style", config.card_style.as_str())]);
-        }
-        Ok(config)
     }
 
     fn parse(text: &str, mut warn: impl FnMut(std::fmt::Arguments<'_>)) -> (Self, bool) {
@@ -689,7 +723,7 @@ impl FpsMode {
 }
 
 pub(crate) fn write_keys(pairs: &[(&str, &str)]) -> io::Result<()> {
-    let (path, original) = config_text()?;
+    let (path, original, _) = config_text()?;
     write_atomic(&path, &replace_keys(&original, pairs), true)
 }
 
@@ -898,24 +932,150 @@ mod tests {
         }
     }
 
-    #[test]
-    fn appdata_migration_does_not_replace_either_copy() -> io::Result<()> {
-        let root = std::env::temp_dir().join(format!("cattleya-migration-{}-{}",
+    fn temp_root(label: &str) -> io::Result<PathBuf> {
+        let root = std::env::temp_dir().join(format!("cattleya-{label}-{}-{}",
             std::process::id(), std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH).map_err(io::Error::other)?.as_nanos()));
         fs::create_dir(&root)?;
+        Ok(root)
+    }
+
+    #[test]
+    fn appdata_migration_does_not_replace_either_copy() -> io::Result<()> {
+        let root = temp_root("migration")?;
         let target = root.join("Roaming").join("Cattleya").join("config.ini");
         let legacy = root.join("config.ini");
         let source = "\u{feff}; 旧设置\r\nui_scale=1.23\r\nunknown=x";
         fs::write(&legacy, source)?;
-        assert_eq!(load_or_migrate(&target, &legacy)?, source);
+        assert_eq!(load_or_migrate(&target, &legacy)?, (source.to_owned(), ConfigSource::Migrated));
         assert_eq!(fs::read_to_string(&target)?, source);
+        assert_eq!(fs::read_to_string(&legacy)?, source);
         fs::write(&target, "card_scale=0.95")?;
         assert_eq!(write_atomic(&target, source, false).err().map(|e| e.kind()), Some(io::ErrorKind::AlreadyExists));
-        assert_eq!(load_or_migrate(&target, &legacy)?, "card_scale=0.95");
+        assert_eq!(load_or_migrate(&target, &legacy)?, ("card_scale=0.95".to_owned(), ConfigSource::Existing));
         fs::remove_file(&legacy)?;
         fs::remove_file(&target)?;
-        assert_eq!(load_or_migrate(&target, &legacy)?, Config::template());
+        assert_eq!(load_or_migrate(&target, &legacy)?, (Config::template(), ConfigSource::CreatedDefault));
+        assert_eq!(load_or_migrate(&target, &legacy)?, (Config::template(), ConfigSource::Existing));
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn config_source_reports_existing_invalid_without_creating_welcome() -> io::Result<()> {
+        let root = temp_root("existing-invalid")?;
+        let target = root.join("config.ini");
+        let legacy = root.join("legacy.ini");
+        fs::write(&target, "width=invalid\n")?;
+        let (config, source) = Config::load_from(load_or_migrate(&target, &legacy), |_| panic!("unexpected portrait rewrite"));
+        assert_eq!(source, ConfigSource::Existing);
+        assert_eq!(config.width, Config::default().width);
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn competitor_winning_already_exists_always_reports_existing() -> io::Result<()> {
+        let root = temp_root("race")?;
+        let legacy = root.join("legacy.ini");
+
+        // 1. Competitor writes the exact default template before our publish runs.
+        let target_template = root.join("t1").join("config.ini");
+        let (text, source) = load_or_migrate_with(&target_template, &legacy, |path, attempted| {
+            write_atomic(path, &Config::template(), false)?;
+            write_atomic(path, attempted, false)
+        })?;
+        assert_eq!(source, ConfigSource::Existing);
+        assert_eq!(text, Config::template());
+        assert_eq!(fs::read_to_string(&target_template)?, Config::template());
+
+        // 2. Competitor writes a custom config when neither target nor legacy existed.
+        let target_custom = root.join("t2").join("config.ini");
+        let winner = "card_scale=0.88";
+        let (text, source) = load_or_migrate_with(&target_custom, &legacy, |path, attempted| {
+            write_atomic(path, winner, false)?;
+            write_atomic(path, attempted, false)
+        })?;
+        assert_eq!(source, ConfigSource::Existing);
+        assert_eq!(text, winner);
+        assert_eq!(fs::read_to_string(&target_custom)?, winner);
+
+        // 3. Competitor writes a custom config while a legacy file exists.
+        fs::write(&legacy, "card_scale=1.20")?;
+        let target_legacy = root.join("t3").join("config.ini");
+        let winner_legacy = "card_scale=0.77";
+        let (text, source) = load_or_migrate_with(&target_legacy, &legacy, |path, attempted| {
+            write_atomic(path, winner_legacy, false)?;
+            write_atomic(path, attempted, false)
+        })?;
+        assert_eq!(source, ConfigSource::Existing);
+        assert_eq!(text, winner_legacy);
+        assert_eq!(fs::read_to_string(&target_legacy)?, winner_legacy);
+        assert_eq!(fs::read_to_string(&legacy)?, "card_scale=1.20");
+
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn load_failures_fall_back_to_defaults_without_welcome_source() -> io::Result<()> {
+        let root = temp_root("fallback")?;
+        let legacy_missing = root.join("missing-legacy.ini");
+
+        // 1. Publish fails with PermissionDenied.
+        let target_denied = root.join("denied").join("config.ini");
+        let denied = load_or_migrate_with(&target_denied, &legacy_missing, |_, _| {
+            Err(io::Error::new(io::ErrorKind::PermissionDenied, "denied"))
+        });
+        let (config, source) = Config::load_from(denied, |_| panic!("unexpected portrait rewrite"));
+        assert_eq!(source, ConfigSource::FallbackDefault);
+        assert!(config == Config::default());
+
+        // 2. Target path is unreadable (a directory).
+        let target_dir = root.join("target-dir");
+        fs::create_dir(&target_dir)?;
+        let (config, source) = Config::load_from(load_or_migrate(&target_dir, &legacy_missing), |_| {});
+        assert_eq!(source, ConfigSource::FallbackDefault);
+        assert!(config == Config::default());
+
+        // 3. Legacy path is unreadable (a directory).
+        let target_missing = root.join("unwritten").join("config.ini");
+        let legacy_dir = root.join("legacy-dir");
+        fs::create_dir(&legacy_dir)?;
+        let (config, source) = Config::load_from(load_or_migrate(&target_missing, &legacy_dir), |_| {});
+        assert_eq!(source, ConfigSource::FallbackDefault);
+        assert!(config == Config::default());
+        assert!(!target_missing.exists());
+
+        // 4. AlreadyExists followed by unreadable target (directory created before publish).
+        let target_race_dir = root.join("race-dir");
+        let race_err = load_or_migrate_with(&target_race_dir, &legacy_missing, |path, _| {
+            fs::create_dir(path)?;
+            Err(io::Error::new(io::ErrorKind::AlreadyExists, "exists"))
+        });
+        let (config, source) = Config::load_from(race_err, |_| {});
+        assert_eq!(source, ConfigSource::FallbackDefault);
+        assert!(config == Config::default());
+
+        fs::remove_dir_all(root)
+    }
+
+    #[test]
+    fn explicit_reload_from_path_never_initializes_or_migrates() -> io::Result<()> {
+        let root = temp_root("reload-contract")?;
+        let target = root.join("Roaming").join("Cattleya").join("config.ini");
+        let legacy = root.join("config.ini");
+        fs::write(&legacy, "card_scale=1.20")?;
+
+        assert_eq!(Config::reload_from_path(&target).err().map(|e| e.kind()), Some(io::ErrorKind::NotFound));
+        assert!(!target.exists());
+        assert!(!target.parent().unwrap().exists());
+
+        fs::create_dir_all(target.parent().unwrap())?;
+        fs::write(&target, "")?;
+        assert_eq!(Config::reload_from_path(&target).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+        fs::write(&target, "width=nope\n")?;
+        assert_eq!(Config::reload_from_path(&target).err().map(|e| e.kind()), Some(io::ErrorKind::InvalidData));
+        fs::write(&target, "width=480\n")?;
+        assert_eq!(Config::reload_from_path(&target)?.width, 480);
+
         fs::remove_dir_all(root)
     }
 }

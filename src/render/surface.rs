@@ -345,15 +345,37 @@ impl<'a> Surface<'a> {
         (self.xform_rect(band), self.clip.into(), self.opacity * alpha)
     }
 
+    #[cfg(test)]
     pub(super) fn pixels(&self) -> &[u32] {
         self.pixels
     }
 
-    pub(super) fn copy_from(&mut self, src: &[u32]) -> bool {
-        if self.pixels.len() != src.len() {
-            return false;
-        }
-        self.pixels.copy_from_slice(src);
+    // A settled card occupies just part of the transparent L3 canvas. Only a
+    // fresh draw can change its bounds, and that draw clears the entire DIB.
+    fn region(&mut self, r: RECT) -> Option<(usize, usize, impl Iterator<Item = &mut [u32]>)> {
+        if r.left < 0 || r.top < 0 || r.right > self.w || r.bottom > self.h
+            || r.left >= r.right || r.top >= r.bottom { return None; }
+        let stride = self.w as usize;
+        let width = (r.right - r.left) as usize;
+        let count = width * (r.bottom - r.top) as usize;
+        let rows = self.pixels[r.top as usize * stride..r.bottom as usize * stride]
+            .chunks_exact_mut(stride).map(move |row| &mut row[r.left as usize..r.right as usize]);
+        Some((width, count, rows))
+    }
+
+    pub(super) fn save_region(&mut self, r: RECT, dest: &mut Vec<u32>) -> bool {
+        let Some((_, count, rows)) = self.region(r) else { return false };
+        dest.clear();
+        if dest.capacity() > count { *dest = Vec::new(); }
+        if dest.try_reserve_exact(count).is_err() { return false; }
+        for row in rows { dest.extend_from_slice(row); }
+        true
+    }
+
+    pub(super) fn restore_region(&mut self, r: RECT, src: &[u32]) -> bool {
+        let Some((width, count, rows)) = self.region(r) else { return false };
+        if src.len() != count { return false; }
+        for (row, saved) in rows.zip(src.chunks_exact(width)) { row.copy_from_slice(saved); }
         true
     }
 
@@ -1013,6 +1035,26 @@ mod tests {
     }
 
     #[test]
+    fn steady_cache_packs_offset_rows_and_releases_larger_frames() {
+        let mut image = Image { w: 8, h: 7, pixels: (0..56).collect() };
+        let mut surface = Surface::from_image(&mut image);
+        let r = RECT { left: 2, top: 3, right: 6, bottom: 5 };
+        let mut saved = vec![0; 56];
+        assert!(surface.save_region(r, &mut saved));
+        assert_eq!(saved, [26, 27, 28, 29, 34, 35, 36, 37]);
+        assert!(saved.capacity() < 56);
+        surface.clear();
+        assert!(!surface.restore_region(r, &saved[1..]));
+        assert!(!surface.restore_region(RECT { left: -1, ..r }, &saved));
+        assert!(surface.pixels().iter().all(|&p| p == 0));
+        assert!(surface.restore_region(r, &saved));
+        for (i, &p) in surface.pixels().iter().enumerate() {
+            let inside = (2..6).contains(&(i % 8)) && (3..5).contains(&(i / 8));
+            assert_eq!(p, if inside { i as u32 } else { 0 });
+        }
+    }
+
+    #[test]
     fn restored_plate_and_identity_cover_layer_match_full_surface_pixels() {
         let tokens = ThemePalette::preset(Theme::Graphite);
         let cover = Image { w: 2, h: 2, pixels: vec![0, 0xffff0000, 0x80008000, 0xff0000ff] };
@@ -1028,7 +1070,7 @@ mod tests {
                 s.draw_card_plate(bounds, (0., 6. * k), alpha, &tokens, SurfaceStyle::Flat);
                 let mut hit = image(0xdeadbeef);
                 let mut cached = Surface::from_image(&mut hit);
-                assert!(cached.copy_from(s.pixels()));
+                assert!(cached.restore_region(RECT { left: 0, top: 0, right: w as i32, bottom: h as i32 }, s.pixels()));
                 cached.blit_cover_layer(&cover, tile, 3. * k, 1., 0., 0., 1., 1.);
                 cached.mask_card_corners(bounds, 6. * k, true);
 

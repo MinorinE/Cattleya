@@ -13,6 +13,32 @@ fn diagnostics_require_one_explicit_switch() {
 }
 
 #[test]
+fn welcome_only_shows_on_normal_launch_with_created_default_config() {
+    use config::ConfigSource::*;
+    assert!(is_normal_launch(std::iter::empty::<&str>(), false));
+    assert!(should_show_welcome(true, CreatedDefault));
+    for source in [Existing, Migrated, FallbackDefault] {
+        assert!(!should_show_welcome(true, source));
+        assert!(!should_show_welcome(false, source));
+    }
+
+    assert!(!is_normal_launch(std::iter::empty::<&str>(), true));
+    assert!(!should_show_welcome(is_normal_launch(["--cattleya-resume=abc"], true), CreatedDefault));
+    assert!(!should_show_welcome(is_normal_launch(std::iter::empty::<&str>(), true), CreatedDefault));
+
+    for args in [
+        &["--diagnostics"][..],
+        &["--notify"][..],
+        &["--preview"][..],
+        &["--unexpected"][..],
+    ] {
+        let normal = is_normal_launch(args, false);
+        assert!(!normal, "unexpected normal launch for {args:?}");
+        assert!(!should_show_welcome(normal, CreatedDefault));
+    }
+}
+
+#[test]
 fn suspending_a_presented_window_does_not_fall_through_to_close() -> Result<()> {
     unsafe {
         let instance = HINSTANCE::from(GetModuleHandleW(None)?);

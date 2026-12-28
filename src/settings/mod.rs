@@ -8,8 +8,10 @@ mod scene;
 mod schema;
 mod state;
 mod widgets;
+mod welcome;
+pub(super) use welcome::{is_dialog_message as is_welcome_message, open as open_welcome};
 
-use input::EditFont;
+use input::Edits;
 use mail_page::Action as MailAction;
 pub(crate) use mail_page::mail_updated;
 use quota_page::Action as QuotaAction;
@@ -184,11 +186,7 @@ struct Page {
     ui: RefCell<Ui>,
     graphics: RefCell<Graphics>,
     scale: Cell<f32>,
-    font: RefCell<Option<EditFont>>,
-    edits: Vec<(Key, HWND)>,
-    quota_secret: HWND,
-    mail_text: HWND,
-    mail_secret: HWND,
+    edits: Edits,
     timer: Cell<u32>,
     resize_modal: Cell<bool>,
     refresh_hz: Cell<u32>,
@@ -294,10 +292,7 @@ impl Page {
         let result = (|| -> Result<(Option<Instant>, Option<Instant>, bool)> {
             let mut gfx = self.graphics.borrow_mut();
             let size = self.client_size()?;
-            if size.cx != gfx.dib.size.cx || size.cy != gfx.dib.size.cy {
-                gfx.dib = Dib::new(size)?;
-                gfx.has_frame = false;
-            }
+            gfx.ensure_dib(size)?;
             self.ui.borrow_mut().bounds = area(
                 0.,
                 0.,
@@ -338,10 +333,16 @@ impl Page {
                 });
                 (alpha, animation, pending, done, redrawn)
             };
+            let dib = gfx.dib.as_ref().ok_or(E_FAIL)?;
             if redrawn {
-                self.composite_edit(&gfx.dib);
+                self.composite_edit(dib);
             }
-            gfx.dib.publish(self.hwnd, alpha, None)?;
+            dib.publish(self.hwnd, alpha, None)?;
+            // Windows keeps the published pixels. A fade or continuous gesture
+            // reuses its DIB, a settled page can redraw from the draft later.
+            if animation.is_none() && !self.resize_modal.get() && self.ui.borrow().pressed.is_none() {
+                gfx.release_dib();
+            }
             Ok((animation, pending, done))
         })();
         self.painting.set(false);
@@ -495,17 +496,12 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             size
         };
         let s = window_dpi as f32 / 96.;
-        let edits = input::create_edits(hwnd, instance)?;
         let p = Rc::new(Page {
             dirty: Cell::new(false),
             hwnd,
             main,
-            edits,
-            quota_secret: input::create_quota_secret(hwnd, instance)?,
-            mail_text: input::create_mail_text(hwnd, instance)?,
-            mail_secret: input::create_mail_secret(hwnd, instance)?,
+            edits: Edits::new(hwnd, instance),
             scale: Cell::new(s),
-            font: RefCell::default(),
             ui: RefCell::new(Ui::new(config)),
             graphics: RefCell::new(Graphics::new(s, size)?),
             timer: Cell::new(0),
@@ -519,7 +515,6 @@ unsafe fn open_at(main: HWND, target: Option<usize>) -> Result<()> {
             shutting_down: Cell::new(false),
         });
         PAGE.with(|slot| *slot.borrow_mut() = Some(p.clone()));
-        p.new_font()?;
         if let Some(i) = target {
             p.navigate(i);
         }
@@ -802,5 +797,160 @@ mod frame_tests {
         assert_eq!(period(FpsMode::Native, 480), Duration::from_nanos(2_083_333));
         assert_eq!(period(FpsMode::Fps60, 165), Duration::from_nanos(16_666_667));
         assert_eq!(period(FpsMode::Fps30, 165), Duration::from_nanos(33_333_333));
+    }
+
+    struct RendererGuard(Option<Renderer>);
+    impl Drop for RendererGuard {
+        fn drop(&mut self) {
+            crate::RENDERER.with(|slot| {
+                *slot.borrow_mut() = self.0.take();
+            });
+        }
+    }
+
+    unsafe fn test_page() -> Result<(HWND, Page, RendererGuard)> {
+        let renderer = Renderer::new(1.0)?;
+        let prev = crate::RENDERER.with(|slot| slot.replace(Some(renderer)));
+        let guard = RendererGuard(prev);
+        let instance = HINSTANCE::from(GetModuleHandleW(None)?);
+        let owner = CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            w!("STATIC"),
+            None,
+            WS_POPUP,
+            0,
+            0,
+            640,
+            480,
+            None,
+            None,
+            instance,
+            None,
+        )?;
+        let mut config = crate::CONFIG.with(|slot| slot.borrow().clone());
+        config.enable_quota = true;
+        config.enable_mail = true;
+        let graphics = Graphics::new(1.0, SIZE { cx: 640, cy: 480 })?;
+        let page = Page {
+            dirty: Cell::new(false),
+            hwnd: owner,
+            main: HWND::default(),
+            ui: RefCell::new(Ui::new(config)),
+            graphics: RefCell::new(graphics),
+            scale: Cell::new(1.0),
+            edits: Edits::new(owner, instance),
+            timer: Cell::new(0),
+            resize_modal: Cell::new(false),
+            refresh_hz: Cell::new(60),
+            animation_at: Cell::new(None),
+            effect_at: Cell::new(None),
+            queued: Cell::new(false),
+            programmatic: Cell::new(false),
+            painting: Cell::new(false),
+            shutting_down: Cell::new(false),
+        };
+        Ok((owner, page, guard))
+    }
+
+    #[test]
+    fn opening_and_closing_settings_without_editing_creates_no_native_edits_or_font() -> Result<()> {
+        unsafe {
+            let (owner, page, _guard) = test_page()?;
+            assert_eq!(page.edits.created_count(), 0);
+            assert!(!page.edits.has_font());
+            assert!(!page.editing_secret());
+
+            page.blur();
+            page.input(HWND::default(), true);
+            page.discard_quota();
+            page.discard_mail();
+            page.clear_mail_edits();
+            page.new_font()?;
+            page.close();
+
+            assert!(page.ui.borrow().fade.is_some_and(|f| f.to == 0));
+            assert_eq!(page.edits.created_count(), 0);
+            assert!(!page.edits.has_font());
+
+            DestroyWindow(owner)?;
+            drop(page);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn first_edit_paths_create_only_the_requested_native_edit_and_preserve_clearing_and_dpi() -> Result<()> {
+        unsafe {
+            let (owner, page, _guard) = test_page()?;
+            page.ui.borrow_mut().fade = Some(Fade {
+                start: Instant::now(),
+                from: 0,
+                to: 255,
+            });
+            page.show_edit(Width)?;
+            assert_eq!(page.edits.created_count(), 0);
+            assert!(!page.edits.has_font());
+
+            page.ui.borrow_mut().fade = None;
+            page.show_edit(Width)?;
+            assert_eq!(page.edits.created_count(), 1);
+            assert!(page.edits.has_font());
+            let width = page.edits.field(Width).expect("Width edit created");
+            assert_ne!(GetWindowLongW(width, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+            assert!(!page.editing_secret());
+            page.blur();
+            assert_eq!(GetWindowLongW(width, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+            assert!(page.ui.borrow().editing.is_none());
+
+            page.ui.borrow_mut().page = QUOTA_PAGE;
+            page.quota_action(QuotaAction::Input);
+            assert_eq!(page.edits.created_count(), 2);
+            assert!(page.editing_secret());
+            assert_eq!(page.edits.mail_text(), None);
+            assert_eq!(page.edits.mail_secret(), None);
+            let quota = page.edits.quota_secret().expect("quota secret created");
+            SetWindowTextW(quota, w!("fixture-secret"))?;
+            page.discard_quota();
+            assert_eq!(GetWindowTextLengthW(quota), 0);
+            assert_eq!(GetWindowLongW(quota, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+            assert!(!page.ui.borrow().quota.editing);
+
+            page.ui.borrow_mut().page = MAIL_PAGE;
+            page.mail_action(MailAction::Input(mail_page::Field::Address));
+            assert_eq!(page.edits.created_count(), 3);
+            assert_eq!(page.edits.mail_secret(), None);
+            assert!(!page.editing_secret());
+            let mail_plain = page.edits.mail_text().expect("mail text created");
+            page.blur();
+            assert_eq!(GetWindowLongW(mail_plain, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+
+            page.mail_action(MailAction::Input(mail_page::Field::Secret));
+            assert_eq!(page.edits.created_count(), 4);
+            assert!(page.editing_secret());
+            let mail_pw = page.edits.mail_secret().expect("mail secret created");
+            SetWindowTextW(mail_pw, w!("fixture-mail-pw"))?;
+            page.discard_mail();
+            assert_eq!(GetWindowTextLengthW(mail_pw), 0);
+            assert_eq!(GetWindowLongW(mail_pw, GWL_STYLE) & WS_VISIBLE.0 as i32, 0);
+
+            let f1 = HFONT(SendMessageW(width, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+            page.scale.set(1.5);
+            page.new_font()?;
+            assert_eq!(page.edits.created_count(), 4);
+            let f2 = HFONT(SendMessageW(width, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _);
+            assert!(!f2.is_invalid());
+            assert_ne!(f2, f1);
+            for h in [width, quota, mail_plain, mail_pw] {
+                assert_eq!(HFONT(SendMessageW(h, WM_GETFONT, WPARAM(0), LPARAM(0)).0 as *mut _), f2);
+            }
+            let mut logfont = LOGFONTW::default();
+            let size = std::mem::size_of::<LOGFONTW>() as i32;
+            assert_eq!(GetObjectW(f2, size, Some(std::ptr::addr_of_mut!(logfont).cast())), size);
+            assert_eq!(logfont.lfHeight, -(13. * 1.5_f32).round() as i32);
+
+            DestroyWindow(owner)?;
+            drop(page);
+        }
+        Ok(())
     }
 }

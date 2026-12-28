@@ -98,8 +98,8 @@ pub(super) fn module_bar_height(c: &Config) -> f32 {
     if c.toolbox_enabled() { 30.0 } else { 0.0 }
 }
 
-// Round the three extents once in client pixels. The transparent DIB does not
-// change size when the visible card opens, deepens, or changes module.
+// Round the three extents once in client pixels. Docked modes keep their
+// transparent margins for anchoring throughout the opening animation.
 struct Levels {
     folded: SIZE,
     open: SIZE,
@@ -147,6 +147,13 @@ fn levels(c: &Config, s: f32) -> Levels {
 
 pub(crate) fn physical_size(c: &Config, scale: f32) -> SIZE {
     levels(c, scale).canvas
+}
+
+// A floating card always starts at (0, 0). Reserve the larger canvas only
+// during L3 and its transition, never a different DIB on every spring tick.
+pub(super) fn frame_size(c: &Config, s: f32, depth: f32) -> SIZE {
+    let sizes = levels(c, s);
+    if c.dock_mode == DockMode::Floating && depth == 0.0 { sizes.open } else { sizes.canvas }
 }
 
 pub(super) fn deep_content_size(c: &Config, s: f32) -> (f32, f32) {
@@ -455,6 +462,27 @@ mod tests {
     use super::*;
     use crate::config::MAX_CORNER_RADIUS;
     use super::super::{CardManifest, ModuleView};
+
+    #[test]
+    fn compact_floating_window_matches_the_visible_plate_then_grows_once_for_depth() {
+        for card_style in CardStyle::ALL {
+            for dpi in [96, 120, 144, 192] {
+                let mut c = Config { card_style, dock_mode: DockMode::Floating, enable_shelf: true, ..Default::default() };
+                let s = effective_scale(&c, dpi);
+                let r = card_rect(&c, 1., s);
+                assert_eq!((r.left, r.top), (0, 0));
+                assert_eq!(frame_size(&c, s, 0.), SIZE { cx: r.right, cy: r.bottom });
+                assert!(r.bottom < physical_size(&c, s).cy);
+                for depth in [0.001, 0.5, 1.] {
+                    assert_eq!(frame_size(&c, s, depth), physical_size(&c, s));
+                }
+                for dock in [DockMode::Island, DockMode::IslandTop, DockMode::MiniLeft, DockMode::MiniRight, DockMode::Strip] {
+                    c.dock_mode = dock;
+                    assert_eq!(frame_size(&c, s, 0.), physical_size(&c, s));
+                }
+            }
+        }
+    }
 
     fn plan(c: &Config, dpi: u32, morph: f32, depth: f32, module: ActiveModule) -> CardManifest {
         CardManifest::sample(c, module, effective_scale(c, dpi), morph, depth, ModuleView::default())

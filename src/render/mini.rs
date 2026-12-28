@@ -591,7 +591,7 @@ mod tests {
                 frozen: false,
                 track_id: 1, start_ms: 500, position_ms: 1000, end_ms: 2500, captured_at: now,
             }),
-            status: "Playing", order: Default::default(), cover_hash: 0, cover_bytes: Default::default(),
+            status: "Playing", order: Default::default(), cover_hash: 0, thumbnail: Default::default(),
             title: String::new(), artist: String::new(), album: String::new(), app: String::new(),
         };
         let sample = |m: &MediaSnapshot, ms, progress, pace| {
@@ -737,7 +737,7 @@ mod tests {
         let now = Instant::now();
         let mut media = MediaSnapshot {
             track_id: 1, ncm_id: None, liked: None, timeline: None, status: "Playing",
-            order: Default::default(), cover_hash: 0, cover_bytes: Default::default(),
+            order: Default::default(), cover_hash: 0, thumbnail: Default::default(),
             title: String::new(), artist: String::new(), album: String::new(), app: String::new(),
         };
         for mini_style in [MiniStyle::HalfDisc, MiniStyle::Vinyl] {

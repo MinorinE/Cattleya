@@ -2,7 +2,7 @@
 use super::*;
 use crate::mail::{self, Provider};
 use mail_page::{account_auth_badge, provider_short, Action, Field, Tone, MAX_ACCOUNTS, PROVIDERS};
-use widgets::{button, effects, PALETTE};
+use widgets::{button, button_styled, effects, ButtonTone, PALETTE};
 
 const PROVIDER_GAP: f32 = 10.;
 const PROVIDER_HEIGHT: f32 = 28.;
@@ -37,6 +37,7 @@ pub(super) struct Layout {
     status_text: Box2,
     live_title: Box2,
     live_hint: Box2,
+    live_toggle: Box2,
     empty_hint: Option<Box2>,
     auth_status_rect: Option<Box2>,
 }
@@ -336,7 +337,10 @@ impl Ui {
         let live_title = area(h.x, y, (live_toggle.x - h.x - 12.).max(80.), 24.);
         let live_hint = area(h.x, y + 24., width, 18.);
         reveal_tops.push((ToggleLive, y));
-        targets.push((Hit::Mail(ToggleLive), live_toggle));
+        targets.push((
+            Hit::Mail(ToggleLive),
+            layout::switch_hit_rect(area(h.x, y, width, 44.), live_toggle, None),
+        ));
         y += 46.;
 
         let card2_bottom = y + 8.;
@@ -373,6 +377,7 @@ impl Ui {
             status_text,
             live_title,
             live_hint,
+            live_toggle,
             empty_hint,
             auth_status_rect,
         }
@@ -388,17 +393,8 @@ impl Ui {
             .into_iter()
             .find(|(a, _)| *a == action)
             .map_or(r.y, |(_, y)| y.min(r.y));
-        let view = self.viewport();
-        let previous = self.scroll;
-        let delta = if top < view.y + 8. {
-            top - view.y - 8.
-        } else {
-            (r.y + r.h + 10. - view.y - view.h).max(0.)
-        };
-        self.scroll = (previous + delta).clamp(0., self.scroll_limit());
-        self.scroll_goal = self.scroll;
-        self.springs.remove(&Motion::Scroll);
-        Some(r.offset(0., previous - self.scroll))
+        let shift = self.reveal_span(top, r.y + r.h, 8.);
+        Some(r.offset(0., shift))
     }
 }
 
@@ -422,12 +418,16 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
             }
             match action {
                 Delete => {
-                    let title = if u.mail.delete_armed { "确认删除" } else { "删除账号" };
+                    let (title, tone) = if u.mail.delete_armed {
+                        ("确认删除", ButtonTone::Danger)
+                    } else {
+                        ("删除账号", ButtonTone::Ghost)
+                    };
                     let prev_alpha = g.alpha;
                     if u.mail.has_load_error() {
                         g.alpha *= 0.45;
                     }
-                    button(g, surf, u, id, r, title, false);
+                    button_styled(g, surf, u, id, r, title, tone);
                     g.alpha = prev_alpha;
                 }
                 Save => {
@@ -451,7 +451,27 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
     g.stroke(surf, layout.editor_card, 12., PALETTE.line, 1.);
 
     let count_title = format!("已保存账号 ({}/{MAX_ACCOUNTS})", u.mail.profile.accounts.len());
-    g.text(surf, layout.accounts_header, &count_title, 0, LEFT, WHITE, 1.);
+    g.fill(
+        surf,
+        area(layout.accounts_header.x, layout.accounts_header.y + 8., 3., 12.),
+        1.5,
+        PALETTE.focus,
+        0.75,
+    );
+    g.text(
+        surf,
+        area(
+            layout.accounts_header.x + 9.,
+            layout.accounts_header.y,
+            (layout.accounts_header.w - 9.).max(0.),
+            layout.accounts_header.h,
+        ),
+        &count_title,
+        4,
+        LEFT,
+        WHITE,
+        1.,
+    );
     if let Some(empty) = layout.empty_hint {
         let msg = if u.mail.has_load_error() {
             "邮箱配置文件读取失败，已阻止覆盖；请检查文件后重新打开此页。"
@@ -462,7 +482,27 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
     }
 
     let editor_title = if u.mail.draft.existing { "编辑账号" } else { "新建账号" };
-    g.text(surf, layout.editor_header, editor_title, 0, LEFT, WHITE, 1.);
+    g.fill(
+        surf,
+        area(layout.editor_header.x, layout.editor_header.y + 6., 3., 12.),
+        1.5,
+        PALETTE.focus,
+        0.75,
+    );
+    g.text(
+        surf,
+        area(
+            layout.editor_header.x + 9.,
+            layout.editor_header.y,
+            (layout.editor_header.w - 9.).max(0.),
+            layout.editor_header.h,
+        ),
+        editor_title,
+        4,
+        LEFT,
+        WHITE,
+        1.,
+    );
 
     for item in layout.labels {
         g.text(surf, item.rect, item.text, 0, LEFT, PALETTE.fg, if item.dim { 0.45 } else { 0.86 });
@@ -623,7 +663,7 @@ pub(super) unsafe fn draw(g: &mut Canvas, surf: &mut Surface<'_>, u: &mut Ui, fo
                 g.alpha = prev_alpha;
             }
             CancelAuth => button(g, surf, u, id, r, "取消授权", false),
-            ToggleLive => widgets::toggle(g, surf, r, flag(draft_live), effects(u, id)),
+            ToggleLive => widgets::toggle(g, surf, layout.live_toggle, flag(draft_live), effects(u, id)),
             Delete | Save => (),
         }
     }
