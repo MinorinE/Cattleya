@@ -40,7 +40,7 @@ use frame::{dispatch_messages, redraw, refresh_hz, FrameTimer, PACE, REFRESH_HZ}
 use interaction::{finish_resize, on_card, position, DEEP_T, MODULE, MORPH};
 use render::{ActiveModule, Pace};
 use runtime::{
-    apply_modules, stop_lyrics, stop_notifications, stop_quota, sync_audio, sync_lyrics,
+    apply_modules, replay_lyrics, stop_lyrics, stop_notifications, stop_quota, sync_audio, sync_lyrics,
     CLIPBOARD, CONFIG, LYRICS, MAIN_HWND, NOTIFICATIONS, QUOTA, RENDERER, TODOS, WORKER,
 };
 use windows::core::{w, Error, Result};
@@ -711,6 +711,10 @@ unsafe extern "system" fn window_proc(hwnd: HWND, message: u32, wparam: WPARAM, 
                     desktop::update_tray(hwnd);
                     settings::on_media_update();
                     warn("media redraw", redraw(hwnd));
+                }
+                Change::Replay => {
+                    replay_lyrics(hwnd);
+                    warn("repeat redraw", frame::timeline_changed(hwnd, Change::Seek));
                 }
                 change => {
                     // The log can supply the NCM ID after the native clock.

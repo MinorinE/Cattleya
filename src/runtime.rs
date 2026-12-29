@@ -164,6 +164,12 @@ pub(super) fn sync_lyrics(hwnd: HWND) {
     LYRICS.with(|slot| slot.borrow_mut().get_or_insert_default().sync(hwnd, media.as_deref()));
 }
 
+pub(super) fn replay_lyrics(hwnd: HWND) {
+    if !CONFIG.with(|slot| slot.borrow().enable_lyrics) { return; }
+    let (_, media) = smtc::shared_snapshot();
+    LYRICS.with(|slot| slot.borrow_mut().get_or_insert_default().replay(hwnd, media.as_deref()));
+}
+
 pub(super) fn stop_lyrics() {
     if let Some(mut engine) = LYRICS.take() { engine.clear_and_shrink(); }
 }

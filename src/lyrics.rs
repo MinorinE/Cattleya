@@ -14,9 +14,39 @@ use crate::{config, smtc::MediaSnapshot};
 pub(crate) const WM_LYRICS_READY: u32 = WM_APP + 8;
 const DEBOUNCE: Duration = Duration::from_millis(320);
 const NEGATIVE_TTL: Duration = Duration::from_secs(300);
+const TEMPORARY_TTL: Duration = Duration::from_secs(5);
 const CACHE_LIMIT: usize = 30;
 const MAX_LRC: usize = 256 * 1024;
 const MAX_RESPONSE: usize = 2 * 1024 * 1024;
+
+// The service limit outlives a player session and any individual worker.
+static LRCLIB_COOLDOWN: Cooldown = Cooldown(Mutex::new(None));
+
+#[derive(Default)]
+struct Cooldown(Mutex<Option<Instant>>);
+
+impl Cooldown {
+    fn check(&self, now: Instant) -> Result<(), Miss> {
+        let until = *self.0.lock().unwrap_or_else(|e| e.into_inner());
+        match until {
+            Some(at) if at > now => Err(Miss::RateLimited(at)),
+            _ => Ok(()),
+        }
+    }
+
+    fn extend(&self, until: Instant) {
+        let mut slot = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        *slot = (*slot).max(Some(until));
+    }
+
+    fn fetch(&self, now: impl Fn() -> Instant, send: impl FnOnce() -> Option<String>) -> Result<String, Miss> {
+        self.check(now())?;
+        if let Some(body) = send() { return Ok(body); }
+        // A 429/503 or an overlapping response may have extended the limit.
+        self.check(now())?;
+        Err(Miss::Temporary)
+    }
+}
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub(crate) struct Word {
@@ -44,7 +74,7 @@ pub(crate) enum Caption {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Miss { NoMatch, Temporary }
+enum Miss { NoMatch, Temporary, RateLimited(Instant) }
 
 type Lookup = Result<Lines, Miss>;
 
@@ -290,6 +320,7 @@ pub(crate) struct Lyrics {
     selected: Option<Track>,
     track_id: Option<u64>,
     result: Option<Lookup>,
+    loading: bool, // a refresh may still be running while old text is visible
     cache: VecDeque<Entry>,
     worker: Option<Arc<Mailbox>>,
 }
@@ -297,6 +328,14 @@ pub(crate) struct Lyrics {
 impl Lyrics {
     // Called on media notifications or an enable transition, never from paint.
     pub(crate) fn sync(&mut self, hwnd: HWND, media: Option<&MediaSnapshot>) {
+        self.sync_inner(hwnd, media, false);
+    }
+
+    pub(crate) fn replay(&mut self, hwnd: HWND, media: Option<&MediaSnapshot>) {
+        self.sync_inner(hwnd, media, true);
+    }
+
+    fn sync_inner(&mut self, hwnd: HWND, media: Option<&MediaSnapshot>, replay: bool) {
         if media.is_none_or(|m| matches!(m.status, "Stopped" | "Closed")) {
             self.clear_and_shrink();
             return;
@@ -305,7 +344,7 @@ impl Lyrics {
         let selected = media.and_then(Track::from_media);
         let track_id = media.map(|m| m.track_id);
         if self.selected.as_ref().zip(selected.as_ref()).is_some_and(|(old, new)| old.same_song(new))
-            && (self.track_id == track_id || self.result.is_none()) {
+            && (self.loading || (!replay && self.track_id == track_id)) {
             self.track_id = track_id;
             return;
         }
@@ -313,6 +352,7 @@ impl Lyrics {
         if self.selected.is_none() && selected.is_none() { return; }
         self.selected = selected;
         self.result = None;
+        self.loading = false;
         if let Some(worker) = &self.worker {
             worker.cancel();
         }
@@ -344,7 +384,10 @@ impl Lyrics {
             }
             self.worker = Some(worker);
         }
-        if let Some(worker) = &self.worker { worker.submit(track.clone()); }
+        if let Some(worker) = &self.worker {
+            self.loading = true;
+            worker.submit(track.clone());
+        }
     }
 
     pub(crate) fn take_ready(&mut self) -> bool {
@@ -352,12 +395,19 @@ impl Lyrics {
             return false;
         };
         if Some(&entry.track) != self.selected.as_ref() { return false; }
+        if matches!(entry.result, Err(Miss::RateLimited(_))) {
+            // A waiting request is still live. Do not poison the cache or hide good text.
+            if self.lines().is_some() { return false; }
+            self.result = Some(entry.result);
+            return true;
+        }
+        self.loading = false;
         if let Some(Ok(old)) = &self.result {
             if entry.result.is_err() || (has_words(old) && !entry.result.as_deref().is_ok_and(has_words)) {
                 entry.result = Ok(old.clone());
             }
-            self.cache.retain(|e| !e.track.same_song(&entry.track));
         }
+        self.cache.retain(|e| !e.track.same_song(&entry.track));
         self.result = Some(entry.result.clone());
         if self.cache.len() == CACHE_LIMIT { self.cache.pop_back(); }
         self.cache.push_front(entry);
@@ -407,6 +457,7 @@ impl Lyrics {
             None => return (hint("正在查找同步歌词…"), None),
             Some(Err(Miss::NoMatch)) => return (hint("未找到匹配的同步歌词"), None),
             Some(Err(Miss::Temporary)) => return (hint("歌词查询暂时失败"), None),
+            Some(Err(Miss::RateLimited(_))) => return (hint("歌词服务限流，稍后自动重试"), None),
             Some(Ok(_)) => {}
         }
         let duration = t.end_ms.saturating_sub(t.start_ms);
@@ -436,10 +487,12 @@ impl Lyrics {
             state.stopped = true;
             state.pending = None;
             state.ready = None;
+            state.notify_at = None;
             worker.wake.notify_one();
         }
         self.selected = None;
         self.result = None;
+        self.loading = false;
         self.cache.clear();
         self.cache.shrink_to_fit();
     }
@@ -449,12 +502,42 @@ impl Drop for Lyrics {
     fn drop(&mut self) { self.clear_and_shrink(); }
 }
 
+struct Request {
+    at: Instant,
+    track: Track,
+    lrclib_only: bool,
+}
+
 #[derive(Default)]
 struct State {
     generation: u64,
-    pending: Option<(Instant, Track)>,
+    pending: Option<Request>,
     ready: Option<Entry>,
+    notify_at: Option<Instant>,
     stopped: bool,
+}
+
+impl State {
+    fn finish(&mut self, generation: u64, entry: Entry, now: Instant) {
+        if self.stopped || generation != self.generation { return; }
+        // The UI may take the notice immediately. Its lifetime must not own the retry.
+        if let Err(Miss::RateLimited(at)) = &entry.result {
+            self.pending = Some(Request { at: *at, track: entry.track.clone(), lrclib_only: true });
+        }
+        self.ready = Some(entry);
+        self.notify_at = Some(now);
+    }
+
+    fn next_wake(&mut self, now: Instant, post: impl FnOnce() -> bool) -> Option<Instant> {
+        if self.stopped { return None; }
+        if self.ready.is_none() {
+            self.notify_at = None;
+        } else if self.notify_at.is_some_and(|at| at <= now) {
+            // Only retry the wake. A full Win32 queue must never restart HTTP.
+            self.notify_at = (!post()).then(|| now + Duration::from_millis(100));
+        }
+        self.notify_at.into_iter().chain(self.pending.as_ref().map(|r| r.at)).min()
+    }
 }
 
 // A single replaceable slot coalesces bursts; idle workers sleep without a timer.
@@ -476,12 +559,13 @@ impl Mailbox {
         state.generation = state.generation.wrapping_add(1);
         state.pending = None;
         state.ready = None;
+        state.notify_at = None;
         self.wake.notify_one();
     }
 
     fn submit(&self, track: Track) {
         let mut state = self.lock();
-        state.pending = Some((Instant::now() + DEBOUNCE, track));
+        state.pending = Some(Request { at: Instant::now() + DEBOUNCE, track, lrclib_only: false });
         self.wake.notify_one();
     }
 
@@ -491,43 +575,33 @@ impl Mailbox {
     }
 
     fn run(&self, target: isize) {
-        let mut throttle = Instant::now();
         loop {
             let mut state = self.lock();
             if state.stopped { return; }
-            let Some((deadline, _)) = state.pending.as_ref() else {
+            let now = Instant::now();
+            let deadline = state.next_wake(now, || unsafe {
+                PostMessageW(HWND(target as *mut c_void), WM_LYRICS_READY, WPARAM(0), LPARAM(0)).is_ok()
+            });
+            let Some(at) = deadline else {
                 drop(self.wake.wait(state).unwrap_or_else(|e| e.into_inner()));
                 continue;
             };
-            if let Some(delay) = deadline.checked_duration_since(Instant::now()) {
-                drop(self.wake.wait_timeout(state, delay).unwrap_or_else(|e| e.into_inner()));
+            if at > now {
+                drop(self.wake.wait_timeout(state, at - now).unwrap_or_else(|e| e.into_inner()));
                 continue;
             }
-            let Some((_, track)) = state.pending.take() else { continue };
+            let Some(request) = state.pending.take() else { continue };
             let generation = state.generation;
             drop(state);
-            let (result, retry_at) = lookup(&track, &mut throttle, || self.current(generation));
-            let mut state = self.lock();
-            if state.stopped || generation != state.generation { continue; }
+            let (result, retry_at) = lookup(&request, || self.current(generation));
             let category = match &result {
                 Ok(lines) if has_words(lines) => "ready_words",
                 Ok(_) => "ready_lines",
                 Err(Miss::NoMatch) => "no_synced_match",
                 Err(Miss::Temporary) => "temporary_failure",
+                Err(Miss::RateLimited(_)) => "rate_limited",
             };
-            state.ready = Some(Entry { track, result, retry_at });
-            // Retry a full UI message queue without posting stale generations.
-            for attempt in 0..3 {
-                if state.stopped || generation != state.generation || state.ready.is_none() { break; }
-                if unsafe { PostMessageW(HWND(target as *mut c_void), WM_LYRICS_READY, WPARAM(0), LPARAM(0)) }.is_ok() {
-                    break;
-                }
-                if attempt < 2 {
-                    state = self.wake.wait_timeout(state, Duration::from_millis(100))
-                        .unwrap_or_else(|e| e.into_inner()).0;
-                }
-            }
-            drop(state);
+            self.lock().finish(generation, Entry { track: request.track, result, retry_at }, Instant::now());
             crate::log(format_args!("lyrics: {category}"));
         }
     }
@@ -645,9 +719,10 @@ fn decode_cached(data: &str, age: Duration) -> Option<(Lines, Option<Duration>)>
     }
 }
 
-fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> (Lookup, Option<Instant>) {
+fn lookup(request: &Request, current: impl Fn() -> bool) -> (Lookup, Option<Instant>) {
+    let track = &request.track;
     let retry = || Instant::now() + NEGATIVE_TTL;
-    if let Some(id) = track.ncm_id {
+    if let Some(id) = track.ncm_id.filter(|_| !request.lrclib_only) {
         let path = config::app_data_dir().ok().map(|dir| dir.join("lyrics").join(format!("ncm-{id}.txt")));
         let cached = path.as_deref().and_then(cached_id);
         if let Some((lines, ttl)) = &cached {
@@ -657,7 +732,7 @@ fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> 
         }
         if let Some((data, lines, permanent)) = by_id(id, |host, url| {
             if !current() { return None; }
-            download(host, url, throttle, &current)
+            download(host, url, &current)
         }) {
             if let Some((old, _)) = &cached {
                 if has_words(old) && !has_words(&lines) { return (Ok(old.clone()), Some(retry())); }
@@ -667,12 +742,21 @@ fn lookup(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> 
         }
         if let Some((lines, _)) = cached { return (Ok(lines), Some(retry())); }
     }
-    let result = lrclib(track, throttle, current);
-    let retry_at = (track.ncm_id.is_some() || result.is_err()).then(retry);
+    let result = lrclib(track, current);
+    let retry_at = cache_deadline(track, &result, Instant::now());
     (result, retry_at)
 }
 
-fn lrclib(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> Lookup {
+fn cache_deadline(track: &Track, result: &Lookup, now: Instant) -> Option<Instant> {
+    match result {
+        Err(Miss::RateLimited(_)) => None, // scheduled by the worker, never cached
+        Err(Miss::Temporary) => Some(now + TEMPORARY_TTL),
+        Err(Miss::NoMatch) => Some(now + NEGATIVE_TTL),
+        Ok(_) => track.ncm_id.map(|_| now + NEGATIVE_TTL),
+    }
+}
+
+fn lrclib(track: &Track, current: impl Fn() -> bool) -> Lookup {
     let path = track.cache_path();
     if let Some(file) = path.as_ref().and_then(|p| std::fs::File::open(p).ok()) {
         let mut text = String::new();
@@ -680,7 +764,6 @@ fn lrclib(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> 
             if let Some(lines) = parse_lrc(&text) { return Ok(lines); }
         }
     }
-    if !current() || Instant::now() < *throttle { return Err(Miss::Temporary); }
     let query = format!("track_name={}&artist_name={}", encode(&track.title), encode(&track.artist));
     let paths = [
         format!("/api/get?{query}&duration={}", track.seconds),
@@ -688,7 +771,7 @@ fn lrclib(track: &Track, throttle: &mut Instant, current: impl Fn() -> bool) -> 
     ];
     for path_and_query in paths {
         if !current() { return Err(Miss::Temporary); }
-        let body = download("lrclib.net", &path_and_query, throttle, &current).ok_or(Miss::Temporary)?;
+        let body = LRCLIB_COOLDOWN.fetch(Instant::now, || download("lrclib.net", &path_and_query, &current))?;
         if !current() { return Err(Miss::Temporary); }
         if let Some(found) = response(&body, track)? {
             if let Some(path) = path.as_ref().filter(|_| found.exact && current()) {
@@ -878,7 +961,7 @@ fn retry_seconds(value: &str, now: u64) -> Option<u64> {
 
 // Synchronous WinHTTP calls are confined to the dedicated worker. Bound each
 // phase and stop on cancellation between reads, even for a slow stream.
-fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -> bool) -> Option<String> {
+fn download(host: &str, path: &str, current: &dyn Fn() -> bool) -> Option<String> {
     const AGENT: &str = concat!("Cattleya v", env!("CARGO_PKG_VERSION"), " (", env!("CARGO_PKG_REPOSITORY"), ")");
     let library = host == "lrclib.net";
     let until = Instant::now() + Duration::from_secs(if library { 12 } else { 8 });
@@ -892,6 +975,7 @@ fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -
         // Disable cookies, redirects and automatic authentication. TLS verification stays on.
         let mut disable = 7u32;
         if WinHttpSetOption(req.0, 63, (&mut disable as *mut u32).cast(), 4) == 0 || !current()
+            || (library && LRCLIB_COOLDOWN.check(Instant::now()).is_err())
             || WinHttpSendRequest(req.0, null(), 0, null_mut(), 0, 0, 0) == 0 || !current()
             || WinHttpReceiveResponse(req.0, null_mut()) == 0 { return None; }
         let code = req.status_code()?;
@@ -902,7 +986,7 @@ fn download(host: &str, path: &str, throttle: &mut Instant, current: &dyn Fn() -
             429 | 503 if library => {
                 let now = std::time::SystemTime::UNIX_EPOCH.elapsed().ok()?.as_secs();
                 let seconds = response_header(&req, "Retry-After").and_then(|s| retry_seconds(&s, now)).unwrap_or(60);
-                *throttle = Instant::now() + Duration::from_secs(seconds + 1);
+                LRCLIB_COOLDOWN.extend(Instant::now() + Duration::from_secs(seconds + 1));
                 return None;
             }
             _ => return None,
@@ -1030,6 +1114,99 @@ mod tests {
         assert_eq!(retry_seconds(date, 784_111_657), Some(120));
         assert_eq!(retry_seconds(date, 784_111_778), Some(0));
         assert_eq!(retry_seconds("invalid", 0), None);
+    }
+
+    #[test]
+    fn lrclib_blocks_requests_until_the_latest_service_deadline() {
+        let cooldown = Cooldown::default();
+        let now = Instant::now();
+        let until = now + Duration::from_secs(31);
+        assert_eq!(cooldown.fetch(|| now, || {
+            cooldown.extend(until);
+            None
+        }), Err(Miss::RateLimited(until)));
+        let mut sent = 0;
+        for sec in [1, 29, 30] {
+            let blocked = cooldown.fetch(|| now + Duration::from_secs(sec), || { sent += 1; None });
+            assert_eq!(blocked, Err(Miss::RateLimited(until)));
+        }
+        assert_eq!(sent, 0);
+        let response = cooldown.fetch(|| until, || { sent += 1; Some("[]".to_owned()) });
+        assert_eq!(response, Ok("[]".to_owned()));
+        assert_eq!(sent, 1);
+        assert_eq!(cooldown.fetch(|| until, || None), Err(Miss::Temporary));
+    }
+
+    #[test]
+    fn lrclib_deadline_survives_worker_replacement_and_consuming_the_notice() {
+        let cooldown = Cooldown::default(); // isolate this test from concurrent runs
+        let now = Instant::now();
+        let at = |sec| now + Duration::from_secs(sec);
+        let mut engine = Lyrics::default();
+        let first = engine.worker.get_or_insert_default().clone();
+        let mut song = test_media();
+        engine.sync(HWND::default(), Some(&song));
+        cooldown.extend(at(31));
+        engine.clear_and_shrink();
+        assert!(first.lock().stopped);
+        cooldown.extend(at(20)); // a late, shorter response cannot lift the limit
+        let worker = engine.worker.get_or_insert_default().clone();
+        song.title = "Second".into();
+        engine.sync(HWND::default(), Some(&song));
+        let generation = worker.lock().generation;
+        let track = worker.lock().pending.take().expect("second track").track;
+        let miss = cooldown.check(at(29)).expect_err("still cooling down");
+        assert_eq!(miss, Miss::RateLimited(at(31)));
+        assert_eq!(cache_deadline(&track, &Err(miss), at(29)), None);
+        assert_eq!(cache_deadline(&track, &Err(Miss::Temporary), at(29)), Some(at(34)));
+        assert_eq!(cache_deadline(&track, &Err(Miss::NoMatch), at(29)), Some(at(329)));
+        worker.lock().finish(generation, Entry { track: track.clone(), result: Err(miss), retry_at: None }, at(29));
+        assert_eq!(worker.lock().next_wake(at(29), || true), Some(at(31)));
+        assert!(engine.take_ready());
+        assert!(engine.cache.is_empty() && engine.loading);
+        assert_eq!(engine.sample(&song, at(29), true, None).0, Some(Caption::Notice("歌词服务限流，稍后自动重试")));
+        engine.replay(HWND::default(), Some(&song));
+        assert_eq!(worker.lock().next_wake(at(30), || panic!("already consumed")), Some(at(31)));
+        assert_eq!(cooldown.check(at(31)), Ok(()));
+        let retry = worker.lock().pending.take().expect("autonomous retry");
+        assert!(retry.lrclib_only && retry.at == at(31) && retry.track == track);
+        let result = parse_lrc("[00:01]available").ok_or(Miss::Temporary);
+        worker.lock().finish(generation, Entry { track, result, retry_at: None }, at(31));
+        assert!(engine.take_ready());
+        assert!(!engine.loading && engine.cache.len() == 1);
+        assert_eq!(engine.current_line(1000).map(|l| l.text), Some("available".into()));
+    }
+
+    #[test]
+    fn full_queue_retries_until_accepted_and_cancels_stale_wakes() {
+        let worker = Mailbox::default();
+        let now = Instant::now();
+        let at = |ms| now + Duration::from_millis(ms);
+        let entry = || Entry { track: test_track(), result: Err(Miss::NoMatch), retry_at: Some(now + NEGATIVE_TTL) };
+        worker.lock().finish(0, entry(), now);
+        let mut attempts = 0;
+        for ms in [0, 100, 200, 300] {
+            assert_eq!(worker.lock().next_wake(at(ms), || { attempts += 1; false }), Some(at(ms + 100)));
+            assert_eq!(worker.lock().next_wake(at(ms + 50), || panic!("busy retry")), Some(at(ms + 100)));
+        }
+        assert_eq!(worker.lock().next_wake(at(400), || { attempts += 1; true }), None);
+        assert_eq!(attempts, 5);
+        assert!(worker.lock().ready.is_some());
+        assert!(worker.current(0));
+        assert_eq!(worker.lock().next_wake(at(500), || panic!("duplicate wake")), None);
+        worker.lock().finish(0, entry(), at(600));
+        assert_eq!(worker.lock().next_wake(at(600), || false), Some(at(700)));
+        assert!(worker.lock().ready.take().is_some());
+        assert_eq!(worker.lock().next_wake(at(700), || panic!("consumed")), None);
+        let limited = || Entry { track: test_track(), result: Err(Miss::RateLimited(at(1500))), retry_at: None };
+        worker.lock().finish(0, limited(), at(800));
+        assert_eq!(worker.lock().next_wake(at(800), || false), Some(at(900)));
+        worker.cancel();
+        worker.lock().finish(0, limited(), at(850));
+        assert_eq!(worker.lock().next_wake(at(900), || panic!("cancelled")), None);
+        worker.lock().stopped = true;
+        worker.lock().finish(1, entry(), at(1000));
+        assert_eq!(worker.lock().next_wake(at(1000), || panic!("stopped")), None);
     }
 
     #[test]
@@ -1232,7 +1409,7 @@ mod tests {
         last.seconds += 10;
         worker.submit(last.clone());
         assert!(!worker.current(old));
-        assert_eq!(worker.lock().pending.as_ref().map(|p| &p.1), Some(&last));
+        assert_eq!(worker.lock().pending.as_ref().map(|p| &p.track), Some(&last));
         let mut engine = Lyrics::default();
         engine.worker = Some(worker.clone());
         engine.selected = Some(last);
@@ -1272,11 +1449,21 @@ mod tests {
         engine.sync(HWND::default(), Some(&m));
         assert!(worker.lock().pending.take().is_some());
         assert_eq!(engine.current_line(1000).map(|l| l.text), Some("old".into()));
-        worker.lock().ready = Some(Entry { track: track.clone(), result: Err(Miss::Temporary), retry_at: Some(Instant::now()) });
+        let failed = || Entry { track: track.clone(), result: Err(Miss::Temporary), retry_at: Some(Instant::now()) };
+        worker.lock().ready = Some(failed());
         assert!(engine.take_ready());
         assert_eq!(engine.current_line(1000).map(|l| l.text), Some("old".into()));
         engine.sync(HWND::default(), Some(&m));
         assert!(worker.lock().pending.is_none()); // same playback, no polling
+        engine.replay(HWND::default(), Some(&m)); // real repeat keeps the same track ID
+        assert!(worker.lock().pending.take().is_some());
+        let generation = worker.lock().generation;
+        engine.replay(HWND::default(), Some(&m)); // repeated wraps cannot starve a slow refresh
+        assert!(worker.current(generation));
+        assert!(worker.lock().pending.is_none());
+        worker.lock().ready = Some(failed());
+        assert!(engine.take_ready());
+        assert_eq!(engine.current_line(1000).map(|l| l.text), Some("old".into()));
         m.track_id += 1;
         if let Some(t) = &mut m.timeline { t.track_id = m.track_id; }
         engine.sync(HWND::default(), Some(&m));
@@ -1307,7 +1494,7 @@ mod tests {
         engine.sync(HWND::default(), Some(&song));
         assert!(engine.worker.as_ref().is_some_and(|w| Arc::ptr_eq(w, &worker)));
         assert!(!worker.current(generation));
-        assert_eq!(worker.lock().pending.as_ref().map(|p| p.1.title.as_str()), Some("Other song"));
+        assert_eq!(worker.lock().pending.as_ref().map(|p| p.track.title.as_str()), Some("Other song"));
         engine.sync(HWND::default(), Some(&first));
         assert_eq!(engine.result, Some(Err(Miss::NoMatch)));
         assert!(worker.lock().pending.is_none());
@@ -1417,6 +1604,7 @@ mod tests {
                 track: test_track(), result: lines.clone().ok_or(Miss::NoMatch), retry_at: Some(Instant::now() + NEGATIVE_TTL),
             });
             engine.sync(HWND::default(), Some(&test_media()));
+            engine.replay(HWND::default(), Some(&test_media()));
             assert!(engine.worker.is_none());
             assert_eq!(engine.lines(), lines.as_deref());
             engine.clear_and_shrink();

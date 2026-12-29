@@ -8,6 +8,7 @@ pub(crate) enum Change {
     None,
     Progress,
     Seek,
+    Replay, // refresh expired lyrics, but never mask clock, playback or track changes
     Clock, // duration/availability or frozen state changed
     Playback,
     Track,
@@ -47,6 +48,19 @@ impl Inbox {
         if seek { return Change::Seek; }
         if old.position_ms == new.position_ms { return Change::None; }
         if !b.advancing() { return Change::Seek; }
+        if b.order.mode == Some(super::Order::Track) && new.position_ms < old.position_ms
+            && new.track_id == b.track_id && new.captured_at >= old.captured_at {
+            // The fallback clock samples every four seconds. Check the elapsed
+            // time across the boundary as well as both ends, even on short clips.
+            let edge = (old.end_ms.saturating_sub(old.start_ms) / 3).min(5_000);
+            let tail = old.end_ms.saturating_sub(old.position_ms).max(0);
+            let head = new.position_ms.saturating_sub(new.start_ms);
+            let elapsed = new.captured_at.duration_since(old.captured_at).as_millis();
+            if tail <= edge && (0..=edge).contains(&head)
+                && elapsed.abs_diff((tail + head) as u128) <= 500 {
+                return Change::Replay;
+            }
+        }
         // Compare against the last signalled anchor, not the previous sample:
         // small per-sample drift must not mask a steadily diverging clock.
         let base = self.reference.unwrap_or(old);
@@ -145,6 +159,55 @@ mod tests {
         assert_eq!(inbox.drain(), Change::Track);
         inbox.publish(None, false);
         assert_eq!(inbox.drain(), Change::Track);
+    }
+
+    #[test]
+    fn repeat_requires_a_playing_wrap_and_never_overrides_a_seek_command() {
+        use crate::smtc::Order;
+        let now = Instant::now();
+        let classify = |end, from, to, elapsed, mode, frozen, seek| {
+            let sample = |at, pos| {
+                let mut m = song(at, pos);
+                m.order.mode = Some(mode);
+                if let Some(t) = &mut m.timeline { t.end_ms = end; t.frozen = frozen; }
+                m
+            };
+            let mut inbox = Inbox::default();
+            inbox.publish(Some(sample(now, from)), false);
+            inbox.drain();
+            inbox.publish(Some(sample(now + Duration::from_millis(elapsed), to)), seek);
+            inbox.drain()
+        };
+        assert_eq!(classify(200_000, 199_000, 600, 1600, Order::Track, false, false), Change::Replay);
+        assert_eq!(classify(200_000, 196_500, 500, 4000, Order::Track, false, false), Change::Replay);
+        assert_eq!(classify(200_000, 199_000, 600, 1600, Order::Track, false, true), Change::Seek);
+        assert_eq!(classify(200_000, 199_000, 600, 50, Order::Track, false, false), Change::Seek);
+        assert_eq!(classify(200_000, 199_000, 600, 1600, Order::List, false, false), Change::Seek);
+        assert_eq!(classify(200_000, 199_000, 600, 1600, Order::Track, true, false), Change::Seek);
+        assert_eq!(classify(900, 800, 100, 200, Order::Track, false, false), Change::Replay);
+        assert_eq!(classify(900, 100, 200, 100, Order::Track, false, false), Change::None);
+    }
+
+    #[test]
+    fn queued_repeat_survives_progress_but_yields_to_playback_and_track_changes() {
+        let now = Instant::now();
+        let sample = |ms, pos| {
+            let mut m = song(now + Duration::from_millis(ms), pos);
+            m.order.mode = Some(crate::smtc::Order::Track);
+            m
+        };
+        let mut inbox = Inbox::default();
+        for change in [Change::Track, Change::Playback, Change::Clock, Change::Replay] {
+            inbox.publish(Some(sample(0, 199_900)), false);
+            inbox.drain();
+            inbox.publish(Some(sample(200, 100)), false);
+            let mut next = sample(300, 250);
+            if change == Change::Track { next.title.push('2'); }
+            if change == Change::Playback { next.status = "Paused"; }
+            if change == Change::Clock { next.ncm_id = Some(42); }
+            inbox.publish(Some(next), false);
+            assert_eq!(inbox.drain(), change);
+        }
     }
 
     #[test]
