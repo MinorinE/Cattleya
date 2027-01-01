@@ -889,6 +889,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
     let styles = [(CardStyle::Horizontal, w!("横向卡片")), (CardStyle::Portrait, w!("大封面主卡"))];
     let choice = (|| -> Result<i32> {
         AppendMenuW(popup, MF_STRING, 4, w!("设置..."))?;
+        AppendMenuW(popup, MF_STRING, 33, w!("功能引导"))?;
         let (label, available) = crate::updater::menu_item();
         let state = if available { MF_STRING } else { MF_STRING | MF_GRAYED };
         AppendMenuW(popup, state, 30, label)?;
@@ -935,6 +936,7 @@ pub(crate) unsafe fn menu(hwnd: HWND) -> Result<()> {
             redraw(hwnd)?;
         }
         4 => settings::open(hwnd)?,
+        33 => settings::open_welcome(hwnd)?,
         31 => open_tray_module(hwnd, ActiveModule::Shelf)?,
         32 => open_tray_module(hwnd, ActiveModule::Mail)?,
         30 => crate::updater::check(hwnd),

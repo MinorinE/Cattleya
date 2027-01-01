@@ -88,8 +88,14 @@ const ICON_PNG: &[u8] = include_bytes!("../../assets/cattleya-icon.png");
 
 pub(crate) unsafe fn app_image(size: u32) -> Result<Image> {
     // Class registration runs before Renderer::new establishes its apartment.
-    let _apartment = super::Apartment::enter()?;
-    Cache::decode(ICON_PNG, size)
+    Image::from_embedded_png(ICON_PNG, size)
+}
+
+impl Image {
+    pub(crate) unsafe fn from_embedded_png(bytes: &'static [u8], limit: u32) -> Result<Self> {
+        let _apartment = super::Apartment::enter()?;
+        Cache::decode(bytes, limit)
+    }
 }
 
 impl Cache {

@@ -22,7 +22,8 @@ impl Canvas {
             (13., true, false),
             (14., false, true),
             (18., false, false),
-        ] {
+        ].into_iter().chain((!previews).then_some((25., true, false))) {
+            // Slot 7 is the tour title on a welcome canvas, or the first font preset in settings.
             let family = if icon {
                 card.symbols()
             } else {
